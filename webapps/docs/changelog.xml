@@ -318,6 +318,13 @@
         and connects to the host named in the URL using the credentials of the
         realm. (markt)
       </fix>
+      <fix>
+        When the WebDAV servlet processes a request for a path that ends with
+        <code>/</code>, only remove the trailing <code>/</code> if the path
+        identifies an existing collection. A path that ends with <code>/</code>
+        is no longer treated as a request for the file with the same name
+        without the trailing <code>/</code>. (remm)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Coyote">
@@ -348,6 +355,10 @@
         Remove support for HTTP 0.9. (markt)
       </update>
       <!-- Entries for backport and removal before 12.0.0-M1 below this line -->
+      <fix>
+        Ensure that a change to the socket wrapped by a socket wrapper is
+        visible to all threads. (markt)
+      </fix>
       <fix>
         <bug>70287</bug>: Restore the keep-alive timeout after a sendfile write.
         Patch provided by Artur Shellunts. (markt)
@@ -508,6 +519,19 @@
         notification for the request is only dispatched once, even if the reset
         is processed more than once. (markt)
       </fix>
+      <fix>
+        Remove an HTTP/2 stream that is waiting for an execution slot from the
+        queue of streams waiting to be processed when the stream is reset or
+        closed due to an error. A stream that has been reset but still has work
+        waiting to be processed continues to count towards the limit on the
+        number of concurrent streams until that work has been processed. (markt)
+      </fix>
+      <fix>
+        Return the HTTP/2 connection flow control window reserved for a stream
+        that is reset before the reserved data is written. Previously that
+        window was lost, and the connection could stall waiting for a window
+        update the client had no reason to send. (markt)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Jasper">
@@ -592,6 +616,11 @@
   </subsection>
   <subsection name="WebSocket">
     <changelog>
+      <fix>
+        Avoid using stack proportional to the message size when a large
+        WebSocket message is written in blocking mode with batching enabled.
+        (markt)
+      </fix>
       <update>
         Update Tomcat's WebSocket support to version 2.3 of the Jakarta
         WebSocket API. (markt)
@@ -640,6 +669,11 @@
         Tapestry attributes, used for locale session sorting. (remm)
       </update>
       <!-- Entries for backport and removal before 12.0.0-M1 below this line -->
+      <add>
+        Document the ordering requirements for the
+        <strong>SemaphoreValve</strong> and the <strong>PersistentValve</strong>
+        when used with the <strong>RewriteValve</strong>. (markt)
+      </add>
     </changelog>
   </subsection>
   <subsection name="Tribes">
