@@ -163,7 +163,7 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
     /**
      * Maximum concurrent streams per connection.
      */
-    private long maxConcurrentStreams = 100;
+    private volatile long maxConcurrentStreams = 100;
 
     /**
      * Whether to enable CONNECT protocol (RFC 9220).
@@ -199,7 +199,7 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      * When no QUIC packets are received for this duration, the connection
      * is closed. Default: 30000ms (30 seconds).
      */
-    private long idleTimeoutMs = 30000;
+    private volatile long idleTimeoutMs = 30000;
 
 
     /**
@@ -678,6 +678,7 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
                     Long.valueOf(MAX_IDLE_TIMEOUT_MS)));
         }
         this.idleTimeoutMs = idleTimeoutMs;
+        getQuicEndpoint().protocolConfigurationChanged();
     }
 
 

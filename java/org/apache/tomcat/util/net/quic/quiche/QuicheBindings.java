@@ -45,15 +45,21 @@ import org.apache.tomcat.util.res.StringManager;
  * All bindings are handwritten downcall handles, mirroring the pattern of
  * {@code org.apache.tomcat.util.net.quic.openssl.QuicBindings}. Signatures are pinned
  * against {@code quiche/include/quiche.h} and the struct layouts below are
- * Linux LP64. Those layouts were validated against the quiche 0.30 release
- * series only - the C FFI structs are not ABI-stable across quiche releases -
- * so the static initializer gates the loaded library to that series at
- * runtime (see {@link #QUICHE_ABI_SERIES}): a library outside the series is
- * reported as unavailable with a logged error instead of being used with
+ * Linux LP64. Those layouts were validated against quiche 0.30.1 - the C FFI
+ * structs are not ABI-stable across quiche releases - so the static
+ * initializer gates the loaded library to the 0.30 series at version 0.30.1
+ * or later at runtime (see {@link #QUICHE_ABI_SERIES} and
+ * {@link #QUICHE_MIN_VERSION}): a library outside that compatibility window
+ * is reported as unavailable with a logged error instead of being used with
  * mismatched struct layouts (which would corrupt memory silently).
  * <p>
  * This class is entirely self-contained: it requires only {@code libquiche}
  * (which bundles its own TLS stack) and libc, never libssl.
+ * <p>
+ * The {@code quiche_send_info.at} pacing hint is read by the endpoint's
+ * {@code sendLoop()} only as part of the send-info snapshot; it is not
+ * scheduled, so packets are sent when produced rather than at the recorded
+ * pacing time.
  */
 public final class QuicheBindings {
 
@@ -75,6 +81,16 @@ public final class QuicheBindings {
      * quiche series.
      */
     private static final String QUICHE_ABI_SERIES = "0.30";
+
+    /**
+     * The minimum quiche version supported within {@link #QUICHE_ABI_SERIES}.
+     * 0.30.1 is required because the endpoint relies on its stream FIN,
+     * reset, STOP_SENDING and empty-FIN fixes, and binds the
+     * {@code quiche_config_set_max_outstanding_sent_packets()} symbol added
+     * in that release. The struct layouts did not change in 0.30.1, so the
+     * series constant above still describes the validated ABI.
+     */
+    private static final String QUICHE_MIN_VERSION = "0.30.1";
 
     /**
      * Whether quiche (with the {@code ffi} feature symbols) could be loaded
@@ -99,16 +115,16 @@ public final class QuicheBindings {
 
     /**
      * Whether the loaded library's {@code quiche_version()} matched the
-     * {@link #QUICHE_ABI_SERIES} gate. Assigned by the version static
-     * initialiser below; combined with {@code SYMBOLS_AVAILABLE} by the
-     * final one.
+     * {@link #QUICHE_ABI_SERIES} / {@link #QUICHE_MIN_VERSION} gate.
+     * Assigned by the version static initialiser below; combined with
+     * {@code SYMBOLS_AVAILABLE} by the final one.
      */
     private static final boolean ABI_COMPATIBLE;
 
     /**
      * Whether the quiche transport is usable: every symbol this class
      * resolves is present and the loaded library passed the ABI version gate
-     * (see {@link #QUICHE_ABI_SERIES}).
+     * (see {@link #QUICHE_ABI_SERIES} and {@link #QUICHE_MIN_VERSION}).
      */
     static final boolean QUICHE_AVAILABLE;
 
@@ -209,6 +225,69 @@ public final class QuicheBindings {
         }
     }
 
+    /**
+     * Whether the given {@code quiche_version()} string is inside the
+     * supported compatibility window: the same major/minor series as
+     * {@link #QUICHE_MIN_VERSION} and at least its patch level. Patch
+     * suffixes such as {@code "-rc1"} are accepted; the leading numeric
+     * portion is compared.
+     *
+     * @param version The version string; may be {@code null}
+     *
+     * @return {@code true} if the version is 0.30.1 or a later 0.30.x patch
+     */
+    static boolean isVersionCompatible(String version) {
+        int[] actual = parseVersion(version);
+        int[] required = parseVersion(QUICHE_MIN_VERSION);
+        return actual != null && required != null &&
+                actual[0] == required[0] &&
+                actual[1] == required[1] &&
+                actual[2] >= required[2];
+    }
+
+
+    /**
+     * Parses the leading numeric major, minor and patch components of a
+     * dotted version string.
+     *
+     * @param version The version string; may be {@code null}
+     *
+     * @return The three components, or {@code null} if fewer than three
+     *         numeric components are present
+     */
+    private static int[] parseVersion(String version) {
+        if (version == null) {
+            return null;
+        }
+        String[] parts = version.split("\\.");
+        if (parts.length < 3) {
+            return null;
+        }
+        int major = leadingInt(parts[0]);
+        int minor = leadingInt(parts[1]);
+        int patch = leadingInt(parts[2]);
+        if (major < 0 || minor < 0 || patch < 0) {
+            return null;
+        }
+        return new int[] { major, minor, patch };
+    }
+
+
+    private static int leadingInt(String value) {
+        int end = 0;
+        while (end < value.length() && Character.isDigit(value.charAt(end))) {
+            end++;
+        }
+        if (end == 0) {
+            return -1;
+        }
+        try {
+            return Integer.parseInt(value.substring(0, end));
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
     static {
         String version = null;
         if (quiche_version$handle != null) {
@@ -227,11 +306,11 @@ public final class QuicheBindings {
             }
         }
         QUICHE_VERSION = version;
-        boolean abiCompatible = version != null && (version.equals(QUICHE_ABI_SERIES)
-                || version.startsWith(QUICHE_ABI_SERIES + "."));
+        boolean abiCompatible = isVersionCompatible(version);
         if (quiche_version$handle != null && !abiCompatible) {
             log.error(sm.getString("quicheBindings.abiMismatch",
-                    String.valueOf(version), QUICHE_ABI_SERIES));
+                    String.valueOf(version), QUICHE_ABI_SERIES,
+                    QUICHE_MIN_VERSION));
         }
         ABI_COMPATIBLE = abiCompatible;
     }
@@ -351,6 +430,33 @@ public final class QuicheBindings {
     static void quiche_config_set_max_idle_timeout(MemorySegment config, long v) {
         try {
             quiche_config_set_max_idle_timeout$handle.invokeExact(config, v);
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
+    /**
+     * {@code void quiche_config_set_max_outstanding_sent_packets(
+     * quiche_config *config, size_t max_packets)}
+     * <p>
+     * Bounds the sent-packet records kept for loss detection. A value of
+     * {@code 0} disables the bound; quiche's default is 22,000 packets. If the
+     * connection tracks more than the configured number, quiche closes it with
+     * a {@code PROTOCOL_VIOLATION} transport error.
+     */
+    static final MethodHandle quiche_config_set_max_outstanding_sent_packets$handle =
+            createHandle("quiche_config_set_max_outstanding_sent_packets",
+                    FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG));
+
+    /**
+     * {@code void quiche_config_set_max_outstanding_sent_packets(
+     * quiche_config *config, size_t max_packets)}
+     */
+    static void quiche_config_set_max_outstanding_sent_packets(MemorySegment config,
+            long maxPackets) {
+        try {
+            quiche_config_set_max_outstanding_sent_packets$handle.invokeExact(config,
+                    maxPackets);
         } catch (Throwable t) {
             throw new AssertionError("should not reach here", t);
         }
@@ -1314,6 +1420,10 @@ public final class QuicheBindings {
     static final int SOCK_CLOEXEC = 0x80000;
 
     static final int MSG_DONTWAIT = 0x40;
+    // MSG_CTRUNC: control data was truncated; MSG_TRUNC: datagram data was
+    // longer than the supplied receive buffer.
+    static final int MSG_CTRUNC = 0x08;
+    static final int MSG_TRUNC = 0x20;
 
     static final int SOL_SOCKET = 1;
     static final int SO_REUSEADDR = 2;
@@ -1483,7 +1593,7 @@ public final class QuicheBindings {
     static String strerror(int errnum) {
         try {
             MemorySegment s = (MemorySegment) strerror$handle.invokeExact(errnum);
-            return s.equals(MemorySegment.NULL) ? null : s.reinterpret(256).getString(0);
+            return s.equals(MemorySegment.NULL) ? null : s.reinterpret(4096).getString(0);
         } catch (Throwable t) {
             throw new AssertionError("should not reach here", t);
         }
@@ -1678,9 +1788,30 @@ public final class QuicheBindings {
             return n;
         }
 
+        checkReceiveFlags(msg, "recvmsg");
         long controllen = Math.min(msg.get(ValueLayout.JAVA_LONG, MSGHDR_CONTROLLEN), CMSG_SPACE);
         parseRecvCmsgs(cbuf, controllen, to, toLenOut, groSegOut);
         return n;
+    }
+
+
+    /**
+     * Reports receive truncation flags in a {@code struct msghdr} (or the
+     * leading header of a {@code struct mmsghdr} slot). A truncated control
+     * buffer can hide the local address/GRO segment size; truncated data means
+     * the datagram was larger than the receive buffer.
+     *
+     * @param msg       The msghdr/mmsghdr slot
+     * @param operation The receive call name for the diagnostic
+     */
+    static void checkReceiveFlags(MemorySegment msg, String operation) {
+        int flags = msg.get(ValueLayout.JAVA_INT, MSGHDR_FLAGS);
+        if ((flags & (MSG_CTRUNC | MSG_TRUNC)) != 0) {
+            if (log.isDebugEnabled()) {
+                log.debug(sm.getString("quicheBindings.receiveFlags",
+                        Integer.toHexString(flags), operation));
+            }
+        }
     }
 
     /**
@@ -1919,6 +2050,10 @@ public final class QuicheBindings {
      */
     static int fillSockaddr(MemorySegment sa, InetSocketAddress addr) {
         InetAddress a = addr.getAddress();
+        if (a == null) {
+            throw new IllegalArgumentException(
+                    "Unresolved socket address: " + addr);
+        }
         int port = addr.getPort();
         if (a instanceof Inet4Address) {
             sa.set(ValueLayout.JAVA_SHORT, 0, (short) AF_INET);
@@ -1956,7 +2091,10 @@ public final class QuicheBindings {
      * @return The address, or {@code null} if the family is unknown
      */
     static InetSocketAddress readSockaddr(MemorySegment sa, int len) {
-        if (sa == null || sa.equals(MemorySegment.NULL) || len < 2) {
+        if (sa == null || sa.equals(MemorySegment.NULL) || len < 4) {
+            // Both sockaddr_in family/port fields and sockaddr_in6 require at
+            // least the 4-byte family/port prefix; shorter values cannot be
+            // parsed safely.
             return null;
         }
         short family = sa.get(ValueLayout.JAVA_SHORT, 0);
@@ -2045,7 +2183,7 @@ public final class QuicheBindings {
      * Enforces the sockaddr contract of every quiche entry point that takes
      * one: quiche's {@code std_addr_from_c} asserts the exact per-family
      * length (16 for {@code sockaddr_in}, 28 for {@code sockaddr_in6}) and
-     * reaches {@code unimplemented!()} for any other family (quiche 0.30
+     * reaches {@code unimplemented!()} for any other family (quiche 0.30.1
      * src/ffi.rs) - a violation never returns from the native call, it
      * panics and aborts the JVM from the poll thread. Every sockaddr/length
      * pair crossing into a quiche call is checked here first so a future
@@ -2147,7 +2285,27 @@ public final class QuicheBindings {
     // verdict is simply "nothing failed to bind", gated by the ABI check.
     static {
         SYMBOLS_AVAILABLE = MISSING_SYMBOLS.isEmpty();
-        QUICHE_AVAILABLE = SYMBOLS_AVAILABLE && ABI_COMPATIBLE;
+        // The fixed LP64 layouts, socket constants and libc downcalls below
+        // are Linux-specific. Without this gate a non-Linux installation with
+        // a loadable libquiche would report the transport available and then
+        // use mismatched native structures/constants. On a 32-bit Linux JVM
+        // the handles may resolve while the structures are wrong, which
+        // corrupts native memory instead of failing cleanly.
+        boolean linux = System.getProperty("os.name", "").startsWith("Linux");
+        boolean lp64 = ValueLayout.ADDRESS.byteSize() == 8;
+        QUICHE_AVAILABLE = SYMBOLS_AVAILABLE && ABI_COMPATIBLE && linux && lp64;
+        if (!SYMBOLS_AVAILABLE) {
+            log.warn(sm.getString("quicheBindings.missingSymbols",
+                    String.join(", ", MISSING_SYMBOLS)));
+        }
+        if (!linux) {
+            log.warn(sm.getString("quicheBindings.unsupportedPlatform",
+                    System.getProperty("os.name", "unknown")));
+        }
+        if (!lp64) {
+            log.warn(sm.getString("quicheBindings.unsupportedAddressSize",
+                    String.valueOf(ValueLayout.ADDRESS.byteSize())));
+        }
     }
 
     /**
@@ -2186,82 +2344,86 @@ public final class QuicheBindings {
     static {
         boolean gso = false;
         boolean gro = false;
-        try (Arena a = Arena.ofConfined()) {
-            int plain = -1;
-            int groSock = -1;
-            int tx = -1;
-            try {
-                plain = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-                groSock = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-                tx = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-                if (plain >= 0 && groSock >= 0 && tx >= 0) {
-                    MemorySegment saPlain = a.allocate(SOCKADDR_STORAGE_SIZE);
-                    MemorySegment saGro = a.allocate(SOCKADDR_STORAGE_SIZE);
-                    fillSockaddr(saPlain, new InetSocketAddress("127.0.0.1", 0));
-                    fillSockaddr(saGro, new InetSocketAddress("127.0.0.1", 0));
-                    if (bind(plain, saPlain, 16) == 0 && bind(groSock, saGro, 16) == 0) {
-                        // The ephemeral port arrives back only via
-                        // getsockname(): an FFM downcall does not propagate
-                        // bind(2)'s sockaddr write-back to the caller's
-                        // segment, so reading the port off the bind argument
-                        // would see 0 and every send to it EINVALs (exactly
-                        // how this probe once mis-verdicted a GSO-capable
-                        // host as incapable).
-                        MemorySegment namelen = a.allocate(ValueLayout.JAVA_INT);
-                        namelen.set(ValueLayout.JAVA_INT, 0, 16);
-                        if (getsockname(plain, saPlain, namelen) != 0
-                                || getsockname(groSock, saGro, namelen) != 0) {
-                            throw new IllegalStateException("probe getsockname");
-                        }
-                        MemorySegment data = a.allocate(3000);
-                        int[] lens = new int[] { 1500, 1500 };
-                        MemorySegment bscratch = a.allocate(BATCH_SCRATCH_SIZE);
-                        // GSO send + plain receive: the batch must arrive
-                        // split, first read exactly one segment.
-                        long s = sendSegmentedDatagram(tx, data, lens, 2, 1500,
-                                1500, saPlain, 16, null, bscratch);
-                        MemorySegment rbuf = a.allocate(4096);
-                        MemorySegment scratch = allocateScratch(a);
-                        MemorySegment from = a.allocate(SOCKADDR_STORAGE_SIZE);
-                        MemorySegment to = a.allocate(SOCKADDR_STORAGE_SIZE);
-                        MemorySegment toLen = a.allocate(ValueLayout.JAVA_INT);
-                        int[] segOut = new int[1];
-                        long r = recvDatagram(plain, rbuf, 4096, scratch, from,
-                                to, toLen, segOut);
-                        gso = s == 3000 && r == 1500;
-                        // GSO send + UDP_GRO-enabled receive: a coalesced
-                        // read must carry the cmsg. Any other outcome (no
-                        // merge, silent merge, set failure) keeps the
-                        // receive option off - safe by construction.
-                        if (gso) {
-                            MemorySegment one = a.allocate(ValueLayout.JAVA_INT);
-                            one.set(ValueLayout.JAVA_INT, 0, 1);
-                            if (setsockopt(groSock, SOL_UDP, UDP_GRO, one, 4) == 0) {
-                                s = sendSegmentedDatagram(tx, data, lens, 2, 1500,
-                                        1500, saGro, 16, null, bscratch);
-                                r = recvDatagram(groSock, rbuf, 4096, scratch, from,
-                                        to, toLen, segOut);
-                                gro = s == 3000 && r == 3000 && segOut[0] == 1500;
+        // The probe uses the same LP64 msghdr/cmsg layouts as the runtime
+        // path; never run it on an unsupported ABI.
+        if (QUICHE_AVAILABLE) {
+            try (Arena a = Arena.ofConfined()) {
+                int plain = -1;
+                int groSock = -1;
+                int tx = -1;
+                try {
+                    plain = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+                    groSock = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+                    tx = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+                    if (plain >= 0 && groSock >= 0 && tx >= 0) {
+                        MemorySegment saPlain = a.allocate(SOCKADDR_STORAGE_SIZE);
+                        MemorySegment saGro = a.allocate(SOCKADDR_STORAGE_SIZE);
+                        fillSockaddr(saPlain, new InetSocketAddress("127.0.0.1", 0));
+                        fillSockaddr(saGro, new InetSocketAddress("127.0.0.1", 0));
+                        if (bind(plain, saPlain, 16) == 0 && bind(groSock, saGro, 16) == 0) {
+                            // The ephemeral port arrives back only via
+                            // getsockname(): an FFM downcall does not propagate
+                            // bind(2)'s sockaddr write-back to the caller's
+                            // segment, so reading the port off the bind argument
+                            // would see 0 and every send to it EINVALs (exactly
+                            // how this probe once mis-verdicted a GSO-capable
+                            // host as incapable).
+                            MemorySegment namelen = a.allocate(ValueLayout.JAVA_INT);
+                            namelen.set(ValueLayout.JAVA_INT, 0, 16);
+                            if (getsockname(plain, saPlain, namelen) != 0
+                                    || getsockname(groSock, saGro, namelen) != 0) {
+                                throw new IllegalStateException("probe getsockname");
+                            }
+                            MemorySegment data = a.allocate(3000);
+                            int[] lens = new int[] { 1500, 1500 };
+                            MemorySegment bscratch = a.allocate(BATCH_SCRATCH_SIZE);
+                            // GSO send + plain receive: the batch must arrive
+                            // split, first read exactly one segment.
+                            long s = sendSegmentedDatagram(tx, data, lens, 2, 1500,
+                                    1500, saPlain, 16, null, bscratch);
+                            MemorySegment rbuf = a.allocate(4096);
+                            MemorySegment scratch = allocateScratch(a);
+                            MemorySegment from = a.allocate(SOCKADDR_STORAGE_SIZE);
+                            MemorySegment to = a.allocate(SOCKADDR_STORAGE_SIZE);
+                            MemorySegment toLen = a.allocate(ValueLayout.JAVA_INT);
+                            int[] segOut = new int[1];
+                            long r = recvDatagram(plain, rbuf, 4096, scratch, from,
+                                    to, toLen, segOut);
+                            gso = s == 3000 && r == 1500;
+                            // GSO send + UDP_GRO-enabled receive: a coalesced
+                            // read must carry the cmsg. Any other outcome (no
+                            // merge, silent merge, set failure) keeps the
+                            // receive option off - safe by construction.
+                            if (gso) {
+                                MemorySegment one = a.allocate(ValueLayout.JAVA_INT);
+                                one.set(ValueLayout.JAVA_INT, 0, 1);
+                                if (setsockopt(groSock, SOL_UDP, UDP_GRO, one, 4) == 0) {
+                                    s = sendSegmentedDatagram(tx, data, lens, 2, 1500,
+                                            1500, saGro, 16, null, bscratch);
+                                    r = recvDatagram(groSock, rbuf, 4096, scratch, from,
+                                            to, toLen, segOut);
+                                    gro = s == 3000 && r == 3000 && segOut[0] == 1500;
+                                }
                             }
                         }
                     }
+                } finally {
+                    if (plain >= 0) {
+                        close(plain);
+                    }
+                    if (groSock >= 0) {
+                        close(groSock);
+                    }
+                    if (tx >= 0) {
+                        close(tx);
+                    }
                 }
-            } finally {
-                if (plain >= 0) {
-                    close(plain);
-                }
-                if (groSock >= 0) {
-                    close(groSock);
-                }
-                if (tx >= 0) {
-                    close(tx);
-                }
+            } catch (Throwable t) {
+                // Any probe surprise: both features off, every path behaves as
+                // before they existed.
+                gso = false;
+                gro = false;
             }
-        } catch (Throwable t) {
-            // Any probe surprise: both features off, every path behaves as
-            // before they existed.
-            gso = false;
-            gro = false;
         }
         UDP_GSO_SEND = gso;
         UDP_GRO_RECEIVE = gro;

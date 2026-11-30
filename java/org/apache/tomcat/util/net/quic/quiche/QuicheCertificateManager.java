@@ -17,17 +17,20 @@
 package org.apache.tomcat.util.net.quic.quiche;
 
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
@@ -35,7 +38,8 @@ import java.util.function.Supplier;
 
 import org.apache.juli.logging.Log;
 import org.apache.juli.logging.LogFactory;
-import org.apache.tomcat.util.ExceptionUtils;
+import org.apache.tomcat.util.file.ConfigFileLoader;
+import org.apache.tomcat.util.file.ConfigurationSource;
 import org.apache.tomcat.util.net.SSLHostConfig;
 import org.apache.tomcat.util.net.SSLHostConfigCertificate;
 import org.apache.tomcat.util.net.quic.QuicProtocol;
@@ -54,14 +58,17 @@ import org.apache.tomcat.util.res.StringManager;
  * the entry references a separate chain file, the manager materializes one
  * concatenated PEM (leaf + intermediates) for quiche to load.
  * <p>
- * The config swap on reload is serialized on the endpoint's poll thread
- * (like the OpenSSL transport's {@code QuicCertificateManager.swapConfig}):
- * existing connections keep the config they were created with (a
- * {@code quiche_conn} holds its own reference on the TLS material), new
- * accepts use the new generation. On reload the (blocking) build runs
- * {@link #prepareConfig} off the poll thread and only the fast
+ * The config swap/free is serialized by this manager's monitor (like the
+ * OpenSSL transport's {@code QuicCertificateManager.swapConfig}); when the
+ * poll thread is running, the swap is additionally serialized on that thread
+ * so it cannot race an accept. Existing connections keep the config they
+ * were created with (a {@code quiche_conn} holds its own reference on the TLS
+ * material), new accepts use the new generation. On reload the (blocking)
+ * build runs {@link #prepareConfig} off the poll thread and only the fast
  * {@link #installConfig} swap is submitted to the poll thread, so the slow
- * file/native work never stalls the packet loop.
+ * file/native work never stalls the packet loop. When no poll loop is
+ * running, the endpoint's certificate lifecycle lock serializes a direct
+ * install with start-up and unbind.
  */
 class QuicheCertificateManager {
 
@@ -74,8 +81,9 @@ class QuicheCertificateManager {
      * HTTP/3 needs three (control, QPACK encoder, QPACK decoder). Keep a
      * small headroom for unknown/grease streams, but do not multiply the
      * per-stream read buffers: each client uni stream materializes a full
-     * {@code readBufferSize} buffer, so 128 streams cost 2 MiB per
-     * connection with the default 16 KiB buffer.
+     * {@code readBufferSize} buffer, so the limit of 16 streams costs
+     * 256 KiB per connection with the default 16 KiB buffer (128 streams
+     * would cost 2 MiB).
      */
     private static final long INITIAL_MAX_STREAMS_UNI = 16;
 
@@ -90,6 +98,16 @@ class QuicheCertificateManager {
      * by the poll thread when accepting connections.
      */
     private volatile Config config;
+
+    /**
+     * Set by {@link #release()} and cleared by {@link #initialize()}. The
+     * current configuration can be installed or released concurrently on
+     * lifecycle and JMX threads, so this flag is guarded by this object's
+     * monitor together with the read/set/free sequence. An install that
+     * arrives after release owns the supplied generation and must free it;
+     * otherwise it would leak a config nothing will ever release.
+     */
+    private boolean released;
 
     private final AtomicLong generation = new AtomicLong();
 
@@ -114,6 +132,7 @@ class QuicheCertificateManager {
     static final class Config {
         private final MemorySegment ptr;
         private final File materializedPem;
+        private final File materializedKey;
         private final long generation;
         // The reload trigger that built this generation; part of the object
         // so the install-time log line names the trigger of the generation
@@ -122,10 +141,11 @@ class QuicheCertificateManager {
         // Null for the generation built by initialize().
         private final String reason;
 
-        Config(MemorySegment ptr, File materializedPem, long generation,
-                String reason) {
+        Config(MemorySegment ptr, File materializedPem, File materializedKey,
+                long generation, String reason) {
             this.ptr = ptr;
             this.materializedPem = materializedPem;
+            this.materializedKey = materializedKey;
             this.generation = generation;
             this.reason = reason;
         }
@@ -153,10 +173,11 @@ class QuicheCertificateManager {
      * @throws IOException If the configuration (certificate, key, ALPN)
      *                     could not be built
      */
-    void initialize(SSLHostConfig sslHostConfig) throws IOException {
+    synchronized void initialize(SSLHostConfig sslHostConfig) throws IOException {
         Config newConfig = buildConfig(sslHostConfig, null);
         Config old = config;
         config = newConfig;
+        released = false;
         if (old != null) {
             freeConfig(old);
         }
@@ -199,8 +220,22 @@ class QuicheCertificateManager {
      * @param newConfig A generation from {@link #prepareConfig}, not yet
      *                  installed or discarded. Its stored reason names the
      *                  reload trigger in the log line.
+     *
+     * @return {@code true} if the generation was installed; {@code false} if
+     *         the manager had already been released. On a {@code false}
+     *         return the manager has freed {@code newConfig}, so the caller
+     *         must not discard it again.
      */
-    void installConfig(Config newConfig) {
+    synchronized boolean installConfig(Config newConfig) {
+        if (released) {
+            // A swap after release() would install a generation that nothing
+            // will ever free (the unbind cleanup has already run). Discard it
+            // here and report that ownership was consumed.
+            freeConfig(newConfig);
+            log.info(sm.getString("quicheEndpoint.certificateInstallAfterRelease",
+                    Long.valueOf(newConfig.generation)));
+            return false;
+        }
         Config old = config;
         config = newConfig;
         if (old != null) {
@@ -212,6 +247,7 @@ class QuicheCertificateManager {
         }
         log.info(sm.getString("quicheEndpoint.certificateReloaded",
                 newConfig.reason, Long.valueOf(newConfig.generation)));
+        return true;
     }
 
 
@@ -231,9 +267,10 @@ class QuicheCertificateManager {
      * Releases the current configuration and any materialized PEM file.
      * Called after the poll loop has stopped (no config user can remain).
      */
-    void release() {
+    synchronized void release() {
         Config old = config;
         config = null;
+        released = true;
         if (old != null) {
             freeConfig(old);
         }
@@ -241,23 +278,25 @@ class QuicheCertificateManager {
 
 
     private void freeConfig(Config c) {
+        Error fatalError = null;
         try {
             QuicheBindings.quiche_config_free(c.ptr);
         } catch (Throwable t) {
-            ExceptionUtils.handleThrowable(t);
-            if (log.isDebugEnabled()) {
+            if (t instanceof Error e) {
+                // A failed FFM downcall raises AssertionError (or a
+                // LinkageError). Do not turn a broken binding into a
+                // debug-level free error: finish the Java-side file cleanup
+                // below and rethrow so the endpoint's fatal-binding policy
+                // can record it.
+                fatalError = e;
+            } else if (log.isDebugEnabled()) {
                 log.debug("Error freeing quiche config generation " + c.generation, t);
             }
         }
-        if (c.materializedPem != null) {
-            try {
-                Files.deleteIfExists(c.materializedPem.toPath());
-            } catch (IOException e) {
-                if (log.isDebugEnabled()) {
-                    log.debug("Error deleting materialized certificate file " +
-                            c.materializedPem, e);
-                }
-            }
+        deleteQuietly(c.materializedPem);
+        deleteQuietly(c.materializedKey);
+        if (fatalError != null) {
+            throw fatalError;
         }
     }
 
@@ -292,12 +331,16 @@ class QuicheCertificateManager {
 
         String certFile = certificate.getCertificateFile();
         String keyFile = certificate.getCertificateKeyFile();
-        if (certFile == null || certFile.length() == 0 ||
-                keyFile == null || keyFile.length() == 0) {
+        if (certFile == null || certFile.length() == 0) {
             throw new IOException(sm.getString("quicheEndpoint.certificateLoadFailed",
                     sslHostConfig.getHostName(),
-                    "certificateFile/certificateKeyFile are required by the quiche " +
-                    "transport (keystore and PKCS#12 sources are not supported)"));
+                    "certificateFile is required by the quiche transport " +
+                    "(keystore and PKCS#12 sources are not supported)"));
+        }
+        if (keyFile == null || keyFile.length() == 0) {
+            // Documented Certificate attribute default: the key is in the
+            // certificate file when certificateKeyFile is not configured.
+            keyFile = certFile;
         }
         if (certFile.toLowerCase(java.util.Locale.ENGLISH).endsWith(".p12") ||
                 certFile.toLowerCase(java.util.Locale.ENGLISH).endsWith(".pkcs12")) {
@@ -307,12 +350,44 @@ class QuicheCertificateManager {
                     "transport (PEM files required)"));
         }
 
-        File materialized = null;
+        File materializedPem = null;
+        File materializedKey = null;
         String chainFile = certificate.getCertificateChainFile();
-        String certPath = certFile;
-        if (chainFile != null && chainFile.length() > 0) {
-            materialized = materializeChainPem(certFile, chainFile);
-            certPath = materialized.getAbsolutePath();
+        String certPath;
+        String keyPath;
+        try {
+            URI certUri = configFileUri(certFile);
+            boolean certIncludesChain = certificateCount(certFile) > 1;
+            boolean useChainFile = chainFile != null && chainFile.length() > 0 &&
+                    !certIncludesChain;
+            if (certIncludesChain && chainFile != null && chainFile.length() > 0) {
+                log.warn(sm.getString("quicheEndpoint.chainFileIgnored",
+                        sslHostConfig.getHostName(), certFile, chainFile));
+            }
+            if (useChainFile || !"file".equalsIgnoreCase(certUri.getScheme())) {
+                materializedPem = materializeChainPem(certFile,
+                        useChainFile ? chainFile : null);
+                certPath = materializedPem.getAbsolutePath();
+            } else {
+                // A local file resource: quiche can load it directly, and no
+                // temporary copy (which could include a combined private key)
+                // is needed.
+                certPath = Paths.get(certUri).toString();
+            }
+            URI keyUri = configFileUri(keyFile);
+            if ("file".equalsIgnoreCase(keyUri.getScheme())) {
+                keyPath = Paths.get(keyUri).toString();
+            } else {
+                // Non-file configuration resources (URLs/classpath) cannot be
+                // handed to the native PEM loader; materialize the key with
+                // owner-only permissions and delete it with the generation.
+                materializedKey = materializeKeyPem(keyFile);
+                keyPath = materializedKey.getAbsolutePath();
+            }
+        } catch (IOException e) {
+            deleteQuietly(materializedPem);
+            deleteQuietly(materializedKey);
+            throw e;
         }
 
         MemorySegment cfg = QuicheBindings.quiche_config_new(
@@ -320,15 +395,10 @@ class QuicheCertificateManager {
         if (cfg.equals(MemorySegment.NULL)) {
             IOException ioe = new IOException(
                     sm.getString("quicheEndpoint.configCreateError"));
-            // The config never existed to own the materialized PEM: delete
-            // it here, or it leaks on the restart-per-reload failure path.
-            if (materialized != null) {
-                try {
-                    Files.deleteIfExists(materialized.toPath());
-                } catch (IOException suppressed) {
-                    ioe.addSuppressed(suppressed);
-                }
-            }
+            // The config never existed to own the materialized files: delete
+            // them here, or they leak on the restart-per-reload failure path.
+            deleteQuietly(materializedPem);
+            deleteQuietly(materializedKey);
             throw ioe;
         }
         long gen = generation.incrementAndGet();
@@ -342,11 +412,11 @@ class QuicheCertificateManager {
                         ") failed: " + quicheErrorName(rc)));
             }
             rc = QuicheBindings.quiche_config_load_priv_key_from_pem_file(cfg,
-                    localArena.allocateFrom(keyFile));
+                    localArena.allocateFrom(keyPath));
             if (rc < 0) {
                 throw new IOException(sm.getString("quicheEndpoint.certificateLoadFailed",
                         sslHostConfig.getHostName(),
-                        "quiche_config_load_priv_key_from_pem_file(" + keyFile +
+                        "quiche_config_load_priv_key_from_pem_file(" + keyPath +
                         ") failed: " + quicheErrorName(rc)));
             }
 
@@ -388,6 +458,12 @@ class QuicheCertificateManager {
                 // Actually advertised (initial_max_streams_bidi is a
                 // transport parameter quiche controls), unlike OpenSSL.
                 QuicheBindings.quiche_config_set_initial_max_streams_bidi(cfg, maxStreams);
+                long maxOutstandingSentPackets =
+                        protocol.getMaxOutstandingSentPackets();
+                if (maxOutstandingSentPackets >= 0) {
+                    QuicheBindings.quiche_config_set_max_outstanding_sent_packets(
+                            cfg, maxOutstandingSentPackets);
+                }
             }
             QuicheBindings.quiche_config_set_initial_max_streams_uni(cfg,
                     INITIAL_MAX_STREAMS_UNI);
@@ -409,16 +485,11 @@ class QuicheCertificateManager {
             // throwable is re-thrown unchanged (same propagation an
             // ExceptionUtils.handleThrowable pass-through would give).
             QuicheBindings.quiche_config_free(cfg);
-            if (materialized != null) {
-                try {
-                    Files.deleteIfExists(materialized.toPath());
-                } catch (IOException suppressed) {
-                    e.addSuppressed(suppressed);
-                }
-            }
+            deleteQuietly(materializedPem);
+            deleteQuietly(materializedKey);
             throw e;
         }
-        return new Config(cfg, materialized, gen, reason);
+        return new Config(cfg, materializedPem, materializedKey, gen, reason);
     }
 
 
@@ -475,22 +546,48 @@ class QuicheCertificateManager {
      * alternative here changes the risk.
      */
     private File materializeChainPem(String certFile, String chainFile) throws IOException {
+        List<X509Certificate> certificates = readCertificates(certFile);
+        if (certificates.isEmpty()) {
+            throw new IOException(sm.getString(
+                    "quicheEndpoint.certParseError", certFile));
+        }
+        if (chainFile != null && chainFile.length() > 0 &&
+                certificates.size() <= 1) {
+            certificates.addAll(readCertificates(chainFile));
+        }
+        return materializePem(toPem(certificates), "quiche-cert-", false);
+    }
+
+
+    /**
+     * Materializes a private key PEM for a non-file configuration resource
+     * (URL or classpath). The copy holds secret key material, so its
+     * permissions are tightened to owner-only and a failure to do so is
+     * logged as a warning rather than silently accepting broader access.
+     *
+     * @param keyFile The configuration resource name
+     *
+     * @return The owner-only (where supported) temporary PEM file
+     *
+     * @throws IOException if the resource cannot be read or written
+     */
+    private File materializeKeyPem(String keyFile) throws IOException {
+        return materializePem(readConfigFileBytes(keyFile), "quiche-key-", true);
+    }
+
+
+    private File materializePem(byte[] data, String prefix, boolean sensitive)
+            throws IOException {
         File dir = new File(System.getProperty("java.io.tmpdir", "."));
-        File tmp = File.createTempFile("quiche-cert-", ".pem", dir);
+        File tmp = File.createTempFile(prefix, ".pem", dir);
         File target = null;
         boolean materialized = false;
         try {
-            StringBuilder sb = new StringBuilder();
-            sb.append(new String(Files.readAllBytes(new File(certFile).toPath()),
-                    StandardCharsets.US_ASCII));
-            sb.append('\n');
-            sb.append(new String(Files.readAllBytes(new File(chainFile).toPath()),
-                    StandardCharsets.US_ASCII));
-            Files.write(tmp.toPath(), sb.toString().getBytes(StandardCharsets.US_ASCII));
-            target = new File(dir, "quiche-cert-" + pemFileSequence.incrementAndGet() +
+            Files.write(tmp.toPath(), data);
+            target = new File(dir, prefix + pemFileSequence.incrementAndGet() +
                     "-" + System.nanoTime() + ".pem");
             Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE);
-            tightenPermissions(target);
+            tightenPermissions(target, sensitive);
             materialized = true;
             return target;
         } finally {
@@ -510,7 +607,69 @@ class QuicheCertificateManager {
     }
 
 
-    private void deleteQuietly(File f) {
+    private static byte[] toPem(List<X509Certificate> certificates)
+            throws IOException {
+        StringBuilder sb = new StringBuilder();
+        Base64.Encoder encoder = Base64.getMimeEncoder(64, new byte[] { '\n' });
+        for (X509Certificate certificate : certificates) {
+            try {
+                sb.append("-----BEGIN CERTIFICATE-----\n");
+                sb.append(encoder.encodeToString(certificate.getEncoded()));
+                sb.append("\n-----END CERTIFICATE-----\n");
+            } catch (CertificateException e) {
+                throw new IOException(sm.getString("quicheEndpoint.certParseError",
+                        certificate.getSubjectX500Principal().getName()), e);
+            }
+        }
+        return sb.toString().getBytes(StandardCharsets.US_ASCII);
+    }
+
+
+    private static int certificateCount(String path) throws IOException {
+        return readCertificates(path).size();
+    }
+
+
+    private static List<X509Certificate> readCertificates(String path)
+            throws IOException {
+        try (InputStream in = ConfigFileLoader.getSource()
+                .getResource(path).getInputStream()) {
+            java.security.cert.CertificateFactory cf =
+                    java.security.cert.CertificateFactory.getInstance("X.509");
+            List<X509Certificate> certificates = new ArrayList<>();
+            for (Certificate certificate : cf.generateCertificates(in)) {
+                if (certificate instanceof X509Certificate x509) {
+                    certificates.add(x509);
+                }
+            }
+            return certificates;
+        } catch (CertificateException e) {
+            throw new IOException(sm.getString("quicheEndpoint.certParseError",
+                    path), e);
+        }
+    }
+
+
+    private static byte[] readConfigFileBytes(String path) throws IOException {
+        try (InputStream in = ConfigFileLoader.getSource()
+                .getResource(path).getInputStream()) {
+            return in.readAllBytes();
+        }
+    }
+
+
+    private static URI configFileUri(String path) throws IOException {
+        try (ConfigurationSource.Resource resource =
+                ConfigFileLoader.getSource().getResource(path)) {
+            return resource.getURI();
+        }
+    }
+
+
+    private static void deleteQuietly(File f) {
+        if (f == null) {
+            return;
+        }
         try {
             Files.deleteIfExists(f.toPath());
         } catch (IOException e) {
@@ -521,12 +680,15 @@ class QuicheCertificateManager {
     }
 
 
-    private void tightenPermissions(File f) {
+    private void tightenPermissions(File f, boolean sensitive) {
         try {
             Files.setPosixFilePermissions(f.toPath(),
                     java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
         } catch (UnsupportedOperationException | IOException e) {
-            if (log.isDebugEnabled()) {
+            if (sensitive) {
+                log.warn(sm.getString(
+                        "quicheEndpoint.materializedKeyPermissions", f), e);
+            } else if (log.isDebugEnabled()) {
                 log.debug("Could not tighten permissions of " + f, e);
             }
         }
@@ -575,45 +737,26 @@ class QuicheCertificateManager {
      * @return The parsed chain, or {@code null} if it could not be read
      */
     X509Certificate[] parseChain(SSLHostConfigCertificate certificate) {
-        List<X509Certificate> chain = new ArrayList<>();
+        String certFile = certificate.getCertificateFile();
+        if (certFile == null || certFile.length() == 0) {
+            return null;
+        }
+        List<X509Certificate> chain;
         try {
-            java.security.cert.CertificateFactory cf =
-                    java.security.cert.CertificateFactory.getInstance("X.509");
-            addCertificates(cf, chain, certificate.getCertificateFile());
+            chain = readCertificates(certFile);
             String chainFile = certificate.getCertificateChainFile();
-            if (chainFile != null && chainFile.length() > 0) {
-                addCertificates(cf, chain, chainFile);
+            if (chainFile != null && chainFile.length() > 0 &&
+                    chain.size() <= 1) {
+                chain.addAll(readCertificates(chainFile));
             }
-        } catch (CertificateException | IOException e) {
-            log.warn(sm.getString("quicheEndpoint.certParseError",
-                    certificate.getCertificateFile()), e);
+        } catch (IOException e) {
+            log.warn(sm.getString("quicheEndpoint.certParseError", certFile), e);
             return null;
         }
         if (chain.isEmpty()) {
             return null;
         }
         return chain.toArray(new X509Certificate[0]);
-    }
-
-
-    private void addCertificates(java.security.cert.CertificateFactory cf,
-            List<X509Certificate> chain, String path) throws IOException, CertificateException {
-        if (path == null || path.isEmpty()) {
-            return;
-        }
-        File f = new File(path);
-        if (!f.isFile()) {
-            return;
-        }
-        try (InputStream in = new FileInputStream(f)) {
-            Collection<? extends java.security.cert.Certificate> certs =
-                    cf.generateCertificates(in);
-            for (java.security.cert.Certificate c : certs) {
-                if (c instanceof X509Certificate) {
-                    chain.add((X509Certificate) c);
-                }
-            }
-        }
     }
 
 

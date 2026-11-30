@@ -10,7 +10,7 @@ behaviour.
 | Endpoint | Connector protocol | Native library | Selection |
 |---|---|---|---|
 | OpenSSL QUIC | `org.apache.coyote.http3.Http3OpenSSLProtocol` | OpenSSL 4.x QUIC API (`libssl.so.4`) through FFM | Default backend |
-| quiche | `org.apache.coyote.http3.Http3QuicheProtocol` | Cloudflare quiche 0.30.0 (`libquiche.so`) through FFM | Opt-in |
+| quiche | `org.apache.coyote.http3.Http3QuicheProtocol` | Cloudflare quiche 0.30.1 (`libquiche.so`) through FFM | Opt-in |
 | ngtcp2 | `org.apache.coyote.http3.Http3Ngtcp2Protocol` | ngtcp2 1.16 plus `libngtcp2_crypto_ossl` through FFM, backed by the system OpenSSL 3.5+ TLS stack | Opt-in |
 
 - **OpenSSL** uses the server-side QUIC API in OpenSSL 4.x:
@@ -23,8 +23,13 @@ behaviour.
 - **quiche** uses a Rust QUIC implementation with TLS inside
   `libquiche`. Its phase-1 configuration is a single PEM certificate source,
   so SNI, multiple hosts and the Java keystore/PKCS#12/JKS paths are not
-  available on this backend. Its poll loop is event-gated and its idle cost
-  is the lowest of the three.
+  available on this backend. Client certificate authentication is not
+  supported; `required` verification cannot be honoured and fails the
+  endpoint at bind/start time. Its poll loop is event-gated and its idle cost
+  is the lowest of the three. quiche 0.30.1 also bounds the number of sent
+  packets tracked for loss detection (22,000 by default); the
+  `maxOutstandingSentPackets` connector attribute can raise, lower or disable
+  that bound.
 - **ngtcp2** uses `libngtcp2` for QUIC and `libngtcp2_crypto_ossl` for TLS
   with the system OpenSSL. It preserves the full certificate surface
   (SNI, multiple hosts, PEM/PKCS#12/JKS, PSK) without requiring OpenSSL 4
@@ -42,7 +47,8 @@ reopens.
 ## 2. Measurement method
 
 - Tree: current working tree at the time of measurement, JDK 26.0.2,
-  quiche 0.30.0 release build, OpenSSL 4.x in-tree build, system ngtcp2
+  quiche 0.30.0 release build (the endpoint now requires 0.30.1; these
+  measurements predate the upgrade), OpenSSL 4.x in-tree build, system ngtcp2
   1.16.
 - Server: `output/build` package, connector `maxThreads=150`,
   HTTP/3 UDP connector on port 8444 with the default concurrent-stream
@@ -814,3 +820,162 @@ the `isStreamAborted()` guard on the after-response scans (two volatile reads
 per completed request); the other fixes are cold-path or diagnostic. Raw
 shards are `/home/opencode/h3bench/out.perf2-*.json`. The benchmark base's
 original jar and connector configuration were restored afterwards.
+
+## 20. ngtcp2 defect-fix regression check (2026-11-27)
+
+A quick regression check covered the ngtcp2 transport fixes on top of the
+`4ad988462c` parent (`Merge branch 'apache:main' into main`). The benchmark base
+was `/home/opencode/tomcat-http3`; only `tomcat-coyote-ffm.jar` was swapped, and
+the server was restarted between variants. The current `tomcat-coyote.jar` was
+held fixed for both variants (its source differs from the parent only in
+documentation), so the A/B isolates the ngtcp2 transport classes. The
+documented `8x25` load case (`connections=8`, `streams=25`, `procs=8`, 3 s
+warm-up, 12 s window) was run after a `1x32` JVM-warming run. Host load average
+ranged from about 14 to 26 during the runs, within the shared-host caveat in
+Section 2, and the unrelated local model server was still consuming about
+980 % CPU on a 24-core host. All runs had zero errors.
+
+| tree | runs (rps) | mean rps | us/req |
+|---|---:|---:|---:|
+| parent `4ad988462c` | 82,012.2 / 81,479.5 / 82,753.4 / 80,453.7 | 81,674.7 | 12.0 / 12.1 / 11.9 / 12.2 |
+| current before correction (`bfc19963b1`) | 72,980.4 / 72,416.7 / 72,379.3 / 72,506.1 | 72,570.6 | 13.3 / 13.5 / 13.4 / 13.4 |
+| diagnostic: HEAD with only the M2 change reverted | 82,789.4 / 80,389.7 | 81,589.6 | 11.9 / 12.3 |
+| current corrected (`b8867b50b8`) | 81,552.3 / 80,045.2 / 81,017.3 / 83,860.1 | 81,618.7 | 12.1 / 12.3 / 12.2 / 11.8 |
+
+The first current runs were reproducibly about 11 % below the parent
+(72.6k vs 81.7k mean rps, 13.4 vs 12.05 µs/req). Bisecting with built jars
+showed that the M2 change in `Ngtcp2Bindings.streamClose()` was responsible:
+it suppressed the synthetic terminal FIN edge for client bidirectional request
+streams after the handler discarded the wrapper, so the worker-side cleanup no
+longer drained trailing bytes and returned their connection flow-control
+credit. This is the same interaction described for an earlier regression in
+Section 11 (2026-11-17). Reverting only that guard on top of HEAD recovered
+throughput to the parent level, confirming the cause.
+
+The correction (`b8867b50b8`) keeps the request-stream terminal edge while
+retaining the `readReported` clear, so the later terminal edge is still
+delivered. The endpoint's existing tombstone and counted-active-stream flag
+recognise the resulting late duplicate and do not count it as a new request.
+After the correction the current mean is within 0.1 % of the parent (81.62k vs
+81.67k rps) and 0.05 µs/req of it; the four current runs overlap the parent
+range. Against the report, the corrected tree sits inside the documented
+ngtcp2 `8x25` spread (Sections 8-11 and 18-19: roughly 76.2-84.1k rps /
+11.8-13.1 µs/req), while the parent measured in the same window is at the same
+level. No measurable regression remains after the correction.
+
+The full ngtcp2 HTTP/3 suite passes after the correction (603 tests, 0
+failures, 6 skipped). Raw shards are `/home/opencode/h3bench/out.cur*`,
+`out.par*`, `out.fix*` and `out.m2*`. The benchmark base's original jars and
+connector configuration were restored afterwards.
+
+## 21. Post-defect-fix ngtcp2 performance check (2026-11-28)
+
+A quick regression check covered the sequential ngtcp2 defect fixes applied
+on top of `cc631de3a6` (the Section 20 corrected tree). The benchmark base
+was `/home/opencode/tomcat-http3`; only `tomcat-coyote.jar` and
+`tomcat-coyote-ffm.jar` were swapped, the connector was changed to
+`Http3Ngtcp2Protocol`, and the server was restarted between the benchmark
+configuration and the restored baseline. Host load average was about
+16-20 during the runs, within the shared-host caveat in Section 2, and all
+runs had zero errors. The documented `8x25` load case (`connections=8`,
+`streams=25`, `procs=8`, 3 s warm-up, 12 s window) was run after a `1x32`
+JVM-warming run.
+
+| shape | runs (rps) | mean rps | us/req | poller % |
+|---|---:|---:|---:|---:|
+| 8x25 | 84,219.4 / 81,601.6 | 82,910.5 | 11.7 / 12.1 | 98.67 |
+| 32x32 | 76,097.5 | 76,097.5 | 13.0 | 99.00 |
+
+The current `8x25` mean matches the Section 10.2 after-optimization result
+(82,891.9 / 11.95) and sits inside the documented ngtcp2 spread from
+Sections 8-11 and 18-20 (about 76.2-84.1k rps / 11.8-13.1 µs/req). The
+`32x32` result is within the 74.3-81.3k rps / 11.7-12.7 µs/req range
+reported for that shape in Sections 13-14. The warm-up `1x32` run was
+client-limited (11,584.3 rps / 20.7 µs/req, client 99.7 %), so it is not a
+server comparison.
+
+No measurable regression attributable to the defect fixes was found, so no
+source bisection was required. The benchmark base's original jars and
+connector configuration were restored afterwards.
+
+## 22. Unpushed-fix quiche regression check (2026-11-30)
+
+A quick regression check covered the sequential quiche transport fixes applied
+on top of parent `eb12ca05a4` (the tree before the F1-F12 defect fixes, now at
+`6ad90c647b`). The benchmark base was `/home/opencode/tomcat-http3`; only
+`tomcat-coyote-ffm.jar` was swapped (the `tomcat-coyote.jar` files built from
+the current and parent trees are byte-identical), the connector was changed to
+`Http3QuicheProtocol`, and the server was restarted between variants. The
+documented `8x25` load case (`connections=8`, `streams=25`, `procs=8`, 3 s
+warm-up, 12 s window) and a `32x32` context run were started after a `1x32`
+JVM-warming run. Host load average was about 13.6-14.3 during the runs, within
+the shared-host caveat in Section 2, and all runs had zero errors.
+
+| shape | variant | runs (rps) | mean rps | us/req | poller % |
+|---|---|---:|---:|---:|---:|
+| 8x25 | current quiche fixes | 90,967.2 / 91,163.3 | 91,065.3 | 10.9 / 10.9 | 99.00 / 98.92 |
+| 8x25 | parent `eb12ca05a4` | 91,043.6 | 91,043.6 | 10.9 | 99.25 |
+| 32x32 | current quiche fixes | 87,663.8 | 87,663.8 | 11.3 | 98.91 |
+| 32x32 | parent `eb12ca05a4` | 87,510.2 | 87,510.2 | 11.3 | 99.16 |
+
+The current `8x25` mean is within 0.03 % of its parent (91.07k versus 91.04k
+rps) and matches the recent quiche report (Sections 18-19: 90.5-90.7k rps /
+10.9 us/req) inside the host-noise band. The current `32x32` result is 0.18 %
+above the parent measured in the same host window; both are below the older
+Section 4 quiche `32x32` number (93.2k / 10.6 us/req), but the parent shows the
+same level, so that absolute difference is host state rather than a transport
+change.
+
+No measurable regression attributable to the quiche defect fixes was found, so
+no source bisection was required. The only steady-state additions are the
+eventfd counter restore in the poll-loop consume path, the off-thread
+protocol-data kick, and narrow close/teardown liveness guards; poller and JVM
+CPU stayed at the parent level in both shapes. Raw shards are
+`/home/opencode/h3bench/out.cur*` and `out.par*`. The benchmark base's original
+jars and connector configuration were restored afterwards.
+
+## 23. Post-sequential-fix quiche performance check (2026-11-30)
+
+A quick regression check covered the second round of sequential quiche fixes
+(the D1-D12 and L1-L8 series) applied after the Section 22 tree. The benchmark
+base was `/home/opencode/tomcat-http3`; both `tomcat-coyote.jar` and
+`tomcat-coyote-ffm.jar` were swapped because the fixes include Java HTTP/3
+changes as well as quiche transport changes. The connector was changed to
+`Http3QuicheProtocol`, and the server was restarted between the current tree
+and the saved pre-change jars. The documented `8x25` load case
+(`connections=8`, `streams=25`, `procs=8`, 3 s warm-up, 12 s window) was run
+after a `1x32` JVM-warming run. Host load average ranged from about 8.8 to
+26.6 during the runs, within the shared-host caveat in Section 2, and all
+measured runs had zero errors.
+
+| shape | variant | runs (rps) | mean rps | us/req | poller % |
+|---|---|---:|---:|---:|---:|
+| 8x25 | current sequential-fix tree | 90,809.2 / 90,424.0 | 90,616.6 | 10.9 / 11.0 | 98.92 / 99.08 |
+| 8x25 | saved pre-change jars | 91,678.3 / 90,222.0 | 90,950.2 | 10.8 / 10.9 | 98.92 / 98.67 |
+| 1x32 | current sequential-fix tree | 5,620.3 / 6,432.1 | client-limited | 35.7 / 37.2 | 20.08 / 23.92 |
+| 32x32 | current sequential-fix tree | 16,306.8 | client-limited | 20.7 | 33.75 |
+
+The current `8x25` mean is 0.37 % below the saved pre-change baseline on the
+same host (90.62k versus 90.95k rps) and 0.9 % above it in µs/req (10.95
+versus 10.85); poller CPU is identical at about 99 %. This is inside the
+run-to-run noise band and matches the Section 22 A/B (91.07k current versus
+91.04k parent). The absolute difference from the older Section 4 `8x25`
+number (93.91k / 10.6 µs/req) is host state, not a transport change: the saved
+pre-change jars measured at the same 90.2-91.7k / 10.8-10.9 level in this
+window.
+
+The `1x32` runs were client-limited (93-100 % client CPU) and therefore not a
+server comparison. The `32x32` run was heavily client-limited (client 29.8 %,
+poller 33.75 %) under the high host load and is likewise not usable as a
+server regression measurement; the server-bound `8x25` shape is the
+comparison of record here.
+
+No measurable regression attributable to the sequential fixes was found, so
+no source bisection was required. The only steady-state additions are the
+read-buffer synchronization, interest/terminal-capacity retry bookkeeping,
+endpoint-running checks in blocking waits, and the receive-flags diagnostic;
+the reduced-copy stream write is a performance improvement. Poller and JVM
+CPU did not increase at the server-bound shape. Raw shards are
+`/home/opencode/h3bench/out.curquiche*`, `out.cur2quiche*` and
+`out.basequiche*`. The benchmark base's original jars and connector
+configuration were restored afterwards.

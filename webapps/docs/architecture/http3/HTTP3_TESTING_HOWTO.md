@@ -422,10 +422,16 @@ auto-issues more CIDs.
 
 ### 10.1 Running the server on quiche
 
-libquiche 0.30.0 is prebuilt locally under
-`/home/opencode/quiche-0.30.0/target/` (`release`, or `debug` for debug
+libquiche 0.30.1 is prebuilt locally under
+`/home/opencode/quiche-0.30.1/target/` (`release`, or `debug` for debug
 info) and already on the library path, so nothing to build - just switch
-the 8444 connector in `conf/server.xml` to the quiche protocol class:
+the 8444 connector in `conf/server.xml` to the quiche protocol class.
+The endpoint requires quiche 0.30.1 or later within the 0.30 series: earlier
+0.30 builds are rejected at bind time because the endpoint relies on its
+stream FIN/reset fixes and on the sent-packet limit introduced in 0.30.1.
+If you rebuild libquiche yourself, use the `ffi` cargo feature
+(`cargo build --release -p quiche --features ffi`); a default cargo build
+does not export the C symbols the FFM bindings need.
 
 ```xml
 <Connector port="8444"
@@ -478,13 +484,15 @@ endpoint. The curl and browser checks from sections 2-9 work unchanged.
   suite's other tests use the aioquic probe client and skip only when
   python3/aioquic are missing.
 
-With the quiche endpoint active, ~14 tests skip themselves by design:
+With the quiche endpoint active, 21 tests skip themselves by design:
 SNI/multi-certificate/keystore/reload cases (phase-1 single-PEM
-limitation) and a few OpenSSL-specific connection-close assertions.
-Expected full-suite shape as of writing (JDK 26 test JVM): `run=250
-skipped=0` with OpenSSL at 250/0/0, and `run=250 skipped=19` (11 SNI /
-keystore cases, 5 PSK cases, 3 OpenSSL-specific close-assertion cases)
-with quiche at 0 failures. Earlier quiche-only
+limitation), the 5 PSK cases (quiche has its own TLS stack), and a few
+transport-specific connection-close assertions. Conversely, the
+quiche-only `maxOutstandingSentPackets` validation tests skip on the
+OpenSSL and ngtcp2 transports. Expected full-suite shape
+as of writing (JDK 26 test JVM): `run=606 skipped=4` with OpenSSL, and
+`run=606 skipped=21` with quiche at 0 failures; the ngtcp2 suite is
+`run=606 skipped=8`. Earlier quiche-only
 failures and load flakes (RESET_STREAM surfacing as EOF to async read
 listeners instead of an error, missing stream FIN after an ACKed body,
 stalled async/blocking response writes when connection-level
@@ -492,10 +500,10 @@ flow-control credit reopened without a writable edge, dropped
 readable/writeable dispatches under parallel load) are fixed: the
 endpoint now captures the one-shot quiche reset error on the poll
 thread and the processor surfaces it to the handler like HTTP/2 does,
-the wrapper holds back the final bytes of a response and sends them
-with the FIN flag (so the FIN rides on a data-bearing frame that loss
-recovery retransmits, instead of a zero-length FIN that quiche can
-collect along with an ACKed-complete stream), the endpoint
+the wrapper concludes a response with a zero-length FIN (quiche 0.30.1
+tracks FIN acknowledgement separately, so the FIN is retransmitted until
+acknowledged and the stream is not collected early; the previous
+128-byte FIN-tail holdback is no longer needed), the endpoint
 level-re-arms write readiness from `quiche_conn_stream_capacity`
 (including OPEN_WRITE dispatch for async write listeners), and retries
 event deliveries whose processing claim was busy instead of dropping

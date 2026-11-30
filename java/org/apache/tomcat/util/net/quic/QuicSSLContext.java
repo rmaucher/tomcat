@@ -31,13 +31,15 @@ import org.apache.tomcat.util.net.SSLContext;
 
 /**
  * A minimal {@link SSLContext} implementation used by the QUIC endpoints
- * ({@code org.apache.tomcat.util.net.quic.openssl.QuicOpenSSLEndpoint} and
- * {@code org.apache.tomcat.util.net.quic.quiche.QuicheEndpoint}) to expose
+ * ({@code org.apache.tomcat.util.net.quic.openssl.QuicOpenSSLEndpoint},
+ * {@code org.apache.tomcat.util.net.quic.quiche.QuicheEndpoint} and
+ * {@code org.apache.tomcat.util.net.quic.ngtcp2.Ngtcp2Endpoint}) to expose
  * the TLS information configured for a certificate to consumers that read it
  * through the certificate's SSLContext (the Manager application, the
  * certificate expiry checks and JMX).
  * <p>
- * The QUIC endpoints perform every handshake natively (OpenSSL or quiche),
+ * The QUIC endpoints perform every handshake natively (OpenSSL, including the
+ * OpenSSL TLS stack used through ngtcp2, or quiche),
  * so there is no real SSLContext behind it. This context therefore only reports the
  * configured certificate data: {@link #getCertificateChain(String)} returns
  * the chain the endpoint presents for the certificate and

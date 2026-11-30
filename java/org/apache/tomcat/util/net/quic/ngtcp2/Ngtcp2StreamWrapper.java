@@ -133,6 +133,22 @@ public class Ngtcp2StreamWrapper implements QuicStream {
     private volatile boolean lateDuplicate;
 
     /**
+     * Whether this bidirectional stream contributed one slot to the protocol
+     * manager's active-stream count. Late duplicates and other wrappers that
+     * never incremented the count must not decrement it when they close.
+     */
+    private volatile boolean countedActiveStream;
+
+    /**
+     * Whether {@code QuicConnectionManager.serverUniStreamCreated()} has been
+     * called for this server-initiated unidirectional stream. The notification
+     * is delayed until the native stream is open and any initialization data
+     * has been accepted, so the protocol does not treat a blocked stream as
+     * ready. Poll thread only.
+     */
+    private boolean serverUniCreationNotified;
+
+    /**
      * Whether the endpoint has removed this stream from its bookkeeping.
      * Set on the poll thread by the endpoint's stream close paths.
      */
@@ -420,6 +436,30 @@ public class Ngtcp2StreamWrapper implements QuicStream {
 
 
     /**
+     * Records that this bidirectional stream was counted in the protocol
+     * manager's active-stream limit. Called on the poll thread when the
+     * stream is first promoted.
+     */
+    void setCountedActiveStream() {
+        countedActiveStream = true;
+    }
+
+
+    /**
+     * Clears the counted flag, reporting whether this stream was counted.
+     * The close paths use the return value to decrement the manager count
+     * exactly once (late duplicates were never counted).
+     *
+     * @return {@code true} if this stream had contributed a count slot
+     */
+    boolean clearCountedActiveStream() {
+        boolean counted = countedActiveStream;
+        countedActiveStream = false;
+        return counted;
+    }
+
+
+    /**
      * Sets the write buffer for pending data.
      *
      * @param buffer The write buffer
@@ -437,6 +477,26 @@ public class Ngtcp2StreamWrapper implements QuicStream {
     @Override
     public ByteBuffer getWriteBuffer() {
         return writeBuffer;
+    }
+
+
+    /**
+     * Whether the protocol manager has been notified that this server-
+     * initiated unidirectional stream is created and ready for use.
+     *
+     * @return {@code true} once the creation notification was sent
+     */
+    boolean isServerUniCreationNotified() {
+        return serverUniCreationNotified;
+    }
+
+
+    /**
+     * Records that the protocol manager was notified that this server-
+     * initiated unidirectional stream is created and ready for use.
+     */
+    void setServerUniCreationNotified() {
+        serverUniCreationNotified = true;
     }
 
 

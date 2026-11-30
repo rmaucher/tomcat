@@ -54,7 +54,13 @@
   <a href="http.html">HTTP Connector</a> document. The OpenSSL QUIC endpoint
   accepts PEM files (with the key and certificate chain supplied separately),
   PKCS#12 files and Java keystores; the quiche endpoint currently loads its
-  certificate from PEM files.</p>
+  certificate from PEM files. The quiche endpoint serves only the default TLS
+  host with one PEM certificate/key pair: it does not select certificates
+  from SNI, does not support multiple hosts or multiple certificate entries,
+  and does not support PKCS#12, Java keystores or TLS 1.3 external pre-shared
+  keys. Its TLS 1.3 cipher suites are fixed in the native quiche stack; the
+  connector <code>ciphers</code> setting cannot restrict them, and JMX
+  reports the fixed suite list.</p>
 
   <p>HTTP/3 support requires the FFM bindings to be compiled into the build
   (a current JDK) plus a usable QUIC transport: for
@@ -67,9 +73,10 @@
   1.26.x series plus libngtcp2_crypto_ossl backed by the system OpenSSL
   3.5 or later
   (ngtcp2 uses a normal TLS server context rather than the OpenSSL QUIC API).
-  The OpenSSL QUIC transport's native socket/wake-up layer is currently
-  implemented for Linux LP64. On other platforms the connector reports itself
-  unavailable at bind time rather than binding with a mismatched native ABI.
+  The OpenSSL QUIC transport's native socket/wake-up layer and the quiche
+  transport's FFM layouts/constants are currently implemented for Linux LP64.
+  On other platforms the corresponding connector reports itself unavailable at
+  bind time rather than binding with a mismatched native ABI.
   The connector
   fails at bind time when the selected transport is unusable. The sample
   <code>conf/server.xml</code> also configures a TLS connector on the TCP
@@ -220,7 +227,11 @@
       <code>9223372036854</code> (the largest millisecond value whose
       conversion to microseconds does not overflow a Java <code>long</code>)
       are rejected with an <code>IllegalArgumentException</code>. If not
-      specified, a default of <code>30000</code> (30 seconds) is used.</p>
+      specified, a default of <code>30000</code> (30 seconds) is used. For
+      the quiche endpoint, changing this attribute at runtime rebuilds the
+      native transport configuration; the new value applies to new
+      connections, while existing connections keep the value they were
+      created with.</p>
     </attribute>
 
     <attribute name="maxConcurrentStreams" required="false">
@@ -232,7 +243,11 @@
       open more active streams than this limit, the additional streams are
       refused. The effective limit is clamped to the limit the QUIC transport
       actually advertises to the peer. If not specified, a default of
-      <code>100</code> is used.</p>
+      <code>100</code> is used. For the quiche endpoint, a runtime change is
+      enforced for new connections, but the QUIC transport parameter advertised
+      to peers is rebuilt only on a certificate reload or a full
+      stop/unbind/rebind startup; existing connections keep the advertised
+      limit they were created with.</p>
     </attribute>
 
     <attribute name="maxFieldSectionSize" required="false">
@@ -274,6 +289,26 @@
       expansion applies while decoding QPACK encoder-stream insertions,
       bounded by the advertised dynamic-table capacity rather than by
       <code>maxFieldSectionSize</code>.</p>
+    </attribute>
+
+    <attribute name="maxOutstandingSentPackets" required="false">
+      <p>The maximum number of sent packets the quiche QUIC transport may
+      track for loss detection before it closes the connection with a
+      <code>PROTOCOL_VIOLATION</code> transport error. This attribute is
+      honoured only by the quiche endpoint
+      (<code>Http3QuicheProtocol</code>); the OpenSSL and ngtcp2 transports
+      do not use it.</p>
+      <p>The limit bounds the memory used for sent-packet records under ACK
+      starvation. It should be larger than the expected maximum congestion
+      window, in packets, otherwise connections that make progress over a
+      high-bandwidth, high-latency path can be closed. If not specified, a
+      value of <code>-1</code> leaves quiche's default of
+      <code>22000</code> packets in place. A value of <code>0</code>
+      disables the bound, so memory used to track sent packets is no longer
+      bounded. Values less than <code>-1</code> are rejected with an
+      <code>IllegalArgumentException</code>. A runtime change rebuilds the
+      quiche native configuration and applies to new connections; existing
+      connections keep the value they were created with.</p>
     </attribute>
 
     <attribute name="noCompressionEncodings" required="false">
@@ -395,12 +430,18 @@
     </attribute>
 
     <attribute name="pollTimeoutMs" required="false">
-      <p>The timeout, in milliseconds, used for each iteration of the
-      endpoint's QUIC poll loop. Smaller values reduce event latency at the
-      cost of more frequent wake-ups. Values outside the range
-      <code>1</code> to <code>60000</code> are rejected with a warning and
-      the previous value is retained. If not specified, a default of
-      <code>10</code> is used.</p>
+      <p>The timeout, in milliseconds, applied to a QUIC poll-loop iteration
+      while deferred connection replays or pending protocol-data flushes are
+      queued. Other iterations use the endpoint's fixed queued-work or idle
+      cadence, and every wait is additionally bounded by the earliest QUIC
+      timer and capped at <code>1000</code> ms to bound shutdown
+      responsiveness. Smaller values shorten the latency of deferred work at
+      the cost of more frequent wake-ups. Values outside the range
+      <code>1</code> to <code>60000</code> are rejected with a warning and the
+      previous value is retained. If not specified, a default of
+      <code>10</code> is used. The quiche endpoint applies this attribute to
+      deferred replays and protocol-data flushes as described; the OpenSSL
+      endpoint uses the same value for its active-loop cadence.</p>
     </attribute>
 
     <attribute name="readBufferSize" required="false">
@@ -410,12 +451,20 @@
       most <code>65536</code> bytes by the quiche endpoint, whose native read
       buffer is capped at the maximum datagram size; the OpenSSL endpoint
       reads up to the buffer's remaining capacity in a single call. Either
-      way, larger values are filled by repeated reads. Control-stream frames
+      way, larger values are filled by repeated reads. For the quiche
+      endpoint this attribute sizes the client-initiated unidirectional
+      stream buffers (the HTTP/3 control and QPACK streams); request
+      (bidirectional) streams use the connector's
+      <code>socket.appReadBufSize</code> for handler reads plus a fixed
+      <code>1024</code>-byte pre-read buffer. Control-stream frames
       and QPACK encoder-stream instructions are re-assembled in this buffer;
       a value substantially below the largest SETTINGS frame or QPACK
       instruction the deployment must accept causes conformant peers to be
       rejected with <code>H3_EXCESSIVE_LOAD</code> rather than merely slowed
-      down. If not specified, a default of <code>16384</code> is used.</p>
+      down. There is no upper bound on this attribute; size it together with
+      the configured connection count and the 16-stream client
+      unidirectional-stream limit. If not specified, a default of
+      <code>16384</code> is used.</p>
     </attribute>
 
     <attribute name="dueTickFloorMs" required="false">
@@ -571,12 +620,14 @@
   only presents no certificate; a connection that does not offer a usable
   identity then fails the handshake.</p>
 
-  <p>Client certificates (mutual TLS) are not supported: the
+  <p>Client certificates (mutual TLS) are not supported: no client
+  certificate is requested during the TLS handshake. The
   <strong>certificateVerification</strong> attribute of
-  <strong>SSLHostConfig</strong> is ignored by all QUIC endpoints and no
-  client certificate is ever requested during the TLS handshake. The quiche
-  endpoint logs a warning at start-up when the attribute is configured with a
-  value other than <code>none</code>.</p>
+  <strong>SSLHostConfig</strong> is ignored for <code>none</code> and
+  <code>optional</code>; the quiche endpoint logs a warning when
+  <code>optional</code> is configured. A <code>required</code> verification
+  cannot be honoured by the quiche endpoint, so its connector fails at
+  bind/start time instead of silently accepting unauthenticated clients.</p>
 
   <p>TLS session resumption is supported by all QUIC endpoints through
   TLS 1.3 session tickets: the server issues a ticket after each handshake

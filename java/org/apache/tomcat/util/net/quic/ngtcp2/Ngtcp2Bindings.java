@@ -56,11 +56,12 @@ import org.apache.tomcat.util.openssl.openssl_h;
  * native struct layouts.
  * <p>
  * Target ABI: ngtcp2 1.16.x and 1.26.x. The layout constants below were
- * generated from the installed 1.16 headers and the binding passes the
- * versioned slices CALLBACKS_V2, SETTINGS_V3 and TRANSPORT_PARAMS_V1. This
- * assumes those slices keep their 1.16 offsets/lengths in 1.26; if a future
- * header changes them, these constants must be re-validated. The runtime
- * accepts only the 1.16.x/1.26.x version ranges accordingly.
+ * generated and validated against the installed 1.16 headers; the binding
+ * passes the versioned slices CALLBACKS_V2, SETTINGS_V3 and
+ * TRANSPORT_PARAMS_V1. The 1.26 acceptance assumes those slices keep their
+ * 1.16 offsets/lengths - it is a runtime-gate policy, not a separately
+ * proven 1.26 layout. Re-validate these constants before widening the gate
+ * if a header changes a slice.
  */
 public final class Ngtcp2Bindings {
 
@@ -71,6 +72,8 @@ public final class Ngtcp2Bindings {
             org.apache.juli.logging.LogFactory.getLog(Ngtcp2Bindings.class);
     private static final org.apache.tomcat.util.res.StringManager sm =
             org.apache.tomcat.util.res.StringManager.getManager(Ngtcp2Bindings.class);
+    /** Time-window rate limit for accept-time binding failure warnings. */
+    private static volatile long lastAcceptFailureLogMs;
 
     static final int NGTCP2_MAX_CONN_ID_LEN = 20;
     static final int NGTCP2_MAX_UDP_PAYLOAD_SIZE = 1200;
@@ -81,8 +84,8 @@ public final class Ngtcp2Bindings {
      * HTTP/3 needs three (control, QPACK encoder, QPACK decoder). Keep a
      * small headroom for unknown/grease streams, but do not multiply the
      * per-stream read buffers: each client uni stream materializes a full
-     * {@code readBufferSize} buffer, so 128 streams cost 2 MiB per
-     * connection with the default 16 KiB buffer.
+     * {@code readBufferSize} buffer, so this limit of 16 streams costs about
+     * 256 KiB per connection with the default 16 KiB buffer.
      */
     private static final long INITIAL_MAX_STREAMS_UNI = 16;
 
@@ -97,9 +100,10 @@ public final class Ngtcp2Bindings {
     private static final long INITIAL_MAX_STREAM_DATA = 16L * 1024 * 1024;
 
     // quiche-compatible facade return values used by the ported endpoint.
-    // These are binding-only codes, not native ngtcp2 values (native codes
-    // are all in the -2xx range; see the NGTCP2_ERR_* constants below). The
-    // wrappers classify write results through
+    // These are binding-only codes, not native ngtcp2 values. Native errors
+    // are mostly in the -2xx range, plus NGTCP2_ERR_CALLBACK_FAILURE (-502);
+    // the facade reserves the small negative values below. The wrappers
+    // classify write results through
     // {@link #isTerminalStreamWriteError(long)} so the two sets cannot drift
     // into inconsistent terminal lists.
     static final long NGTCP2_ERR_DONE = -1;
@@ -130,8 +134,11 @@ public final class Ngtcp2Bindings {
     static final int NGTCP2_ERR_DRAINING = -224;
     static final int NGTCP2_ERR_RETRY = -231;
     static final int NGTCP2_ERR_DROP_CONN = -232;
-    private static final int NGTCP2_ERR_IDLE_CLOSE = -238;
-    private static final int NGTCP2_ERR_CALLBACK_FAILURE = -502;
+    static final int NGTCP2_ERR_IDLE_CLOSE = -238;
+    static final int NGTCP2_ERR_CALLBACK_FAILURE = -502;
+
+    /** Upper bound of the reused native reason buffers (logging only). */
+    private static final int REASON_BUFFER_SIZE = 1024;
 
     /**
      * Whether a stream write result means the stream can never accept more
@@ -151,6 +158,34 @@ public final class Ngtcp2Bindings {
                 rc == NGTCP2_ERR_FINAL_SIZE ||
                 rc == NGTCP2_ERR_STREAM_SHUT_WR ||
                 rc == NGTCP2_ERR_STREAM_NOT_FOUND;
+    }
+
+
+    /**
+     * Whether a stream-capacity result means the write side is permanently
+     * unusable (any negative capacity).
+     *
+     * @param capacity The capacity returned by
+     *                 {@link #ngtcp2_conn_stream_capacity(MemorySegment, long)}
+     *
+     * @return {@code true} for a terminal write state
+     */
+    static boolean isTerminalWriteCapacity(long capacity) {
+        return capacity < 0;
+    }
+
+
+    /**
+     * Whether a stream-capacity result is a temporary would-block (zero
+     * capacity).
+     *
+     * @param capacity The capacity returned by
+     *                 {@link #ngtcp2_conn_stream_capacity(MemorySegment, long)}
+     *
+     * @return {@code true} when no bytes can be admitted right now
+     */
+    static boolean isWriteBlockedCapacity(long capacity) {
+        return capacity == 0;
     }
 
     private static final int NGTCP2_SETTINGS_V3 = 3;
@@ -707,8 +742,15 @@ public final class Ngtcp2Bindings {
 
         MemorySegment alpnData = MemorySegment.NULL;
         MemorySegment sniData = MemorySegment.NULL;
-        MemorySegment errorReasonData = MemorySegment.NULL;
-        MemorySegment peerReasonData = MemorySegment.NULL;
+        /*
+         * Fixed reason-log buffers: local and peer error reasons are read
+         * repeatedly (RETRY is non-terminal, close detection may poll the
+         * peer error more than once). Allocating a fresh arena copy on every
+         * read would grow native memory with the error rate; reuse these
+         * bounded buffers instead.
+         */
+        final MemorySegment localReasonBuf;
+        final MemorySegment peerReasonBuf;
 
         /** Thread the connection state is confined to (the poll thread). */
         final Thread ownerThread;
@@ -732,6 +774,8 @@ public final class Ngtcp2Bindings {
             this.sendVecs = arena.allocate(64L * VEC_SIZE);
             this.datalenSeg = arena.allocate(ValueLayout.JAVA_LONG);
             this.ccerr = arena.allocate(CCERR_SIZE);
+            this.localReasonBuf = arena.allocate(REASON_BUFFER_SIZE);
+            this.peerReasonBuf = arena.allocate(REASON_BUFFER_SIZE);
         }
 
         StreamState stream(long id) {
@@ -946,13 +990,6 @@ public final class Ngtcp2Bindings {
         }
     }
 
-    private static void writeCid(MemorySegment cid, long offset, byte[] data, int len) {
-        cid.set(ValueLayout.JAVA_LONG, offset + CID_DATALEN, (long) len);
-        if (len > 0) {
-            cid.asSlice(offset + CID_DATA, len).asByteBuffer().put(data, 0, len);
-        }
-    }
-
     private static int cryptoOsslInit() {
         try {
             return (int) cryptoOsslInit$handle.invokeExact();
@@ -1114,7 +1151,12 @@ public final class Ngtcp2Bindings {
             CONN_STATES.put(Long.valueOf(conn.address()), state);
             return conn;
         } catch (Throwable t) {
-            if (log.isDebugEnabled()) {
+            long now = System.currentTimeMillis();
+            if (now - lastAcceptFailureLogMs >= 60_000L) {
+                lastAcceptFailureLogMs = now;
+                log.warn(sm.getString("ngtcp2Bindings.acceptFailure",
+                        String.valueOf(t)), t);
+            } else if (log.isDebugEnabled()) {
                 log.debug("ngtcp2_accept_custom failed", t);
             }
             // Free anything created before the failure. The explicit error
@@ -1198,7 +1240,12 @@ public final class Ngtcp2Bindings {
             }
             return 0;
         } catch (Throwable t) {
-            return -1;
+            // Distinct from -1 (malformed/oversized header): a binding
+            // invocation failure must not be treated as a bad packet.
+            if (log.isDebugEnabled()) {
+                log.debug("ngtcp2_header_info binding failure", t);
+            }
+            return NGTCP2_ERR_CALLBACK_FAILURE;
         }
     }
 
@@ -1218,8 +1265,12 @@ public final class Ngtcp2Bindings {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment versions = arena.allocate(ValueLayout.JAVA_INT);
             versions.set(ValueLayout.JAVA_INT, 0, 1);
+            // Set bit 0x40 of the Version Negotiation Unused field so the
+            // packet appears to have the Fixed Bit, as recommended by
+            // RFC 9000 Section 17.2.1 for middlebox demultiplexing.
             return (long) ngtcp2PktWriteVersionNegotiation$handle.invokeExact(
-                    dest, destLen, (byte) (RANDOM.nextInt() & 0x3F), dcid, dcidLen,
+                    dest, destLen,
+                    (byte) (0x40 | (RANDOM.nextInt() & 0x3F)), dcid, dcidLen,
                     scid, scidLen, versions, 1L);
         } catch (Throwable t) {
             return -1;
@@ -1230,7 +1281,9 @@ public final class Ngtcp2Bindings {
             MemorySegment recvInfo) {
         ConnState st = state(conn);
         if (st == null) {
-            return -1;
+            // An unregistered native connection is a binding/state failure,
+            // not the -1 DONE sentinel the receive facade also uses.
+            return NGTCP2_ERR_CALLBACK_FAILURE;
         }
         try {
             MemorySegment from = recvInfo.get(openssl_h.C_POINTER, RECV_INFO_FROM);
@@ -1253,7 +1306,11 @@ public final class Ngtcp2Bindings {
             st.sendBlocked = false;
             return len;
         } catch (Throwable t) {
-            return -1;
+            noteError(st, NGTCP2_ERR_CALLBACK_FAILURE);
+            if (log.isDebugEnabled()) {
+                log.debug("ngtcp2_conn_recv binding failure", t);
+            }
+            return NGTCP2_ERR_CALLBACK_FAILURE;
         }
     }
 
@@ -1329,7 +1386,16 @@ public final class Ngtcp2Bindings {
                         continue;
                     }
                     long capacity = nativeCapacity(st, ss);
-                    if (capacity <= 0) {
+                    // A zero-length FIN consumes no flow-control credit:
+                    // ngtcp2 still builds the STREAM frame and clamps zero
+                    // data to zero. Only data-bearing writes need credit.
+                    boolean finOnly = ss.finQueued && ss.sentOffset >= ss.queuedOffset;
+                    if (capacity <= 0 && !finOnly) {
+                        // No stream- or connection-level credit. Mark the
+                        // send pass blocked so has_pending_send() stops
+                        // arming the fast retry sweep: only a peer window
+                        // update, new input or a timer can make progress.
+                        st.sendBlocked = true;
                         queueSend(st, ss);
                         continue;
                     }
@@ -1608,12 +1674,11 @@ public final class Ngtcp2Bindings {
      * @param off    Offset of the first byte in {@code data}
      * @param len    Number of bytes to queue
      * @param fin    Whether this write concludes the stream
-     * @param errOut Optional scratch for the native stream error code
      *
      * @return The number of bytes accepted, or a negative ngtcp2 error
      */
     static long ngtcp2_conn_stream_send(MemorySegment conn, long id,
-            byte[] data, int off, int len, boolean fin, MemorySegment errOut) {
+            byte[] data, int off, int len, boolean fin) {
         ConnState st = state(conn);
         if (st == null) {
             return NGTCP2_ERR_STREAM_NOT_FOUND;
@@ -1658,10 +1723,17 @@ public final class Ngtcp2Bindings {
                 // later stream_close must not synthesize a readable FIN.
                 ss.readShutdown = true;
             } catch (Throwable t) {
+                // A native open failure is a binding failure, not a normal
+                // invalid-stream outcome: do not report application bytes as
+                // consumed under the terminal-stream sentinel.
+                noteError(st, NGTCP2_ERR_CALLBACK_FAILURE);
                 ss.closed = true;
                 ss.resetLocal = true;
                 ss.inSendQueue = false;
-                return NGTCP2_ERR_INVALID_STREAM_STATE;
+                if (log.isDebugEnabled()) {
+                    log.debug("ngtcp2_conn_open_uni_stream binding failure", t);
+                }
+                return NGTCP2_ERR_CALLBACK_FAILURE;
             }
         }
         if (ss.closed || ss.resetLocal) {
@@ -1677,9 +1749,6 @@ public final class Ngtcp2Bindings {
             // native offset.
             long admission = admissionCapacity(st, ss);
             if (admission <= 0) {
-                if (errOut != null && !errOut.equals(MemorySegment.NULL)) {
-                    errOut.set(ValueLayout.JAVA_LONG, 0, 0L);
-                }
                 return 0;
             }
             accepted = (int) Math.min(len, admission);
@@ -1698,7 +1767,11 @@ public final class Ngtcp2Bindings {
                         current, shared));
                 ss.queuedOffset += accepted;
             } catch (Throwable t) {
-                return NGTCP2_ERR_INVALID_STREAM_STATE;
+                noteError(st, NGTCP2_ERR_CALLBACK_FAILURE);
+                if (log.isDebugEnabled()) {
+                    log.debug("ngtcp2_conn_stream_send copy failure", t);
+                }
+                return NGTCP2_ERR_CALLBACK_FAILURE;
             }
         }
         if (fin && accepted == len) {
@@ -1706,20 +1779,7 @@ public final class Ngtcp2Bindings {
         }
         st.sendBlocked = false;
         queueSend(st, ss);
-        if (errOut != null && !errOut.equals(MemorySegment.NULL)) {
-            errOut.set(ValueLayout.JAVA_LONG, 0, 0L);
-        }
         return accepted;
-    }
-
-    /**
-     * Convenience overload for the common write path, which does not need the
-     * native stream error code.
-     */
-    static long ngtcp2_conn_stream_send(MemorySegment conn, long id,
-            byte[] data, int off, int len, boolean fin) {
-        return ngtcp2_conn_stream_send(conn, id, data, off, len, fin,
-                MemorySegment.NULL);
     }
 
     static boolean ngtcp2_conn_has_pending_send(MemorySegment conn) {
@@ -1789,6 +1849,26 @@ public final class Ngtcp2Bindings {
         }
         return ss.resetLocal || ss.closed;
     }
+
+    /**
+     * Whether a stream is known to the binding and has been opened natively
+     * (for a local unidirectional stream, this means
+     * {@code ngtcp2_conn_open_uni_stream()} has succeeded).
+     *
+     * @param conn The connection
+     * @param id   The stream identifier
+     *
+     * @return {@code true} if the stream is natively open
+     */
+    static boolean ngtcp2_conn_stream_is_open(MemorySegment conn, long id) {
+        ConnState st = state(conn);
+        if (st == null) {
+            return false;
+        }
+        StreamState ss = st.streams.get(Long.valueOf(id));
+        return ss != null && ss.nativeOpen;
+    }
+
 
     static boolean ngtcp2_conn_stream_finished(MemorySegment conn, long id) {
         ConnState st = state(conn);
@@ -1873,7 +1953,11 @@ public final class Ngtcp2Bindings {
             return (int) ngtcp2ConnShutdownWrite$handle.invokeExact(conn, 0, id,
                     errorCode);
         } catch (Throwable t) {
-            return -1;
+            noteError(st, NGTCP2_ERR_CALLBACK_FAILURE);
+            if (log.isDebugEnabled()) {
+                log.debug("ngtcp2_conn_stream_shutdown binding failure", t);
+            }
+            return NGTCP2_ERR_CALLBACK_FAILURE;
         }
     }
 
@@ -2152,16 +2236,7 @@ public final class Ngtcp2Bindings {
         }
         isAppOut.set(ValueLayout.JAVA_BOOLEAN, 0, false);
         codeOut.set(ValueLayout.JAVA_LONG, 0, st.lastErrorCode);
-        if (st.lastErrorReason != null) {
-            st.errorReasonData = st.arena.allocateFrom(st.lastErrorReason,
-                    StandardCharsets.UTF_8);
-            reasonOut.set(openssl_h.C_POINTER, 0, st.errorReasonData);
-            reasonLenOut.set(ValueLayout.JAVA_LONG, 0,
-                    st.lastErrorReason.getBytes(StandardCharsets.UTF_8).length);
-        } else {
-            reasonOut.set(openssl_h.C_POINTER, 0, MemorySegment.NULL);
-            reasonLenOut.set(ValueLayout.JAVA_LONG, 0, 0L);
-        }
+        writeReason(st.localReasonBuf, st.lastErrorReason, reasonOut, reasonLenOut);
         return true;
     }
 
@@ -2175,17 +2250,24 @@ public final class Ngtcp2Bindings {
         }
         isAppOut.set(ValueLayout.JAVA_BOOLEAN, 0, st.peerErrorApp);
         codeOut.set(ValueLayout.JAVA_LONG, 0, st.peerErrorCode);
-        if (st.peerErrorReason != null) {
-            st.peerReasonData = st.arena.allocateFrom(st.peerErrorReason,
-                    StandardCharsets.UTF_8);
-            reasonOut.set(openssl_h.C_POINTER, 0, st.peerReasonData);
-            reasonLenOut.set(ValueLayout.JAVA_LONG, 0,
-                    st.peerErrorReason.getBytes(StandardCharsets.UTF_8).length);
-        } else {
+        writeReason(st.peerReasonBuf, st.peerErrorReason, reasonOut, reasonLenOut);
+        return true;
+    }
+
+    private static void writeReason(MemorySegment buffer, String reason,
+            MemorySegment reasonOut, MemorySegment reasonLenOut) {
+        if (reason == null) {
             reasonOut.set(openssl_h.C_POINTER, 0, MemorySegment.NULL);
             reasonLenOut.set(ValueLayout.JAVA_LONG, 0, 0L);
+            return;
         }
-        return true;
+        byte[] bytes = reason.getBytes(StandardCharsets.UTF_8);
+        int length = Math.min(bytes.length, REASON_BUFFER_SIZE);
+        if (length > 0) {
+            buffer.asSlice(0, length).asByteBuffer().put(bytes, 0, length);
+        }
+        reasonOut.set(openssl_h.C_POINTER, 0, buffer);
+        reasonLenOut.set(ValueLayout.JAVA_LONG, 0, length);
     }
 
     static void ngtcp2_conn_free(MemorySegment conn) {
@@ -2435,21 +2517,27 @@ public final class Ngtcp2Bindings {
                 // reader or stream wrapper observes EOF and can complete,
                 // instead of being left to wait for an event that will never
                 // come. Do not synthesize an edge when the FIN was already
-                // delivered, when the endpoint discarded/read-shut the
-                // stream, or for write-only server uni streams. A remote
-                // reset keeps its own terminal path.
-                // Bidirectional request streams keep the terminal edge: it
-                // drains any bytes the client sent after the response and
-                // returns their connection flow-control credit. Client- and
-                // server-initiated unidirectional streams only need the edge
-                // while their read side is still live; write-only server
-                // streams and discarded/read-shut uni streams do not.
+                // delivered, when the endpoint discarded/read-shut a
+                // unidirectional stream, or for write-only server uni streams.
+                // A remote reset keeps its own terminal path.
+                // Client bidirectional request streams keep this terminal
+                // edge even after the handler discarded the wrapper: the
+                // worker-side cleanup drains trailing bytes and returns their
+                // connection flow-control credit. Suppressing it here was
+                // measured as an ~11% throughput regression on the 8x25
+                // ngtcp2 load shape. The endpoint recognises the resulting
+                // edge as a late duplicate and does not count it as a new
+                // active request (see Ngtcp2StreamWrapper counted flag).
                 boolean requestStream = (ss.id & 3) == 0;
                 if (!ss.resetRemote &&
                         (requestStream || (!ss.readShutdown && !ss.discarded &&
                                 !ss.finDelivered))) {
                     ss.finReceived = true;
                     ss.finDelivered = false;
+                    // The previous edge may already have been reported;
+                    // readable_next() skips a stream whose readReported flag
+                    // is set, which would swallow this terminal edge.
+                    ss.readReported = false;
                 }
                 for (SendChunk c : ss.sends) {
                     closeSendChunk(c);

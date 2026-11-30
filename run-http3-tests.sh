@@ -23,7 +23,7 @@
 #                       the build select the Http3QuicheProtocol protocol
 #                       class in the test JVM)
 #   --quiche-lib DIR    directory holding libquiche.so (default: the pinned
-#                       0.30.0 build below). Exported via LD_LIBRARY_PATH;
+#                       0.30.1 build below). Exported via LD_LIBRARY_PATH;
 #                       not needed when libquiche is already reachable.
 #   --ngtcp2            run against the ngtcp2 QUIC endpoint instead of the
 #                       OpenSSL one (passes -Dtest.ngtcp2=true, which makes
@@ -47,7 +47,7 @@
 cd "$(dirname "$0")" || exit 1
 quiche=false
 ngtcp2=false
-quiche_lib=/home/opencode/quiche-0.30.0/target/release
+quiche_lib=/home/opencode/quiche-0.30.1/target/release
 ngtcp2_lib=""
 openssl_lib=${OPENSSL_LIB_DIR:-/home/opencode/openssl-master}
 ant_args=()

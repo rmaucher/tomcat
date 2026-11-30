@@ -65,6 +65,26 @@ public interface QuicProtocol {
 
 
     /**
+     * Returns the maximum number of sent packets the transport may track for
+     * loss detection before it closes the connection. This is an optional,
+     * transport-specific limit: implementations that do not support it return
+     * {@code -1} and ignore the setting.
+     * <p>
+     * Currently only the quiche endpoint consumes this value. A value of
+     * {@code -1} leaves the transport default in place (for quiche, 22,000
+     * packets); {@code 0} disables the limit; a positive value sets the
+     * limit. It should be larger than the expected maximum congestion window,
+     * in packets, otherwise connections that make progress can be closed.
+     *
+     * @return The configured limit, {@code 0} to disable it, or {@code -1} to
+     *         use the transport default
+     */
+    default long getMaxOutstandingSentPackets() {
+        return -1;
+    }
+
+
+    /**
      * Creates the connection manager that tracks the application protocol
      * state of a new QUIC connection. Called by the endpoint once per
      * accepted connection.

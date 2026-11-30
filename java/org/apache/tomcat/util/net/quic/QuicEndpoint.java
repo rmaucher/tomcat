@@ -84,6 +84,19 @@ public abstract class QuicEndpoint<U> extends AbstractEndpoint<QuicStream, U> {
 
 
     /**
+     * Called by the application protocol when a transport parameter exposed
+     * by {@link QuicProtocol} changes at runtime. Transports that bake such
+     * parameters into a native per-connection configuration can rebuild it
+     * here (new connections use the new generation; existing connections keep
+     * the configuration they were created with). Implementations that apply
+     * parameters dynamically may keep the default no-op.
+     */
+    public void protocolConfigurationChanged() {
+        // NO-OP by default
+    }
+
+
+    /**
      * Converts an IPv4-mapped IPv6 address ({@code ::ffff/96}, RFC 9000
      * Section 2.2 / RFC 4291 Section 2.5.5.2) to the plain IPv4 address it
      * carries. A dual-stack wildcard bind delivers IPv4 datagrams with

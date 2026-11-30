@@ -19,6 +19,7 @@ package org.apache.tomcat.util.net.quic.ngtcp2;
 import java.io.IOException;
 import java.lang.foreign.MemorySegment;
 import java.security.cert.X509Certificate;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -49,12 +50,13 @@ final class Ngtcp2CertificateManager {
     private final Supplier<QuicProtocol> protocolSupplier;
     private final Function<String, SSLHostConfig> hostResolver;
 
-    Ngtcp2CertificateManager(Supplier<QuicProtocol> protocolSupplier,
+    Ngtcp2CertificateManager(Supplier<String> nameSupplier,
+            Supplier<QuicProtocol> protocolSupplier,
             Function<String, SSLHostConfig> hostResolver) {
         this.protocolSupplier = protocolSupplier;
         this.hostResolver = hostResolver;
         this.delegate = new QuicCertificateManager(
-                () -> "ngtcp2",
+                nameSupplier,
                 protocolSupplier,
                 hostResolver,
                 openssl_h.TLS_server_method());
@@ -62,7 +64,7 @@ final class Ngtcp2CertificateManager {
 
     void initialize(SSLHostConfig defaultHostConfig, SSLHostConfig[] hostConfigs)
             throws IOException {
-        QuicCertConfig config = build(defaultHostConfig, hostConfigs);
+        QuicCertConfig config = build(defaultHostConfig, hostConfigs, null);
         if (config == null) {
             throw new IOException(SM.get("ngtcp2Endpoint.certificateLoadFailed",
                     defaultHostConfig.getHostName(), "no loadable certificate"));
@@ -86,7 +88,7 @@ final class Ngtcp2CertificateManager {
 
     Config prepareConfig(SSLHostConfig defaultHostConfig,
             SSLHostConfig[] hostConfigs, String reason) throws IOException {
-        QuicCertConfig config = build(defaultHostConfig, hostConfigs);
+        QuicCertConfig config = build(defaultHostConfig, hostConfigs, reason);
         if (config == null) {
             throw new IOException(SM.get("ngtcp2Endpoint.certificateLoadFailed",
                     defaultHostConfig.getHostName(), "no loadable certificate"));
@@ -95,8 +97,21 @@ final class Ngtcp2CertificateManager {
     }
 
     void installConfig(Config config) {
-        if (config != null) {
-            delegate.swapConfig(config.config, config.reason);
+        if (config == null) {
+            return;
+        }
+        // swapConfig() distinguishes a rejected cipher policy (the caller
+        // still owns the snapshot) from a released manager (the snapshot was
+        // freed inside swapConfig). Use the ownership outcome so a rejected
+        // generation is released here instead of leaking its native objects.
+        AtomicBoolean ownershipTransferred = new AtomicBoolean(false);
+        try {
+            delegate.swapConfig(config.config, config.reason, ownershipTransferred);
+        } catch (IllegalArgumentException e) {
+            if (!ownershipTransferred.get()) {
+                discardPrepared(config);
+            }
+            throw e;
         }
     }
 
@@ -112,15 +127,20 @@ final class Ngtcp2CertificateManager {
     }
 
     private QuicCertConfig build(SSLHostConfig defaultHostConfig,
-            SSLHostConfig[] hostConfigs) {
+            SSLHostConfig[] hostConfigs, String reason) {
         try {
             return QuicCertConfig.buildCertConfig(defaultHostConfig, hostConfigs);
         } catch (Throwable t) {
-            // Never swallow the cause: a failed reload otherwise silently
+            // Never swallow the cause: a failed load/reload otherwise silently
             // keeps serving the old certificate with no diagnostic at all.
             org.apache.tomcat.util.ExceptionUtils.handleThrowable(t);
-            log.error(SM.get("ngtcp2Endpoint.certificateReloadFailed",
-                    "certificate configuration build failed"), t);
+            if (reason == null) {
+                log.error(SM.get("ngtcp2Endpoint.certificateLoadFailed",
+                        defaultHostConfig.getHostName(), String.valueOf(t)), t);
+            } else {
+                log.error(SM.get("ngtcp2Endpoint.certificateReloadFailed",
+                        reason), t);
+            }
             return null;
         }
     }

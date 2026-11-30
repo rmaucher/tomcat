@@ -23,10 +23,13 @@ import java.lang.ref.Cleaner;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -252,6 +255,15 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
      * connection goes away.
      */
     private final Set<Ngtcp2StreamWrapper> pendingUniStreamDrains =
+            ConcurrentHashMap.newKeySet();
+
+    /**
+     * Accepted bidirectional streams whose readable edge arrived before the
+     * application protocol reported readiness for request streams. The edge
+     * was popped from ngtcp2's readable queue, so the endpoint re-drives
+     * these IDs once the protocol is ready (see rearmPendingRequestStreams).
+     */
+    private final Set<Long> pendingRequestStreamIds =
             ConcurrentHashMap.newKeySet();
 
     /**
@@ -543,6 +555,32 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
      */
     public void setClosing() {
         this.closing = true;
+    }
+
+
+    /**
+     * Whether a packet, including a generated CONNECTION_CLOSE, was dropped
+     * by a hard local send error. Close detection must not declare such a
+     * close delivered to the peer.
+     */
+    private volatile boolean closeDeliveryFailed;
+
+
+    /**
+     * Checks whether close delivery failed on this connection.
+     *
+     * @return {@code true} if a hard send error dropped a packet
+     */
+    public boolean isCloseDeliveryFailed() {
+        return closeDeliveryFailed;
+    }
+
+
+    /**
+     * Records that a hard send error dropped a packet.
+     */
+    public void setCloseDeliveryFailed() {
+        closeDeliveryFailed = true;
     }
 
 
@@ -968,13 +1006,20 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
 
 
     /**
-     * Returns the collection of the server-initiated unidirectional streams
-     * created for this connection.
+     * Returns the server-initiated unidirectional streams created for this
+     * connection, ordered by protocol-assigned index. The send/retry sweep
+     * relies on that order because ngtcp2 opens local unidirectional streams
+     * sequentially: opening a later index first would make the binding reject
+     * the assumed stream ID.
      *
-     * @return The server unidirectional stream wrappers
+     * @return The server unidirectional stream wrappers in index order
      */
     public Collection<Ngtcp2StreamWrapper> getServerUniStreams() {
-        return serverUniStreams.values();
+        List<Ngtcp2StreamWrapper> ordered = new ArrayList<>(serverUniStreams.size());
+        for (Integer index : new TreeSet<>(serverUniStreams.keySet())) {
+            ordered.add(serverUniStreams.get(index));
+        }
+        return ordered;
     }
 
 
@@ -1089,7 +1134,7 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
         }
         Ngtcp2StreamWrapper s = (Ngtcp2StreamWrapper) stream;
         long capacity = Ngtcp2Bindings.ngtcp2_conn_stream_capacity(conn, s.getStreamId());
-        if (capacity < 0) {
+        if (Ngtcp2Bindings.isTerminalWriteCapacity(capacity)) {
             // Any negative ngtcp2_conn_stream_capacity - StreamStopped
             // (peer STOP_SENDING), InvalidStreamState (stream collected)
             // or any error a future ngtcp2 adds to the negative range -
@@ -1112,6 +1157,15 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
         }
         long written = Ngtcp2Bindings.ngtcp2_conn_stream_send(conn, s.getStreamId(),
                 bytes, 0, bytes.length, false);
+        if (written == Ngtcp2Bindings.NGTCP2_ERR_CALLBACK_FAILURE) {
+            Ngtcp2Endpoint ep = endpoint;
+            if (ep != null) {
+                ep.recordFatalBindingFailure("stream write",
+                        new AssertionError("ngtcp2_conn_stream_send binding failure"));
+            }
+            throw new IllegalStateException(
+                    "Native QUIC binding failure while writing to a stream");
+        }
         if (Ngtcp2Bindings.isTerminalStreamWriteError(written)) {
             // Terminal send error: same drop-and-report semantics as the
             // terminal capacity path above.
@@ -1188,6 +1242,17 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
 
 
     /**
+     * Returns the IDs of accepted bidirectional streams parked until the
+     * application protocol is ready for request streams.
+     *
+     * @return The pending request-stream ID set
+     */
+    public Set<Long> getPendingRequestStreamIds() {
+        return pendingRequestStreamIds;
+    }
+
+
+    /**
      * Returns the owning endpoint.
      *
      * @return The endpoint
@@ -1256,6 +1321,7 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
         serverUniStreams.clear();
         pendingReadDispatches.clear();
         pendingUniStreamDrains.clear();
+        pendingRequestStreamIds.clear();
         readRearm.clear();
         readInterestRearm.clear();
         writeRearm.clear();

@@ -22,6 +22,7 @@ import java.util.Base64;
 import java.util.Map;
 
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 
 import org.apache.catalina.connector.Connector;
@@ -858,6 +859,42 @@ public class TestHttp3Limits extends Http3TestBase {
         protocol.setQpackMaxTableCapacity(0);
         protocol.setQpackMaxTableCapacity(4L * 1024 * 1024);
         protocol.setQpackBlockedStreams(0);
+    }
+
+
+    @Test
+    public void testMaxOutstandingSentPacketsValidation() {
+        Assume.assumeTrue("The limit is quiche-specific", endpointIsQuiche());
+
+        Http3QuicheProtocol protocol = new Http3QuicheProtocol();
+        Assert.assertEquals("The default must defer to quiche",
+                -1, protocol.getMaxOutstandingSentPackets());
+
+        protocol.setMaxOutstandingSentPackets(-1);
+        Assert.assertEquals(-1, protocol.getMaxOutstandingSentPackets());
+        protocol.setMaxOutstandingSentPackets(0);
+        Assert.assertEquals(0, protocol.getMaxOutstandingSentPackets());
+        protocol.setMaxOutstandingSentPackets(22000);
+        Assert.assertEquals(22000, protocol.getMaxOutstandingSentPackets());
+
+        try {
+            protocol.setMaxOutstandingSentPackets(-2);
+            Assert.fail("A value below -1 must be rejected");
+        } catch (IllegalArgumentException expected) {
+            // Expected
+        }
+    }
+
+
+    @Test
+    public void testMaxOutstandingSentPacketsConfiguresTransport() throws Exception {
+        Assume.assumeTrue("The limit is quiche-specific", endpointIsQuiche());
+
+        startHttp3Server(null, connector -> Assert.assertTrue(
+                connector.setProperty("maxOutstandingSentPackets", "1000")));
+
+        Http3Response response = get("/simple");
+        validateStatus(response, 200);
     }
 
 

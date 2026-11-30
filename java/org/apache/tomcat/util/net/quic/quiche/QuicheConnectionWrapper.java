@@ -128,12 +128,20 @@ public class QuicheConnectionWrapper implements QuicConnection {
     private long lastRejectedStreamId = -1;
 
     /**
-     * Whether the native quiche_conn has been freed. Prevents double-free
-     * from both explicit cleanup and the Cleaner. An {@link AtomicBoolean}
-     * shared with the Cleaner's {@link State} so the State does not keep
-     * this wrapper strongly reachable.
+     * Native free state shared with the Cleaner's {@link State} so the State
+     * does not keep this wrapper strongly reachable. {@link #FREE_STATE_LIVE}
+     * means the native pointer is still usable; every other value means no
+     * caller may touch it. A failed {@code quiche_conn_free()} leaves
+     * {@link #FREE_STATE_FAILED} instead of pretending success, so a later
+     * explicit call or the Cleaner can retry; the value is only set to
+     * {@link #FREE_STATE_FREED} after the native call returned.
      */
-    private final AtomicBoolean freed = new AtomicBoolean(false);
+    private final AtomicInteger freeState = new AtomicInteger(FREE_STATE_LIVE);
+
+    private static final int FREE_STATE_LIVE = 0;
+    private static final int FREE_STATE_IN_PROGRESS = 1;
+    private static final int FREE_STATE_FAILED = 2;
+    private static final int FREE_STATE_FREED = 3;
 
     /**
      * Number of executor worker threads currently executing the HTTP
@@ -152,6 +160,16 @@ public class QuicheConnectionWrapper implements QuicConnection {
      * forever.
      */
     private final AtomicInteger queuedDispatches = new AtomicInteger(0);
+
+    /**
+     * Streams whose dispatch task is currently queued in the executor. The
+     * stop path uses this to clear the processing flag of a dispatch that
+     * shutdownNow() discarded without running (see
+     * {@link #discardQueuedDispatches()}); otherwise a parked claim waiter
+     * keeps the connection retained forever.
+     */
+    private final Set<QuicheStreamWrapper> queuedDispatchStreams =
+            ConcurrentHashMap.newKeySet();
 
     /**
      * Set when the poll thread wants to free this connection but must wait
@@ -193,6 +211,15 @@ public class QuicheConnectionWrapper implements QuicConnection {
      * connection goes away.
      */
     private final Set<QuicheStreamWrapper> pendingUniStreamDrains =
+            ConcurrentHashMap.newKeySet();
+
+    /**
+     * Accepted bidirectional streams whose readable edge arrived before the
+     * application protocol reported readiness for request streams. The edge
+     * was popped from quiche's readable set, so the endpoint re-drives these
+     * IDs once the protocol is ready (see rearmPendingRequestStreams).
+     */
+    private final Set<Long> pendingRequestStreamIds =
             ConcurrentHashMap.newKeySet();
 
     /**
@@ -255,9 +282,9 @@ public class QuicheConnectionWrapper implements QuicConnection {
      */
     public QuicheConnectionWrapper(MemorySegment conn) {
         this.conn = conn;
-        // Pass the shared freed flag (not 'this') to the State so the
+        // Pass the shared free state (not 'this') to the State so the
         // Cleaner does not keep this wrapper strongly reachable.
-        State state = new State(conn, this.freed);
+        State state = new State(conn, this.freeState);
         cleaner.register(this, state);
     }
 
@@ -550,24 +577,38 @@ public class QuicheConnectionWrapper implements QuicConnection {
 
 
     /**
-     * Checks if the native connection has been freed.
+     * Checks if the native connection is no longer usable because it has been
+     * freed, a free is in progress, or a free failed. A failed free is
+     * reported as freed so no caller touches the pointer, while
+     * {@link #freeConnOnce()} still allows a retry.
      *
-     * @return {@code true} if the native connection has been freed
+     * @return {@code true} if the native connection must not be used
      */
     public boolean isFreed() {
-        return freed.get();
+        return freeState.get() != FREE_STATE_LIVE;
     }
 
 
     /**
-     * Frees the native quiche_conn exactly once, atomically. Both explicit
-     * cleanup and the Cleaner call this, so the {@link AtomicBoolean}
-     * guarantees {@code quiche_conn_free} runs at most once even if they
-     * race.
+     * Frees the native quiche_conn, atomically and at most once per attempt.
+     * Both explicit cleanup and the Cleaner call this. A failed free leaves
+     * {@link #FREE_STATE_FAILED}; a later explicit call (or the Cleaner) may
+     * retry it, while a successful or concurrent call is a no-op.
      */
     public void freeConnOnce() {
-        if (!freed.getAndSet(true)) {
+        int state = freeState.get();
+        if (state != FREE_STATE_LIVE && state != FREE_STATE_FAILED) {
+            return;
+        }
+        if (!freeState.compareAndSet(state, FREE_STATE_IN_PROGRESS)) {
+            return;
+        }
+        try {
             QuicheBindings.quiche_conn_free(conn);
+            freeState.set(FREE_STATE_FREED);
+        } catch (Throwable t) {
+            freeState.set(FREE_STATE_FAILED);
+            throw t;
         }
     }
 
@@ -819,31 +860,44 @@ public class QuicheConnectionWrapper implements QuicConnection {
 
     /**
      * Records that a dispatch task carrying an active-handler reference was
-     * queued in the executor.
+     * queued in the executor for {@code stream}.
+     *
+     * @param stream The stream whose dispatch was queued
      */
-    void incrQueuedDispatch() {
+    void incrQueuedDispatch(QuicheStreamWrapper stream) {
         queuedDispatches.incrementAndGet();
+        queuedDispatchStreams.add(stream);
     }
 
 
     /**
-     * Records that a queued dispatch task started running (or was rejected).
+     * Records that a queued dispatch task for {@code stream} started running
+     * (or was rejected).
+     *
+     * @param stream The stream whose dispatch left the queue
      */
-    void decrQueuedDispatch() {
+    void decrQueuedDispatch(QuicheStreamWrapper stream) {
+        queuedDispatchStreams.remove(stream);
         queuedDispatches.decrementAndGet();
     }
 
 
     /**
      * Balances the active-handler references of dispatch tasks that the
-     * executor discarded during shutdownNow(). Called by the stop path after
-     * the executor has terminated.
+     * executor discarded during shutdownNow(), and clears the processing flag
+     * those tasks held. A parked claim waiter waits on that flag; leaving it
+     * set retains the connection forever even though no handler will ever run.
+     * Called by the stop path after the executor has terminated.
      */
     void discardQueuedDispatches() {
         int discarded = queuedDispatches.getAndSet(0);
         if (discarded > 0) {
             activeHandlers.addAndGet(-discarded);
         }
+        for (QuicheStreamWrapper stream : queuedDispatchStreams) {
+            stream.clearProcessing();
+        }
+        queuedDispatchStreams.clear();
     }
 
 
@@ -935,6 +989,13 @@ public class QuicheConnectionWrapper implements QuicConnection {
             return 0;
         }
         QuicheStreamWrapper s = (QuicheStreamWrapper) stream;
+        if (isClosed() || isFreed() || s.isFreed() || s.isDeregistered()) {
+            // The connection/stream went away while the caller held the data:
+            // consume the buffer so the protocol stops retrying it, rather
+            // than handing a freed quiche_conn pointer to the native calls.
+            data.position(startPos + bytes.length);
+            return bytes.length;
+        }
         try (Arena localArena = Arena.ofConfined()) {
             MemorySegment dataSeg = localArena.allocate(bytes.length);
             dataSeg.asByteBuffer().put(bytes);
@@ -1023,6 +1084,17 @@ public class QuicheConnectionWrapper implements QuicConnection {
 
 
     /**
+     * Returns the IDs of accepted bidirectional streams parked until the
+     * application protocol is ready for request streams.
+     *
+     * @return The pending request-stream ID set
+     */
+    public Set<Long> getPendingRequestStreamIds() {
+        return pendingRequestStreamIds;
+    }
+
+
+    /**
      * Returns the owning endpoint.
      *
      * @return The endpoint
@@ -1091,6 +1163,7 @@ public class QuicheConnectionWrapper implements QuicConnection {
         serverUniStreams.clear();
         pendingReadDispatches.clear();
         pendingUniStreamDrains.clear();
+        pendingRequestStreamIds.clear();
         readRearm.clear();
         readInterestRearm.clear();
         writeRearm.clear();
@@ -1113,25 +1186,50 @@ public class QuicheConnectionWrapper implements QuicConnection {
      */
     private static class State implements Runnable {
         private final MemorySegment conn;
-        // Shared freed flag (NOT the wrapper) so this State does not keep the
+        // Shared free state (NOT the wrapper) so this State does not keep the
         // QuicheConnectionWrapper strongly reachable from the static Cleaner.
-        private final AtomicBoolean freed;
+        private final AtomicInteger freeState;
 
-        State(MemorySegment conn, AtomicBoolean freed) {
+        State(MemorySegment conn, AtomicInteger freeState) {
             this.conn = conn;
-            this.freed = freed;
+            this.freeState = freeState;
         }
 
         @Override
         public void run() {
             // Free the native connection exactly once (races safely with
-            // explicit cleanup via the shared AtomicBoolean). The endpoint's
+            // explicit cleanup via the shared state). The endpoint's
             // bookkeeping keeps the wrapper strongly reachable while any
             // explicit teardown path can still run against the connection, so
             // reaching this point means the connection is already gone from
             // the endpoint's maps and no poll-loop iteration can touch it.
-            if (!freed.getAndSet(true)) {
+            // A failed free is retried once here: the wrapper is unreachable,
+            // so this pass is the last practical chance to release the native
+            // connection.
+            int state = freeState.get();
+            if (state != FREE_STATE_LIVE && state != FREE_STATE_FAILED) {
+                return;
+            }
+            if (!freeState.compareAndSet(state, FREE_STATE_IN_PROGRESS)) {
+                return;
+            }
+            try {
                 QuicheBindings.quiche_conn_free(conn);
+                freeState.set(FREE_STATE_FREED);
+            } catch (Throwable t) {
+                freeState.set(FREE_STATE_FAILED);
+            }
+            // Retry the failed attempt once (the CLEANER thread swallows a
+            // Throwable escaping run(), so handle it locally).
+            if (!freeState.compareAndSet(FREE_STATE_FAILED,
+                    FREE_STATE_IN_PROGRESS)) {
+                return;
+            }
+            try {
+                QuicheBindings.quiche_conn_free(conn);
+                freeState.set(FREE_STATE_FREED);
+            } catch (Throwable t) {
+                freeState.set(FREE_STATE_FAILED);
             }
         }
     }

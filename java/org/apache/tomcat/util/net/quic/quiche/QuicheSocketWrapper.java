@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.net.InetSocketAddress;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.util.concurrent.Callable;
@@ -86,27 +87,14 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
     private final ReentrantLock writeLock = new ReentrantLock();
 
     /**
-     * Number of trailing bytes of stream output held back so the stream FIN
-     * can ride on a data-bearing frame instead of a zero-length one.
-     * quiche considers a stream's send side complete (and collects the
-     * stream, discarding any un-acknowledged FIN frame with it) as soon as
-     * the last data byte is acknowledged, but a zero-length FIN frame is not
-     * covered by the acked data range. Attaching the FIN flag to the final
-     * bytes means the FIN can only be acknowledged once real data delivery
-     * is acknowledged, and a lost final packet carries data, so loss
-     * recovery retransmits it.
+     * Serializes socket read-buffer access with {@link #doClose()}. The read
+     * paths use {@link SocketBufferHandler} methods (including the inherited
+     * {@code populateReadBuffer()}), so the field must not be cleared while a
+     * read is in progress; {@link #doClose()} takes this lock immediately
+     * before clearing it. Keeping this separate from {@link #writeLock} avoids
+     * blocking a reader behind a long blocking write.
      */
-    private static final int FIN_TAIL_SIZE = 128;
-
-    /**
-     * The held-back trailing bytes ({@code null} when nothing is held), and
-     * how much of them has already been forwarded to quiche. Guarded by
-     * {@code writeLock}: every mutation sits inside a write-path wrapper
-     * method or inside the reset path that takes the same lock.
-     */
-    private volatile byte[] finTail;
-    private int finTailPos;
-
+    private final ReentrantLock readLock = new ReentrantLock();
 
     /**
      * Creates a new socket wrapper for a QUIC stream.
@@ -133,6 +121,16 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
             // mapped form for the native sockaddr paths).
             this.remoteAddress = QuicheBindings.unmapIpv4Mapped(conn.getRemoteAddress());
             this.localAddress = QuicheBindings.unmapIpv4Mapped(conn.getLocalAddress());
+            if (this.localAddress != null && this.localAddress.getPort() == 0) {
+                // IP_PKTINFO/IPV6_PKTINFO carries no port, so the connection's
+                // local address parsed from the datagram has port 0. Restore
+                // the listener port for request/access-log reporting.
+                int localPort = endpoint.getLocalPort();
+                if (localPort > 0 && this.localAddress.getAddress() != null) {
+                    this.localAddress = new InetSocketAddress(
+                            this.localAddress.getAddress(), localPort);
+                }
+            }
             // Deliberately do not copy the connection's negotiated protocol
             // to the stream wrapper (see the OpenSSL endpoint's note):
             // AbstractProtocol would try to resolve it as an upgrade.
@@ -174,7 +172,7 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
      */
     private QuicheStreamWrapper liveStream() {
         QuicheStreamWrapper stream = getSocket();
-        if (stream == null || stream.isFreed()) {
+        if (stream == null || stream.isFreed() || stream.isDeregistered()) {
             return null;
         }
         QuicheConnectionWrapper conn = stream.getConnection();
@@ -259,11 +257,15 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
      * @return {@code true} if a flush would have something to send
      */
     boolean hasBufferedWrites() {
-        if (socketBufferHandler == null) {
+        SocketBufferHandler handler = socketBufferHandler;
+        // doClose() clears the handler without taking the write lock for
+        // readers; a poll-thread write re-arm can race that store. Read the
+        // field once and treat a cleared handler as no buffered writes.
+        if (handler == null) {
             // Closed stream: nothing can be written any more.
             return false;
         }
-        return finTail != null || !socketBufferHandler.isWriteBufferEmpty() ||
+        return !handler.isWriteBufferEmpty() ||
                 !nonBlockingWriteBuffer.isEmpty();
     }
 
@@ -282,6 +284,10 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
      */
     @Override
     public boolean awaitReadableData(long deadlineNanos) {
+        if (!endpoint.isEndpointRunning()) {
+            // The endpoint is shutting down and no longer signals waiters.
+            return false;
+        }
         long seq = readWakeups().get();
         Thread self = Thread.currentThread();
         QuicheStreamWrapper stream = rearmStream();
@@ -297,7 +303,7 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
             // OPEN_READ is delivered when data arrives. awaitWritable() has
             // always done the equivalent.
             registerReadInterest();
-            if (System.nanoTime() >= deadlineNanos) {
+            if (!endpoint.isEndpointRunning() || System.nanoTime() >= deadlineNanos) {
                 return false;
             }
             if (endpoint.isPollThread()) {
@@ -326,6 +332,10 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
      * @return {@code true} to retry the write, {@code false} to give up
      */
     private boolean awaitWritable(long deadlineNanos) {
+        if (!endpoint.isEndpointRunning()) {
+            // The endpoint is shutting down and no longer signals waiters.
+            return false;
+        }
         long seq = writeWakeups().get();
         Thread self = Thread.currentThread();
         QuicheStreamWrapper stream = rearmStream();
@@ -337,7 +347,7 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
         try {
             pumpConnectionEvents();
             registerWriteInterest();
-            if (System.nanoTime() >= deadlineNanos) {
+            if (!endpoint.isEndpointRunning() || System.nanoTime() >= deadlineNanos) {
                 return false;
             }
             if (endpoint.isPollThread()) {
@@ -368,16 +378,43 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
     @Override
     public boolean isReadyForRead() throws IOException {
         checkNotClosed();
-        socketBufferHandler.configureReadBufferForRead();
-        if (socketBufferHandler.getReadBuffer().remaining() > 0) {
-            return true;
+        readLock.lock();
+        try {
+            checkNotClosed();
+            socketBufferHandler.configureReadBufferForRead();
+            if (socketBufferHandler.getReadBuffer().remaining() > 0) {
+                return true;
+            }
+            // A terminal read state is ready for the next read to report EOF
+            // or the reset/connection-closed error. Reporting false here would
+            // make a readiness-driven caller wait for an edge that will never
+            // arrive; the OpenSSL wrapper makes the same FINISHED check.
+            QuicheStreamWrapper stream = getSocket();
+            if (stream != null) {
+                QuicStream.ReadState state = stream.getReadState();
+                if (state == QuicStream.ReadState.FINISHED ||
+                        state == QuicStream.ReadState.RESET_LOCAL ||
+                        state == QuicStream.ReadState.RESET_REMOTE ||
+                        state == QuicStream.ReadState.CONN_CLOSED) {
+                    return true;
+                }
+            }
+            return fillReadBuffer() > 0;
+        } finally {
+            readLock.unlock();
         }
-        return fillReadBuffer() > 0;
     }
 
 
     @Override
     public int read(boolean block, byte[] b, int off, int len) throws IOException {
+        // A zero-length read is a no-op and must not fill or wait on the
+        // stream. The ByteBuffer overload has the same early return; without
+        // it a blocking zero-length read can consume data into the internal
+        // buffer and then wait for/return EOF instead of 0.
+        if (len == 0) {
+            return 0;
+        }
         // SocketWrapperBase contract: a blocking read waits for data. On a
         // would-block, wake the poll loop and retry, bounded. Each native
         // step runs on the poll thread (see onPollThread); the wait below
@@ -388,18 +425,24 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                 ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(blockingReadTimeoutMs())
                 : 0L;
         while (true) {
-            int nRead = populateReadBuffer(b, off, len);
-            if (nRead > 0) {
-                return nRead;
+            int nRead;
+            readLock.lock();
+            try {
+                checkNotClosed();
+                nRead = populateReadBuffer(b, off, len);
+                if (nRead == 0) {
+                    nRead = fillReadBuffer();
+                    if (nRead > 0) {
+                        socketBufferHandler.configureReadBufferForRead();
+                        nRead = Math.min(nRead, len);
+                        socketBufferHandler.getReadBuffer().get(b, off, nRead);
+                    }
+                }
+            } finally {
+                readLock.unlock();
             }
-            nRead = fillReadBuffer();
             if (nRead != 0) {
                 // Data (>0) or EOF (-1); either way this is the result.
-                if (nRead > 0) {
-                    socketBufferHandler.configureReadBufferForRead();
-                    nRead = Math.min(nRead, len);
-                    socketBufferHandler.getReadBuffer().get(b, off, nRead);
-                }
                 return nRead;
             }
             if (!block) {
@@ -427,26 +470,30 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                 ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(blockingReadTimeoutMs())
                 : 0L;
         while (true) {
-            int nRead = populateReadBuffer(to);
-            if (nRead > 0) {
-                return nRead;
-            }
-            int limit = socketBufferHandler.getReadBufferSize();
-            if (to.remaining() >= limit) {
-                // Direct path: read straight from the QUIC stream into the
-                // caller's buffer, up to its full remaining space.
-                nRead = fillReadBufferDirect(to);
-                if (nRead != 0) {
-                    return nRead;
-                }
-            } else {
-                nRead = fillReadBuffer();
-                if (nRead != 0) {
-                    if (nRead > 0) {
-                        nRead = populateReadBuffer(to);
+            int nRead;
+            readLock.lock();
+            try {
+                checkNotClosed();
+                nRead = populateReadBuffer(to);
+                if (nRead == 0) {
+                    int limit = socketBufferHandler.getReadBufferSize();
+                    if (to.remaining() >= limit) {
+                        // Direct path: read straight from the QUIC stream into
+                        // the caller's buffer, up to its full remaining space.
+                        nRead = fillReadBufferDirect(to);
+                    } else {
+                        nRead = fillReadBuffer();
+                        if (nRead > 0) {
+                            nRead = populateReadBuffer(to);
+                        }
                     }
-                    return nRead;
                 }
+            } finally {
+                readLock.unlock();
+            }
+            if (nRead != 0) {
+                // Data (>0) or EOF (-1); either way this is the result.
+                return nRead;
             }
             if (!block) {
                 return 0;
@@ -487,7 +534,10 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
 
         // Serve pre-read data from the stream's buffer first. The endpoint
         // may have pre-read stream data immediately after discovering the
-        // stream to prevent later state changes from hiding the FIN.
+        // stream so the handler sees the first bytes without another hop.
+        // quiche 0.30.1 also preserves a pending FIN or reset until the
+        // application consumes it, so the pre-read is an optimisation rather
+        // than the only way to observe those terminal states.
         // Read buffer protocol (put mode): buffered bytes occupy
         // [0..position), limit == capacity.
         ByteBuffer preReadBuf = stream.getReadBuffer();
@@ -569,11 +619,11 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                 throw new EOFException(sm.getString("socketWrapper.quicStreamClosed"));
             }
             if (rc == QuicheBindings.QUICHE_ERR_STREAM_STOPPED) {
-                // quiche 0.30's do_stream_recv does not currently surface
-                // this code, but the C API documents it for reads after a
-                // local STOP_SENDING. Treat it as the terminal local read
-                // state so a future quiche release cannot fall through to a
-                // generic I/O error.
+                // quiche 0.30.1's do_stream_recv still does not surface this
+                // code, but the C API documents it for reads after a local
+                // STOP_SENDING. Treat it as the terminal local read state so
+                // a future quiche release cannot fall through to a generic
+                // I/O error.
                 stream.setReadState(QuicStream.ReadState.RESET_LOCAL);
                 throw new EOFException(sm.getString("socketWrapper.quicStreamClosed"));
             }
@@ -669,9 +719,6 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
         // re-enters the lock.
         writeLock.lock();
         try {
-            // The stream is going away: the held-back tail goes with it.
-            finTail = null;
-            finTailPos = 0;
             Boolean done = onPollThread(() -> endpoint.resetStream(stream, errorCode));
             return done != null && done;
         } finally {
@@ -734,20 +781,6 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
         writeLock.lock();
         try {
             super.flushBlocking();
-            // super.flushBlocking() may just have created a new held-back
-            // tail from the bytes it drained. Release it here as well: the
-            // SocketWrapperBase contract requires a blocking flush to empty
-            // the buffers, and a first flush would otherwise leave the final
-            // <=128 bytes in finTail until the next write or conclusion.
-            QuicheStreamWrapper stream = liveStream();
-            if (stream == null) {
-                finTail = null;
-                finTailPos = 0;
-                return;
-            }
-            long deadline = System.nanoTime() +
-                    TimeUnit.MILLISECONDS.toNanos(blockingWriteTimeoutMs());
-            releaseFinTail(stream, true, deadline);
         } finally {
             writeLock.unlock();
         }
@@ -771,12 +804,35 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
     }
 
 
+    /**
+     * Best-effort flush of this wrapper's staging buffers during endpoint
+     * shutdown, after the poll loop has stopped and the stop thread is the
+     * sole native caller. Unlike {@link #flushNonBlocking()}, this must not
+     * block: a handler that still owns the write lock is skipped and is
+     * allowed to finish its own write.
+     */
+    void flushForShutdown() {
+        if (isClosed()) {
+            return;
+        }
+        if (!writeLock.tryLock()) {
+            return;
+        }
+        try {
+            flushNonBlockingLocked();
+        } catch (IOException e) {
+            if (log.isDebugEnabled()) {
+                log.debug("Shutdown flush failed for QUIC stream", e);
+            }
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+
     private boolean flushNonBlockingLocked() throws IOException {
         if (socketBufferHandler == null) {
-            // doClose() released the buffers; do not touch them and do not
-            // keep a FIN tail that can never be sent.
-            finTail = null;
-            finTailPos = 0;
+            // doClose() released the buffers; do not touch them.
             return false;
         }
         boolean dataLeft = !socketBufferHandler.isWriteBufferEmpty();
@@ -791,21 +847,6 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                 dataLeft = !socketBufferHandler.isWriteBufferEmpty();
             }
         }
-        if (!dataLeft && finTail != null) {
-            // A non-blocking flush must actually flush the held-back tail
-            // instead of reporting "nothing left" while the last <=128 bytes
-            // are still in Java. The blocking flush path performs the
-            // equivalent step explicitly in flushBlocking(), so a streaming
-            // or asynchronous response that relies on flush does not stall
-            // until the next write or the conclusion.
-            QuicheStreamWrapper stream = liveStream();
-            if (stream == null) {
-                finTail = null;
-                finTailPos = 0;
-            } else {
-                dataLeft = !releaseFinTail(stream, false, 0L);
-            }
-        }
         return dataLeft;
     }
 
@@ -813,8 +854,7 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
     /**
      * Writes data to the QUIC stream. Stream conclusion (the FIN) is not a
      * write concern here: it is performed by {@link #concludeStream()} only,
-     * which releases the held-back tail with the FIN flag set once the
-     * application is done writing (the tail stash below is that tail).
+     * after the application is done writing.
      *
      * @param block    Whether to block
      * @param buffer   The data buffer
@@ -841,171 +881,80 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                 ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(blockingWriteTimeoutMs())
                 : 0L;
 
-        // Stream order requires previously held-back tail bytes to go out
-        // before any new data. A non-blocking write that cannot forward them
-        // right now leaves the caller's buffer untouched and re-arms write
-        // interest.
-        if (finTail != null && !releaseFinTail(stream, block, deadline)) {
-            registerWriteInterest();
-            return;
-        }
+        while (buffer.hasRemaining()) {
+            // Anchor progress to the position at the start of this iteration:
+            // writeChunk() consumes all remaining bytes, but quiche may accept
+            // only a prefix of them.
+            int iterPos = buffer.position();
 
-        // Hold the final bytes of this write back from quiche: they are
-        // forwarded at conclude time with the FIN flag set, so the FIN rides
-        // on a data-bearing frame (see FIN_TAIL_SIZE). The loop below only
-        // sees the truncated buffer; the caller's view is restored on every
-        // exit path.
-        int startPos = buffer.position();
-        int endLimit = buffer.limit();
-        int total = endLimit - startPos;
-        byte[] newTail = null;
-        if (total > 0 && !stream.isConcluded()) {
-            int keep = Math.min(FIN_TAIL_SIZE, total);
-            ByteBuffer view = buffer.duplicate();
-            view.limit(endLimit);
-            view.position(endLimit - keep);
-            newTail = new byte[keep];
-            view.get(newTail);
-            buffer.limit(endLimit - keep);
-        }
-
-        try {
-            while (true) {
-                int remaining = buffer.remaining();
-                if (remaining == 0) {
-                    // Entire (truncated) buffer written: the held tail now
-                    // covers the stream's final bytes, and from the caller's
-                    // point of view the whole buffer was consumed.
-                    if (newTail != null) {
-                        finTail = newTail;
-                        finTailPos = 0;
-                    }
-                    buffer.limit(endLimit);
-                    buffer.position(startPos + total);
-                    return;
-                }
-
-                // Anchor progress to the position at the start of this
-                // iteration: writeChunk() consumes all remaining bytes, but
-                // quiche may accept only a prefix of them.
-                int iterPos = buffer.position();
-
-                int written;
-                try {
-                    written = writeChunk(stream, buffer);
-                } catch (IOException ioe) {
-                    buffer.position(iterPos);
-                    throw new IOException(sm.getString("socketWrapper.quicWriteError"), ioe);
-                }
-
-                if (written >= 0) {
-                    buffer.position(iterPos + written);
-                    if (buffer.remaining() == 0) {
-                        // Full write; the tail stash and conclusion are
-                        // handled at the top of the loop next iteration. The
-                        // queued data is flushed to the wire by the poll
-                        // loop's send pass.
-                        continue;
-                    }
-                    if (!block) {
-                        // Non-blocking: re-arm write interest so the poll loop
-                        // retries the remainder; the rest stays in the buffer.
-                        registerWriteInterest();
-                        return;
-                    }
-                    // Blocking: wait for the next write opportunity, then loop
-                    // to write the remainder. A failed wait (deadline expired
-                    // or interrupted) ends the write, as in every other wait
-                    // site: an un-honoured interrupt must not buy extra
-                    // native write attempts.
-                    if (!awaitWritable(deadline)) {
-                        registerWriteInterest();
-                        // Socket transport contract: see the blocking reads.
-                        throw new SocketTimeoutException(
-                                sm.getString("socketWrapper.quicWriteTimeout"));
-                    }
-                    continue;
-                }
-
-                if (written == WRITE_TERMINAL) {
-                    finTail = null;
-                    finTailPos = 0;
-                    buffer.position(iterPos);
-                    throw new IOException(sm.getString("socketWrapper.quicStreamClosed"));
-                }
-
-                // Would-block (no progress). Restore the position to the start
-                // of this iteration so the remainder stays in the buffer.
+            int written;
+            try {
+                written = writeChunk(stream, buffer);
+            } catch (IOException ioe) {
                 buffer.position(iterPos);
-                if (!block) {
-                    // Non-blocking: re-arm write interest and return with data
-                    // still pending in the buffer.
-                    registerWriteInterest();
-                    return;
-                }
-                // Blocking: wake the poll loop (which runs the send/recv sweep
-                // that recovers flow-control credit), arm write interest and
-                // park until the poll thread signals a write event or a
-                // terminal stream state, bounded.
-                if (!awaitWritable(deadline)) {
-                    registerWriteInterest();
-                    // Socket transport contract: a blocking write that runs
-                    // out of time reports the timeout, matching the blocking
-                    // reads.
-                    throw new SocketTimeoutException(
-                            sm.getString("socketWrapper.quicWriteTimeout"));
-                }
-                // Loop and retry the write.
+                throw new IOException(sm.getString("socketWrapper.quicWriteError"), ioe);
             }
-        } finally {
-            buffer.limit(endLimit);
-        }
-    }
 
-
-    /**
-     * Forwards held-back tail bytes to quiche without the FIN flag (they are
-     * no longer the stream's final bytes once new data follows).
-     *
-     * @return {@code true} if the tail was fully forwarded (or vanished),
-     *         {@code false} if a non-blocking write would block
-     * @throws IOException If the stream is in a terminal write state, the
-     *         native write fails, or a blocking write times out
-     */
-    private boolean releaseFinTail(QuicheStreamWrapper stream, boolean block, long deadline)
-            throws IOException {
-        while (finTail != null) {
-            int written = writeBytes(stream, finTail, finTailPos,
-                    finTail.length - finTailPos, false);
             if (written == WRITE_TERMINAL) {
-                finTail = null;
-                finTailPos = 0;
+                buffer.position(iterPos);
                 throw new IOException(sm.getString("socketWrapper.quicStreamClosed"));
             }
-            if (written < 0) {
-                if (!block) {
-                    return false;
+            if (written >= 0) {
+                buffer.position(iterPos + written);
+                if (!buffer.hasRemaining()) {
+                    // Full write; the queued data is flushed to the wire by
+                    // the poll loop's send pass.
+                    return;
                 }
+                if (!block) {
+                    // Non-blocking: re-arm write interest so the poll loop
+                    // retries the remainder; the rest stays in the buffer.
+                    registerWriteInterest();
+                    return;
+                }
+                // Blocking: wait for the next write opportunity, then loop to
+                // write the remainder. A failed wait (deadline expired or
+                // interrupted) ends the write, as in every other wait site:
+                // an un-honoured interrupt must not buy extra native write
+                // attempts.
                 if (!awaitWritable(deadline)) {
+                    registerWriteInterest();
                     // Socket transport contract: see the blocking reads.
                     throw new SocketTimeoutException(
                             sm.getString("socketWrapper.quicWriteTimeout"));
                 }
                 continue;
             }
-            finTailPos += written;
-            if (finTailPos >= finTail.length) {
-                finTail = null;
-                finTailPos = 0;
+
+            // Would-block (no progress). Restore the position to the start of
+            // this iteration so the remainder stays in the buffer.
+            buffer.position(iterPos);
+            if (!block) {
+                // Non-blocking: re-arm write interest and return with data
+                // still pending in the buffer.
+                registerWriteInterest();
+                return;
             }
+            // Blocking: wake the poll loop (which runs the send/recv sweep
+            // that recovers flow-control credit), arm write interest and park
+            // until the poll thread signals a write event or a terminal
+            // stream state, bounded.
+            if (!awaitWritable(deadline)) {
+                registerWriteInterest();
+                // Socket transport contract: a blocking write that runs out of
+                // time reports the timeout, matching the blocking reads.
+                throw new SocketTimeoutException(
+                        sm.getString("socketWrapper.quicWriteTimeout"));
+            }
+            // Loop and retry the write.
         }
-        return true;
     }
 
 
     /**
-     * Writes the remaining bytes of the buffer to the stream on the poll
-     * thread via quiche_conn_stream_send().
+     * Writes the accepted prefix of the buffer's remaining bytes to the
+     * stream on the poll thread via quiche_conn_stream_send(). The caller
+     * advances its buffer by the returned count.
      *
      * @return the number of bytes written, {@code -1} if the write would
      *         block, or {@link #WRITE_TERMINAL} if the stream/connection is
@@ -1013,75 +962,52 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
      * @throws IOException if the native write fails unexpectedly
      */
     private int writeChunk(QuicheStreamWrapper stream, ByteBuffer buffer) throws IOException {
-        int remaining = buffer.remaining();
-        byte[] data = new byte[remaining];
-        buffer.get(data);
-        return writeBytes(stream, data, 0, data.length, false);
-    }
-
-
-    /**
-     * Writes a slice of the given bytes to the stream on the poll thread via
-     * quiche_conn_stream_send().
-     *
-     * @return the number of bytes written, {@code -1} if the write would
-     *         block, or {@link #WRITE_TERMINAL} if the stream/connection is
-     *         in a terminal write state
-     * @throws IOException if the native write fails unexpectedly
-     */
-    private int writeBytes(QuicheStreamWrapper stream, byte[] data, int off, int len,
-            boolean fin) throws IOException {
-        byte[] payload = fin ? java.util.Arrays.copyOfRange(data, off, off + len) : data;
-        int payloadLen = fin ? payload.length : len;
         return onPollThread(() -> {
-            QuicheConnectionWrapper conn = stream.getConnection();
+            // Re-check liveness on the poll thread: the caller's liveStream()
+            // check may have happened before its hop was queued, and the
+            // connection may have been closed/freed in the meantime. Handing
+            // a freed quiche_conn pointer to the native calls below would be
+            // a use-after-free.
+            QuicheStreamWrapper live = liveStream();
+            if (live == null) {
+                throw new EOFException(sm.getString("socketWrapper.quicStreamClosed"));
+            }
+            QuicheConnectionWrapper conn = live.getConnection();
             MemorySegment connPtr = conn.getConn();
             long capacity = QuicheBindings.quiche_conn_stream_capacity(connPtr,
-                    stream.getStreamId());
+                    live.getStreamId());
             if (capacity < 0) {
-                // Any negative quiche_conn_stream_capacity - quiche 0.30.0
-                // returns StreamStopped (peer STOP_SENDING) or
-                // InvalidStreamState (stream collected / never created), and
-                // a future quiche could add others - means the stream can
-                // never accept the write: terminal write state. (A
-                // per-code list would only pin the reachable subset; here
-                // the whole negative range shares one outcome. The twin
-                // server-uni path, QuicheConnectionWrapper.writeToStream(),
-                // applies the same whole-negative-range rule - when a
-                // quiche update adds a capacity error, revisit both
-                // together.)
+                // This wrapper is for an existing bidirectional request
+                // stream; a negative capacity cannot be a lazy local-stream
+                // creation case (that only applies to the server-uni
+                // writeToStream path). It means StreamStopped,
+                // InvalidStreamState or another terminal stream/connection
+                // error.
                 return WRITE_TERMINAL;
             }
             if (capacity == 0) {
                 return -1;
             }
-            if (fin && capacity < payloadLen) {
-                // quiche truncates a fin-marked send that does not fit to the
-                // available capacity and silently drops the FIN flag with the
-                // excess (send_buf.reserve_for_write: len = cap, fin = false),
-                // so a partial acceptance would send the head of the tail
-                // without FIN and leave the conclusion to a later send. Wait
-                // for room for the whole tail instead: the FIN keeps riding
-                // the complete tail in one data-bearing frame (see
-                // FIN_TAIL_SIZE) and the tail bookkeeping stays unsplit.
-                return -1;
-            }
-            int toSend = (int) Math.min(capacity, payloadLen);
+            // Copy only the accepted prefix into the native staging buffer.
+            // Copying the entire remaining buffer here made repeated
+            // flow-control retries of a large write O(n^2) in heap copying.
+            int toSend = (int) Math.min(capacity, buffer.remaining());
             try (Arena localArena = Arena.ofConfined()) {
                 MemorySegment dataSeg = localArena.allocate(toSend);
-                dataSeg.asByteBuffer().put(payload, fin ? 0 : off, toSend);
+                ByteBuffer source = buffer.duplicate();
+                source.limit(source.position() + toSend);
+                dataSeg.asByteBuffer().put(source);
                 MemorySegment errPtr = localArena.allocate(ValueLayout.JAVA_LONG);
                 errPtr.set(ValueLayout.JAVA_LONG, 0, 0L);
                 long written = QuicheBindings.quiche_conn_stream_send(connPtr,
-                        stream.getStreamId(), dataSeg, toSend, fin, errPtr);
+                        live.getStreamId(), dataSeg, toSend, false, errPtr);
                 if (written > 0) {
                     return (int) written;
                 }
                 if (written == 0) {
                     // quiche accepted nothing (it can report usable capacity
                     // yet still take zero). Treat as would-block: a zero
-                    // return makes the callers - doWrite, concludeStream and
-                    // releaseFinTail - advance their positions by nothing
+                    // return makes doWrite advance its position by nothing
                     // and busy-spin without waiting.
                     return -1;
                 }
@@ -1106,54 +1032,13 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
 
 
     /**
-     * Concludes a QUIC stream by sending its final bytes (the held-back tail,
-     * if any) with the fin flag set, falling back to an empty fin-send when
-     * the stream produced no held tail. The FIN rides on a data-bearing frame
-     * whenever possible: quiche collects a stream whose send data is fully
-     * acknowledged - discarding an un-acknowledged zero-length FIN frame with
-     * it - but a data+FIN frame can only be acknowledged by actually
-     * delivering the FIN, and is retransmitted by loss recovery when lost.
+     * Concludes a QUIC stream with a zero-length FIN. quiche 0.30.1 tracks
+     * FIN acknowledgement separately from the stream data acknowledgement, so
+     * an empty FIN is queued, retransmitted while unacknowledged, and the
+     * stream is not collected until the peer acknowledges it. The FIN does not
+     * need to ride on the final data bytes.
      */
     private void concludeStream(QuicheStreamWrapper stream) throws IOException {
-        long deadline = System.nanoTime() +
-                TimeUnit.MILLISECONDS.toNanos(blockingWriteTimeoutMs());
-        boolean finSent = false;
-        while (finTail != null) {
-            int written = writeBytes(stream, finTail, finTailPos,
-                    finTail.length - finTailPos, true);
-            if (written == WRITE_TERMINAL) {
-                // Stream/connection is gone: nothing to conclude.
-                finTail = null;
-                finTailPos = 0;
-                return;
-            }
-            if (written < 0) {
-                if (!awaitWritable(deadline)) {
-                    // The held tail never drained. Dropping it would hand
-                    // the client a body that is short by the undelivered
-                    // bytes with the stream left looking complete, so
-                    // surface the failure instead: reset the stream (the
-                    // transport delivers the reset to the client) and drop
-                    // the tail.
-                    log.warn(sm.getString("socketWrapper.concludeIncomplete",
-                            Long.valueOf(stream.getStreamId()),
-                            Integer.valueOf(finTailPos),
-                            Integer.valueOf(finTail.length)));
-                    finTail = null;
-                    finTailPos = 0;
-                    resetStream(endpoint.getDefaultStreamErrorCode());
-                    return;
-                }
-                continue;
-            }
-            finTailPos += written;
-            if (finTailPos >= finTail.length) {
-                finTail = null;
-                finTailPos = 0;
-                finSent = true;
-            }
-        }
-        boolean sent = finSent;
         onPollThreadVoid(() -> {
             QuicheConnectionWrapper conn = stream.getConnection();
             // Defense-in-depth: a task queued during a late endpoint stop
@@ -1163,19 +1048,17 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                 return;
             }
             try (Arena localArena = Arena.ofConfined()) {
-                if (!sent) {
-                    // Zero-length send with fin=true. Pass a one-byte
-                    // allocation so the buffer pointer is never NULL.
-                    MemorySegment buf = localArena.allocate(1);
-                    MemorySegment errPtr = localArena.allocate(ValueLayout.JAVA_LONG);
-                    errPtr.set(ValueLayout.JAVA_LONG, 0, 0L);
-                    long rc = QuicheBindings.quiche_conn_stream_send(conn.getConn(),
-                            stream.getStreamId(), buf, 0, true, errPtr);
-                    if (rc < 0 && log.isDebugEnabled()) {
-                        log.debug("concludeStream: stream_send(fin) rc=" + rc +
-                                " err=" + errPtr.get(ValueLayout.JAVA_LONG, 0) +
-                                " on stream " + stream.getStreamId());
-                    }
+                // Zero-length send with fin=true. Pass a one-byte allocation
+                // so the buffer pointer is never NULL.
+                MemorySegment buf = localArena.allocate(1);
+                MemorySegment errPtr = localArena.allocate(ValueLayout.JAVA_LONG);
+                errPtr.set(ValueLayout.JAVA_LONG, 0, 0L);
+                long rc = QuicheBindings.quiche_conn_stream_send(conn.getConn(),
+                        stream.getStreamId(), buf, 0, true, errPtr);
+                if (rc < 0 && log.isDebugEnabled()) {
+                    log.debug("concludeStream: stream_send(fin) rc=" + rc +
+                            " err=" + errPtr.get(ValueLayout.JAVA_LONG, 0) +
+                            " on stream " + stream.getStreamId());
                 }
             }
             endpoint.flushConnectionOnce(conn);
@@ -1301,10 +1184,15 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
         try {
             try {
                 QuicheStreamWrapper stream = getSocket();
-                if (stream != null) {
+                if (stream != null && !stream.isFreed() &&
+                        !stream.isDeregistered()) {
                     // Remove the stream from the endpoint's bookkeeping. This
                     // must run on the poll thread: the poll loop must not be
                     // mid-sweep over the stream's state when it is removed.
+                    // A stream already retired by teardown/connection close
+                    // must not re-enter the address-keyed wrapper map: after
+                    // the native connection has been freed its address can be
+                    // reused by a new connection.
                     if (!endpoint.isPollThread()) {
                         onPollThreadVoid(() -> endpoint.closeStreamByHandler(stream));
                     } else {
@@ -1332,9 +1220,15 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
             } finally {
                 // Release point of the documented post-close contract: read
                 // paths guard on the null handler, write paths never touch it.
-                finTail = null;
-                finTailPos = 0;
-                socketBufferHandler = null;
+                // Take the read lock so a read already using the handler
+                // finishes before the field is cleared; a later read observes
+                // null and reports the closed stream instead of an NPE.
+                readLock.lock();
+                try {
+                    socketBufferHandler = null;
+                } finally {
+                    readLock.unlock();
+                }
             }
         } finally {
             writeLock.unlock();
@@ -1385,12 +1279,28 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
 
     @Override
     public boolean needSemaphores() {
+        // The semaphores are created when this returns true, keeping direct
+        // vectored-I/O calls well formed so they can fail cleanly below.
         return true;
     }
 
 
     /**
-     * Operation state for QUIC vectored I/O.
+     * The quiche endpoint does not resume a vectored operation after it would
+     * block: stream readiness is delivered to the HTTP handler and there is no
+     * poller hook that calls {@code OperationState.process()}. Do not
+     * advertise the capability to code that chooses an async-I/O path.
+     *
+     * @return {@code false} always
+     */
+    @Override
+    public boolean hasAsyncIO() {
+        return false;
+    }
+
+
+    /**
+     * Failing operation state for the unsupported QUIC vectored-I/O surface.
      *
      * @param <A> The attachment type
      */
@@ -1413,77 +1323,11 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
 
         @Override
         public void run() {
-            long nBytes = 0;
-            if (getError() == null) {
-                try {
-                    synchronized (this) {
-                        if (!completionDone) {
-                            if (log.isTraceEnabled()) {
-                                log.trace("Skip concurrent " + (read ? "read" : "write") + " notification");
-                            }
-                            return;
-                        }
-                    }
-
-                    if (read) {
-                        for (int i = 0; i < length; i++) {
-                            ByteBuffer buffer = buffers[offset + i];
-                            if (!buffer.hasRemaining()) {
-                                // A zero-length destination returns 0 without
-                                // touching the stream; that is not a
-                                // would-block signal. Skip it and continue
-                                // with the later buffers.
-                                continue;
-                            }
-                            int bytes = read(false, buffer);
-                            if (bytes < 0) {
-                                // EOF: treating it as would-block (0) would
-                                // re-run the operation or report no progress
-                                // forever instead of completing at end of
-                                // stream.
-                                completion.failed(new EOFException(), this);
-                                return;
-                            }
-                            if (bytes > 0) {
-                                nBytes += bytes;
-                            } else {
-                                // Only a non-empty buffer that returns 0 is
-                                // would-block.
-                                break;
-                            }
-                        }
-                    } else {
-                        // The vectored loop mutates the same staging buffers
-                        // and finTail/finTailPos conclusion bookkeeping as
-                        // every other writer. Take writeLock for the whole
-                        // loop: the poll thread's opportunistic
-                        // flushNonBlocking() uses tryLock(), so it cannot
-                        // block here, and the NIO2 machinery keeps at most one
-                        // operation state per wrapper in flight.
-                        writeLock.lock();
-                        try {
-                            for (int i = 0; i < length; i++) {
-                                int start = buffers[offset + i].position();
-                                doWrite(false, buffers[offset + i]);
-                                nBytes += buffers[offset + i].position() - start;
-                                if (buffers[offset + i].hasRemaining()) {
-                                    // Non-blocking would-block: stop here.
-                                    // Writing the next buffer now would append
-                                    // its bytes ahead of the undelivered
-                                    // remainder and corrupt the byte order.
-                                    break;
-                                }
-                            }
-                        } finally {
-                            writeLock.unlock();
-                        }
-                    }
-                } catch (IOException ioe) {
-                    completion.failed(ioe, this);
-                    return;
-                }
-            }
-            completion.completed(Long.valueOf(nBytes), this);
+            // The quiche endpoint does not resume vectored operations after a
+            // would-block (see hasAsyncIO()). Fail the operation explicitly
+            // instead of leaving it PENDING forever and holding its semaphore.
+            completion.failed(new UnsupportedOperationException(
+                    sm.getString("socketWrapper.quicAsyncIOUnsupported")), this);
         }
     }
 

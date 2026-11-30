@@ -278,6 +278,28 @@ public abstract class Http3TestBase extends TomcatBaseTest {
      */
     protected Connector startHttp3Server(Consumer<Context> servletConfigurer,
             SSLHostConfig... sslHostConfigs) throws Exception {
+        return startHttp3Server(servletConfigurer, null, sslHostConfigs);
+    }
+
+
+    /**
+     * Start an HTTP/3 connector on the embedded Tomcat instance with the
+     * given SSL host configurations, connector configuration and servlet
+     * setup.
+     *
+     * @param servletConfigurer a callback that can register additional
+     *            servlets (and mappings) on the root context after the
+     *            standard test servlets have been registered and before the
+     *            server is started; may be {@code null}
+     * @param connectorConfigurer a callback that can configure the connector
+     *            before it is bound; may be {@code null}
+     * @param sslHostConfigs the SSL host configurations to use
+     * @return the started connector
+     * @throws Exception if the server fails to start
+     */
+    protected Connector startHttp3Server(Consumer<Context> servletConfigurer,
+            Consumer<Connector> connectorConfigurer,
+            SSLHostConfig... sslHostConfigs) throws Exception {
         // The probe client requirement is checked when it is actually
         // invoked (see runClient), so tests using another client can start
         // the server without aioquic.
@@ -290,6 +312,9 @@ public abstract class Http3TestBase extends TomcatBaseTest {
         port = findFreeUdpPort();
 
         connector = newHttp3Connector(port, sslHostConfigs);
+        if (connectorConfigurer != null) {
+            connectorConfigurer.accept(connector);
+        }
 
         tomcat.setConnector(connector);
 

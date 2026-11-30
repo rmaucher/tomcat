@@ -123,6 +123,15 @@ public class QuicheStreamWrapper implements QuicStream {
     private volatile boolean concluded;
 
     /**
+     * Whether this server-initiated unidirectional stream's creation has been
+     * reported to the protocol manager. Set only once its stream-type/init
+     * bytes have been accepted by quiche, so the protocol is not told that a
+     * control/QPACK stream exists before SETTINGS/stream-type data is on the
+     * wire.
+     */
+    private volatile boolean serverUniCreationNotified;
+
+    /**
      * Whether the endpoint has removed this stream from its bookkeeping.
      * Set on the poll thread by the endpoint's stream close paths.
      */
@@ -384,6 +393,26 @@ public class QuicheStreamWrapper implements QuicStream {
      */
     public void setConcluded() {
         this.concluded = true;
+    }
+
+
+    /**
+     * Whether this server-initiated unidirectional stream's creation has been
+     * reported to the protocol manager.
+     *
+     * @return {@code true} if the manager has been notified
+     */
+    public boolean isServerUniCreationNotified() {
+        return serverUniCreationNotified;
+    }
+
+
+    /**
+     * Records that this server-initiated unidirectional stream's creation has
+     * been reported to the protocol manager.
+     */
+    public void setServerUniCreationNotified() {
+        this.serverUniCreationNotified = true;
     }
 
 

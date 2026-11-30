@@ -52,11 +52,13 @@ import org.apache.tomcat.util.res.StringManager;
  * <p>
  * This is modelled on
  * {@code org.apache.tomcat.util.net.quic.quiche.QuicheSocketWrapper}, not the
- * OpenSSL wrapper: it follows quiche's FIN-tail handling, queue-based
- * terminal writes and {@code hasBufferedWrites} contract, with the native
- * calls expressed through the ngtcp2 stream API on the parent connection
+ * OpenSSL wrapper: it uses queue-based terminal writes and the same
+ * {@code hasBufferedWrites} contract, with the native calls expressed through
+ * the ngtcp2 stream API on the parent connection
  * ({@code ngtcp2_conn_stream_recv/send/shutdown}) instead of quiche's
- * per-stream handle.
+ * per-stream handle. The held-back FIN tail is an optional frame-efficiency
+ * optimization; normal HTTP/3 response flushes release it without the FIN,
+ * which ngtcp2 retransmits reliably as a separate frame.
  */
 public class Ngtcp2SocketWrapper extends QuicSocketWrapper
         implements WriteBuffer.Sink {
@@ -90,14 +92,12 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
 
     /**
      * Number of trailing bytes of stream output held back so the stream FIN
-     * can ride on a data-bearing frame instead of a zero-length one.
-     * ngtcp2 considers a stream's send side complete (and collects the
-     * stream, discarding any un-acknowledged FIN frame with it) as soon as
-     * the last data byte is acknowledged, but a zero-length FIN frame is not
-     * covered by the acked data range. Attaching the FIN flag to the final
-     * bytes means the FIN can only be acknowledged once real data delivery
-     * is acknowledged, and a lost final packet carries data, so loss
-     * recovery retransmits it.
+     * can ride on a data-bearing frame instead of a separate zero-length one.
+     * This is a frame-efficiency choice: ngtcp2 tracks FIN delivery with
+     * {@code NGTCP2_STRM_FLAG_FIN_ACKED} and retransmits a lost zero-length
+     * FIN frame, so releasing the tail without FIN is not a reliability bug.
+     * Attaching the FIN to the final data keeps the common response to one
+     * concluding frame.
      */
     private static final int FIN_TAIL_SIZE = 128;
 
@@ -273,7 +273,11 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
      * @return {@code true} if a flush would have something to send
      */
     boolean hasBufferedWrites() {
-        return finTail != null || !socketBufferHandler.isWriteBufferEmpty() ||
+        SocketBufferHandler handler = socketBufferHandler;
+        // doClose() clears the handler without taking the write lock for
+        // readers; a poll-thread write re-arm can race that store.
+        return finTail != null ||
+                (handler != null && !handler.isWriteBufferEmpty()) ||
                 !nonBlockingWriteBuffer.isEmpty();
     }
 
@@ -788,6 +792,32 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
     }
 
 
+    /**
+     * Best-effort flush of this wrapper's staging buffers during endpoint
+     * shutdown, after the poll loop has stopped and the stop thread is the
+     * sole native caller. Unlike {@link #flushNonBlocking()}, this must not
+     * block: a handler that still owns the write lock is skipped and is
+     * allowed to finish its own write.
+     */
+    void flushForShutdown() {
+        if (isClosed()) {
+            return;
+        }
+        if (!writeLock.tryLock()) {
+            return;
+        }
+        try {
+            flushNonBlockingLocked();
+        } catch (IOException e) {
+            if (log.isDebugEnabled()) {
+                log.debug("Shutdown flush failed for QUIC stream", e);
+            }
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+
     private boolean flushNonBlockingLocked() throws IOException {
         if (socketBufferHandler == null) {
             // Closed (see the doClose() contract): nothing to stage into or
@@ -1053,7 +1083,7 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
             MemorySegment connPtr = conn.getConn();
             long capacity = Ngtcp2Bindings.ngtcp2_conn_stream_capacity(connPtr,
                     stream.getStreamId());
-            if (capacity < 0) {
+            if (Ngtcp2Bindings.isTerminalWriteCapacity(capacity)) {
                 // Any negative ngtcp2_conn_stream_capacity - ngtcp2 1.16
                 // returns StreamStopped (peer STOP_SENDING) or
                 // InvalidStreamState (stream collected / never created), and
@@ -1067,7 +1097,7 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                 // together.)
                 return WRITE_TERMINAL;
             }
-            if (capacity == 0) {
+            if (Ngtcp2Bindings.isWriteBlockedCapacity(capacity)) {
                 return -1;
             }
             if (fin && capacity < payloadLen) {
@@ -1086,6 +1116,12 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                     stream.getStreamId(), payload, fin ? 0 : off, toSend, fin);
             if (written > 0) {
                 return (int) written;
+            }
+            if (written == Ngtcp2Bindings.NGTCP2_ERR_CALLBACK_FAILURE) {
+                endpoint.recordFatalBindingFailure("stream send",
+                        new AssertionError("ngtcp2_conn_stream_send binding failure"));
+                throw new IOException(sm.getString(
+                        "socketWrapper.quicBindingFailure", "stream send"));
             }
             if (written == 0) {
                 // ngtcp2 accepted nothing (it can report usable capacity
@@ -1225,6 +1261,31 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                     ep.kickPollLoop(conn);
                 }
             }
+        }
+    }
+
+
+    /**
+     * Re-runs a vectored read operation that parked on would-block. Called
+     * from the poll-thread readable sweep when the stream is readable again;
+     * the operation state guards against concurrent runs.
+     */
+    void runPendingReadOperation() {
+        OperationState<?> op = readOperation;
+        if (op != null) {
+            op.run();
+        }
+    }
+
+
+    /**
+     * Re-runs a vectored write operation that parked on would-block. Called
+     * from the poll-thread writable sweep when capacity returns.
+     */
+    void runPendingWriteOperation() {
+        OperationState<?> op = writeOperation;
+        if (op != null) {
+            op.run();
         }
     }
 
@@ -1391,9 +1452,27 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
      */
     private class QuicOperationState<A> extends OperationState<A> {
 
+        /**
+         * True while the operation still executes on the original caller
+         * thread. Set false before registering I/O interest, matching
+         * {@code NioOperationState}, so the completion handler sees DONE
+         * rather than INLINE for a poll-driven continuation.
+         */
+        private volatile boolean inline = true;
+
+
         @Override
         protected boolean isInline() {
-            return true;
+            return inline;
+        }
+
+
+        @Override
+        protected boolean hasOutboundRemaining() {
+            SocketBufferHandler handler = socketBufferHandler;
+            return finTail != null ||
+                    (handler != null && !handler.isWriteBufferEmpty()) ||
+                    !nonBlockingWriteBuffer.isEmpty();
         }
 
 
@@ -1409,76 +1488,104 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
         @Override
         public void run() {
             long nBytes = 0;
-            if (getError() == null) {
-                try {
-                    synchronized (this) {
-                        if (!completionDone) {
-                            if (log.isTraceEnabled()) {
-                                log.trace("Skip concurrent " + (read ? "read" : "write") + " notification");
-                            }
-                            return;
-                        }
+            synchronized (this) {
+                if (!completionDone) {
+                    if (log.isTraceEnabled()) {
+                        log.trace("Skip concurrent " + (read ? "read" : "write") + " notification");
                     }
-
-                    if (read) {
-                        for (int i = 0; i < length; i++) {
-                            ByteBuffer buffer = buffers[offset + i];
-                            if (!buffer.hasRemaining()) {
-                                // A zero-length destination returns 0 without
-                                // touching the stream; that is not a
-                                // would-block signal. Skip it and continue
-                                // with the later buffers.
-                                continue;
-                            }
-                            int bytes = read(false, buffer);
-                            if (bytes < 0) {
-                                // EOF: treating it as would-block (0) would
-                                // re-run the operation or report no progress
-                                // forever instead of completing at end of
-                                // stream.
-                                completion.failed(new EOFException(), this);
-                                return;
-                            }
-                            if (bytes > 0) {
-                                nBytes += bytes;
-                            } else {
-                                // Only a non-empty buffer that returns 0 is
-                                // would-block.
-                                break;
-                            }
-                        }
-                    } else {
-                        // The vectored loop mutates the same staging buffers
-                        // and finTail/finTailPos conclusion bookkeeping as
-                        // every other writer. Take writeLock for the whole
-                        // loop: the poll thread's opportunistic
-                        // flushNonBlocking() uses tryLock(), so it cannot
-                        // block here, and the NIO2 machinery keeps at most one
-                        // operation state per wrapper in flight.
-                        writeLock.lock();
-                        try {
+                    return;
+                }
+                // Claim the operation for the duration of this run. A
+                // concurrent poll/notification that observes false skips
+                // instead of processing the same buffers twice.
+                completionDone = false;
+            }
+            try {
+                if (getError() == null) {
+                    try {
+                        if (read) {
                             for (int i = 0; i < length; i++) {
-                                int start = buffers[offset + i].position();
-                                doWrite(false, buffers[offset + i]);
-                                nBytes += buffers[offset + i].position() - start;
-                                if (buffers[offset + i].hasRemaining()) {
-                                    // Non-blocking would-block: stop here.
-                                    // Writing the next buffer now would append
-                                    // its bytes ahead of the undelivered
-                                    // remainder and corrupt the byte order.
+                                ByteBuffer buffer = buffers[offset + i];
+                                if (!buffer.hasRemaining()) {
+                                    // A zero-length destination returns 0 without
+                                    // touching the stream; that is not a
+                                    // would-block signal. Skip it and continue
+                                    // with the later buffers.
+                                    continue;
+                                }
+                                int bytes = read(false, buffer);
+                                if (bytes < 0) {
+                                    // EOF: treating it as would-block (0) would
+                                    // re-run the operation or report no progress
+                                    // forever instead of completing at end of
+                                    // stream.
+                                    completion.failed(new EOFException(), this);
+                                    return;
+                                }
+                                if (bytes > 0) {
+                                    nBytes += bytes;
+                                } else {
+                                    // Only a non-empty buffer that returns 0 is
+                                    // would-block.
                                     break;
                                 }
                             }
-                        } finally {
-                            writeLock.unlock();
+                        } else {
+                            // The vectored loop mutates the same staging buffers
+                            // and finTail/finTailPos conclusion bookkeeping as
+                            // every other writer. Take writeLock for the whole
+                            // loop: the poll thread's opportunistic
+                            // flushNonBlocking() uses tryLock(), so it cannot
+                            // block here, and the NIO2 machinery keeps at most one
+                            // operation state per wrapper in flight.
+                            writeLock.lock();
+                            try {
+                                for (int i = 0; i < length; i++) {
+                                    int start = buffers[offset + i].position();
+                                    doWrite(false, buffers[offset + i]);
+                                    nBytes += buffers[offset + i].position() - start;
+                                    if (buffers[offset + i].hasRemaining()) {
+                                        // Non-blocking would-block: stop here.
+                                        // Writing the next buffer now would append
+                                        // its bytes ahead of the undelivered
+                                        // remainder and corrupt the byte order.
+                                        break;
+                                    }
+                                }
+                            } finally {
+                                writeLock.unlock();
+                            }
                         }
+                    } catch (IOException ioe) {
+                        completion.failed(ioe, this);
+                        return;
                     }
-                } catch (IOException ioe) {
-                    completion.failed(ioe, this);
-                    return;
+                }
+                boolean allDone = !buffersArrayHasRemaining(buffers, offset, length);
+                if (nBytes > 0 || (nBytes == 0 && allDone &&
+                        (read || !hasOutboundRemaining()))) {
+                    completion.completed(Long.valueOf(nBytes), this);
+                } else if (getError() != null) {
+                    completion.failed(getError(), this);
+                } else {
+                    // As soon as the operation relies on the poll loop, it is no
+                    // longer inline: register the matching interest and let the
+                    // poll thread re-run the operation when the stream becomes
+                    // ready. Do not complete a zero-progress would-block result:
+                    // CompletionCheck.READ_DATA returns NONE for an inline state,
+                    // which would silently end the operation without a handler.
+                    inline = false;
+                    if (read) {
+                        registerReadInterest();
+                    } else {
+                        registerWriteInterest();
+                    }
+                }
+            } finally {
+                synchronized (this) {
+                    completionDone = true;
                 }
             }
-            completion.completed(Long.valueOf(nBytes), this);
         }
     }
 

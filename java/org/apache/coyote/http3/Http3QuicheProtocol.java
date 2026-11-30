@@ -16,6 +16,8 @@
  */
 package org.apache.coyote.http3;
 
+import org.apache.tomcat.util.res.StringManager;
+
 /**
  * HTTP/3 protocol handler selecting the Cloudflare quiche QUIC endpoint.
  * <p>
@@ -28,11 +30,21 @@ package org.apache.coyote.http3;
  */
 public class Http3QuicheProtocol extends AbstractHttp3Protocol {
 
+    private static final StringManager sm =
+            StringManager.getManager(Http3QuicheProtocol.class);
+
     /**
      * The class name of the quiche QUIC endpoint implementation.
      */
     private static final String QUICHE_QUIC_ENDPOINT_CLASS =
             "org.apache.tomcat.util.net.quic.quiche.QuicheEndpoint";
+
+    /**
+     * The maximum number of sent packets quiche may track for loss detection
+     * before it closes the connection. {@code -1} leaves quiche's default
+     * (22,000) in place; {@code 0} disables the limit.
+     */
+    private volatile long maxOutstandingSentPackets = -1;
 
 
     /**
@@ -46,5 +58,35 @@ public class Http3QuicheProtocol extends AbstractHttp3Protocol {
     @Override
     protected String getQuicImplementationShortName() {
         return "quiche";
+    }
+
+
+    @Override
+    public long getMaxOutstandingSentPackets() {
+        return maxOutstandingSentPackets;
+    }
+
+
+    /**
+     * Sets the maximum number of sent packets quiche may track for loss
+     * detection before it closes the connection. The limit bounds the memory
+     * used to track sent packets; it should be larger than the expected
+     * maximum congestion window, otherwise connections that make progress can
+     * be closed. A value of {@code -1} leaves quiche's default of 22,000
+     * packets in place; {@code 0} disables the limit.
+     *
+     * @param maxOutstandingSentPackets The limit, {@code 0} to disable it, or
+     *                                  {@code -1} for the transport default
+     *
+     * @throws IllegalArgumentException If the value is less than {@code -1}
+     */
+    public void setMaxOutstandingSentPackets(long maxOutstandingSentPackets) {
+        if (maxOutstandingSentPackets < -1) {
+            throw new IllegalArgumentException(sm.getString(
+                    "http3Protocol.invalidMaxOutstandingSentPackets",
+                    Long.valueOf(maxOutstandingSentPackets)));
+        }
+        this.maxOutstandingSentPackets = maxOutstandingSentPackets;
+        getQuicEndpoint().protocolConfigurationChanged();
     }
 }
