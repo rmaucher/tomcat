@@ -90,6 +90,24 @@ public interface QuicConnection {
 
 
     /**
+     * Returns a stable identifier for this QUIC connection, suitable for the
+     * Servlet {@code ServletConnection.getProtocolConnectionId()} contract.
+     * <p>
+     * Transports that expose the QUIC wire connection ID return it in
+     * lowercase hexadecimal form. A transport whose public API does not
+     * expose the wire connection ID may return a stable, transport-specific
+     * opaque identifier instead; it must identify the connection for its
+     * lifetime and must not be {@code null}.
+     *
+     * @return The connection identifier; never {@code null}, but possibly
+     *         an empty string for a transport that can provide none
+     */
+    default String getConnectionId() {
+        return "";
+    }
+
+
+    /**
      * Signals a fatal connection error for this connection (RFC 9000
      * Section 5.4.6): the transport sends a {@code CONNECTION_CLOSE} frame
      * carrying the given error code and tears the connection down.

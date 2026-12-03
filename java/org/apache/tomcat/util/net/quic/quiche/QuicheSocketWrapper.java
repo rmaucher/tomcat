@@ -25,6 +25,7 @@ import java.net.InetSocketAddress;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.util.concurrent.Callable;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
@@ -202,7 +203,11 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
      *
      * <p>The task must be a single fast operation (one native call) and
      * must never block: the poll thread is the only thread that drains the
-     * queue, so a blocking task would deadlock.</p>
+     * queue, so a blocking task would deadlock. The one deliberate carve-out
+     * is {@code concludeStream()}, whose task performs a bounded connection
+     * flush (up to the send-loop packet budget) so the concluding FIN reaches
+     * the wire before the loop can process a peer ACK that might collect the
+     * stream with the FIN still queued.</p>
      *
      * @param task The native operation to run on the poll thread
      * @return The task's result
@@ -278,9 +283,11 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
      *
      * @param deadlineNanos Absolute deadline from {@link System#nanoTime()}
      *
-     * @return {@code true} to retry the read, {@code false} to give up
-     *         (interest is armed either way, so the poll loop delivers a
-     *         regular read event when data does arrive)
+     * @return {@code true} to retry the read, {@code false} to give up.
+     *         Interest is armed on the normal retry and deadline paths, so the
+     *         poll loop delivers a regular read event when data arrives. If
+     *         the endpoint is already stopping, no poll loop remains and the
+     *         early return does not arm interest.
      */
     @Override
     public boolean awaitReadableData(long deadlineNanos) {
@@ -303,6 +310,18 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
             // OPEN_READ is delivered when data arrives. awaitWritable() has
             // always done the equivalent.
             registerReadInterest();
+            if (stream != null) {
+                QuicheSocketWrapper wrapper = stream.getSocketWrapper();
+                if (stream.hasReadPending() ||
+                        (wrapper != null && wrapper.hasBufferedReadData())) {
+                    // Prefetched bytes or a terminal read state arrived after
+                    // the failed read but before the waiter could be parked.
+                    // Return immediately so the caller retries against the
+                    // local buffer instead of waiting for a native edge that
+                    // has already been consumed.
+                    return true;
+                }
+            }
             if (!endpoint.isEndpointRunning() || System.nanoTime() >= deadlineNanos) {
                 return false;
             }
@@ -399,7 +418,13 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                     return true;
                 }
             }
-            return fillReadBuffer() > 0;
+            // The probe itself may discover EOF (fillReadBuffer() returns -1
+            // and leaves the stream FINISHED). SocketWrapperBase.isReadyForRead()
+            // documents that true may be returned at the end of the input
+            // because the next read can report EOF immediately; returning false
+            // here would delay that read by one more readiness cycle. A zero
+            // result is a would-block, not EOF.
+            return fillReadBuffer() != 0;
         } finally {
             readLock.unlock();
         }
@@ -541,21 +566,25 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
         // Read buffer protocol (put mode): buffered bytes occupy
         // [0..position), limit == capacity.
         ByteBuffer preReadBuf = stream.getReadBuffer();
-        if (preReadBuf != null) {
-            int available = preReadBuf.position();
-            if (available > 0) {
-                preReadBuf.flip();
-                int toCopy = Math.min(available, buffer.remaining());
-                // Transfer only what the destination can hold; the limit is
-                // restored before compact() so the bytes that did not fit
-                // stay buffered for the next read.
-                preReadBuf.limit(toCopy);
-                buffer.put(preReadBuf);
-                preReadBuf.limit(available);
-                preReadBuf.compact();
-                return toCopy;
+        int available = preReadBuf == null ? 0 : preReadBuf.position();
+        if (available > 0) {
+            preReadBuf.flip();
+            int toCopy = Math.min(available, buffer.remaining());
+            // Transfer only what the destination can hold; the limit is
+            // restored before compact() so the bytes that did not fit
+            // stay buffered for the next read.
+            preReadBuf.limit(toCopy);
+            buffer.put(preReadBuf);
+            preReadBuf.limit(available);
+            preReadBuf.compact();
+            if (preReadBuf.position() == 0) {
+                stream.clearReadPendingIfEmpty();
             }
+            return toCopy;
         }
+        // No locally prefetched bytes: the readiness hint can be cleared if
+        // the stream is still in the OK state (a FIN/reset/close keeps it).
+        stream.clearReadPendingIfEmpty();
 
         // Stable per-call terminal-state mapping (same discipline as the
         // OpenSSL wrapper, which re-checks the stream state on every call):
@@ -727,11 +756,42 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
     }
 
 
+    /**
+     * Aborts the read side of this QUIC stream with the given application
+     * error code by sending a {@code STOP_SENDING} frame via
+     * {@code quiche_conn_stream_shutdown(READ, code)}. The native work runs
+     * on the poll thread through
+     * {@link QuicheEndpoint#shutdownRead(QuicheStreamWrapper, long)}. The
+     * write side and any queued response bytes are unaffected.
+     *
+     * @param errorCode The application protocol error code
+     *
+     * @return {@code true} if the read shutdown took effect
+     *
+     * @throws IOException If an I/O error occurs
+     */
     @Override
-    protected void writeBlocking(byte[] buf, int off, int len) throws IOException {
-        checkNotClosed();
+    public boolean shutdownRead(long errorCode) throws IOException {
+        QuicheStreamWrapper stream = liveStream();
+        if (stream == null) {
+            return false;
+        }
         writeLock.lock();
         try {
+            Boolean done = onPollThread(
+                    () -> endpoint.shutdownRead(stream, errorCode));
+            return done != null && done;
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+
+    @Override
+    protected void writeBlocking(byte[] buf, int off, int len) throws IOException {
+        writeLock.lock();
+        try {
+            checkNotClosed();
             super.writeBlocking(buf, off, len);
         } finally {
             writeLock.unlock();
@@ -741,9 +801,9 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
 
     @Override
     protected void writeBlocking(ByteBuffer from) throws IOException {
-        checkNotClosed();
         writeLock.lock();
         try {
+            checkNotClosed();
             super.writeBlocking(from);
         } finally {
             writeLock.unlock();
@@ -753,9 +813,9 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
 
     @Override
     protected void writeNonBlocking(byte[] buf, int off, int len) throws IOException {
-        checkNotClosed();
         writeLock.lock();
         try {
+            checkNotClosed();
             super.writeNonBlocking(buf, off, len);
         } finally {
             writeLock.unlock();
@@ -765,9 +825,9 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
 
     @Override
     protected void writeNonBlocking(ByteBuffer from) throws IOException {
-        checkNotClosed();
         writeLock.lock();
         try {
+            checkNotClosed();
             super.writeNonBlocking(from);
         } finally {
             writeLock.unlock();
@@ -777,9 +837,9 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
 
     @Override
     protected void flushBlocking() throws IOException {
-        checkNotClosed();
         writeLock.lock();
         try {
+            checkNotClosed();
             super.flushBlocking();
         } finally {
             writeLock.unlock();
@@ -1200,6 +1260,13 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                     }
                 }
             } catch (Throwable t) {
+                Throwable fatal = endpoint.recordFatalBindingFailure("doClose", t);
+                if (fatal != null) {
+                    // A generated-binding failure means the native bindings
+                    // are broken; fail the generation instead of pretending
+                    // the close succeeded.
+                    throw (Error) fatal;
+                }
                 ExceptionUtils.handleThrowable(t);
                 if (isInterrupted(t)) {
                     // The calling request handler was interrupted - by the
@@ -1210,6 +1277,12 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                     // behind by the skipped stream removal.
                     if (log.isDebugEnabled()) {
                         log.debug(sm.getString("socketWrapper.quicCloseInterrupted"), t);
+                    }
+                } else if (isShutdownRejection(t)) {
+                    // The endpoint poll thread/mailbox has stopped: the stop
+                    // path owns the stream cleanup, so this is expected noise.
+                    if (log.isDebugEnabled()) {
+                        log.debug(sm.getString("socketWrapper.quicCloseRejected"), t);
                     }
                 } else {
                     // A close failure leaves native state behind; surface it
@@ -1249,6 +1322,25 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
     private static boolean isInterrupted(Throwable t) {
         for (Throwable c = t; c != null; c = c.getCause()) {
             if (c instanceof InterruptedException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+
+    /**
+     * Whether the failure surface wraps a {@link RejectedExecutionException},
+     * i.e. the endpoint poll thread/mailbox has already stopped and the close
+     * hop was intentionally refused during shutdown.
+     *
+     * @param t The failure to inspect
+     *
+     * @return {@code true} if a rejection appears in the cause chain
+     */
+    private static boolean isShutdownRejection(Throwable t) {
+        for (Throwable c = t; c != null; c = c.getCause()) {
+            if (c instanceof RejectedExecutionException) {
                 return true;
             }
         }

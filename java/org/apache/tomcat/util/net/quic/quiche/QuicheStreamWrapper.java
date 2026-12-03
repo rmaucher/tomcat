@@ -42,9 +42,17 @@ import org.apache.tomcat.util.net.quic.QuicStream;
  */
 public class QuicheStreamWrapper implements QuicStream {
 
-    /** Stream direction flags (parity with the OpenSSL transport's types). */
+    /**
+     * Read direction flag (parity with the OpenSSL transport's types).
+     */
     public static final int TYPE_READ = 1;
+    /**
+     * Write direction flag (parity with the OpenSSL transport's types).
+     */
     public static final int TYPE_WRITE = 2;
+    /**
+     * Bidirectional direction flag, combining read and write.
+     */
     public static final int TYPE_BIDI = TYPE_READ | TYPE_WRITE;
 
     /**
@@ -109,6 +117,18 @@ public class QuicheStreamWrapper implements QuicStream {
      * fin flag, and the terminal state for reads that follow).
      */
     private volatile boolean finReceived;
+
+    /**
+     * Whether this stream has locally buffered data or a terminal read state
+     * that a parked reader or an async read listener can consume without a
+     * new native network edge. The endpoint's prefetch path moves quiche data
+     * into {@link #readBuffer} and can consume the native readable edge in
+     * the process; the read re-arm sweeps must be able to observe that the
+     * bytes are already available locally. This is the cross-thread readiness
+     * hint for that state; the buffer contents themselves remain confined to
+     * the QUIC poll thread and the application read lock.
+     */
+    private volatile boolean readPending;
 
     /**
      * Whether this stream is currently being processed by an executor
@@ -279,6 +299,9 @@ public class QuicheStreamWrapper implements QuicStream {
      */
     public void setReadState(ReadState state) {
         this.readState = state;
+        if (state != ReadState.OK) {
+            this.readPending = true;
+        }
     }
 
 
@@ -301,6 +324,7 @@ public class QuicheStreamWrapper implements QuicStream {
      */
     public void setFinReceived() {
         this.finReceived = true;
+        this.readPending = true;
         ReadState state = this.readState;
         if (state == ReadState.RESET_REMOTE ||
                 state == ReadState.RESET_LOCAL ||
@@ -308,6 +332,52 @@ public class QuicheStreamWrapper implements QuicStream {
             return;
         }
         this.readState = ReadState.FINISHED;
+    }
+
+
+    /**
+     * Records that local data or a terminal read state is waiting for a
+     * reader. Called after the endpoint's prefetch path has written stream
+     * bytes into the read buffer, and by terminal read-state transitions.
+     */
+    public void setReadPending() {
+        this.readPending = true;
+    }
+
+
+    /**
+     * Clears the local-read readiness hint after the pre-read buffer has been
+     * fully consumed and the stream is still in the {@code OK} read state.
+     * A FIN or terminal reset/close state keeps the hint set so a parked
+     * reader observes EOF/error instead of waiting for a later native edge.
+     */
+    public void clearReadPendingIfEmpty() {
+        if (!finReceived && readState == ReadState.OK) {
+            readPending = false;
+        }
+    }
+
+
+    /**
+     * Whether local data or a terminal read state is waiting for a reader.
+     *
+     * @return {@code true} if a read can consume buffered data or observe a
+     *         terminal read state without a new native readable edge
+     */
+    public boolean hasReadPending() {
+        return readPending;
+    }
+
+
+    /**
+     * Whether the stream's pre-read buffer currently holds bytes. The buffer
+     * is confined to the QUIC poll thread between reads; this probe is for
+     * the poll-thread re-arm sweeps.
+     *
+     * @return {@code true} if buffered bytes are waiting for a reader
+     */
+    public boolean hasBufferedReadData() {
+        return readBuffer != null && readBuffer.position() > 0;
     }
 
 
@@ -442,6 +512,9 @@ public class QuicheStreamWrapper implements QuicStream {
      */
     public void setFreed() {
         this.freed = true;
+        // A reader/listener waiting on this stream must observe the terminal
+        // state even if the native readable edge has already been consumed.
+        this.readPending = true;
     }
 
 
@@ -461,6 +534,10 @@ public class QuicheStreamWrapper implements QuicStream {
      */
     public void setDeregistered() {
         this.deregistered = true;
+        // A deregistered stream can still be observed by a parked reader as
+        // a terminal condition; make the readiness hint visible before the
+        // back-pointer is cleared.
+        this.readPending = true;
         // Drop the socket wrapper back-pointer alongside the endpoint
         // bookkeeping that owns it: the wrapper is off the endpoint's maps by
         // the time a stream reaches this state, and leaving the link would

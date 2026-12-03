@@ -32,15 +32,32 @@ public class Http3Exception extends Exception {
     @Serial
     private static final long serialVersionUID = 1L;
 
+    /**
+     * The HTTP/3 error code carried by this exception.
+     */
     private final Http3Error error;
 
 
+    /**
+     * Constructs a new HTTP/3 exception with the given message and error code.
+     *
+     * @param msg The detail message
+     * @param error The HTTP/3 error code
+     */
     public Http3Exception(String msg, Http3Error error) {
         super(msg);
         this.error = error;
     }
 
 
+    /**
+     * Constructs a new HTTP/3 exception with the given message, error code
+     * and cause.
+     *
+     * @param msg The detail message
+     * @param error The HTTP/3 error code
+     * @param cause The cause of this exception
+     */
     public Http3Exception(String msg, Http3Error error, Throwable cause) {
         super(msg, cause);
         this.error = error;

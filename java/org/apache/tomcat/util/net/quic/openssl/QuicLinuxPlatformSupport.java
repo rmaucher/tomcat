@@ -29,6 +29,7 @@ import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.nio.ByteOrder;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Set;
 
 import org.apache.juli.logging.Log;
@@ -42,8 +43,11 @@ import org.apache.tomcat.util.res.StringManager;
  * <p>
  * This class is the only place in the OpenSSL QUIC package that knows Linux
  * libc symbol names, Linux socket constants or the Linux {@code sockaddr} and
- * ABI layouts. It supports glibc and musl on 64-bit Linux; other operating
- * systems and 32-bit ABIs are reported unavailable by the platform selector.
+ * ABI layouts. It supports glibc and musl on 64-bit Linux architectures whose
+ * socket/eventfd flags use the asm-generic/x86 values listed below
+ * ({@code amd64}, {@code aarch64}, {@code riscv64}, {@code ppc64le}/{@code
+ * ppc64}); other architectures are reported unavailable by the static gate
+ * and the platform selector.
  */
 final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
 
@@ -75,6 +79,16 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
     private static final short POLLNVAL = 0x0020;
     private static final int EFD_NONBLOCK = 0x800;
     private static final int EFD_CLOEXEC = 0x80000;
+
+    /**
+     * Architectures whose Linux UAPI uses the asm-generic/x86 values for
+     * {@code O_NONBLOCK}/{@code O_CLOEXEC}; MIPS, Alpha and PA-RISC override
+     * them, so selecting this implementation there would pass the wrong
+     * non-blocking/close-on-exec flags to socket(2)/eventfd(2).
+     */
+    private static final Set<String> SUPPORTED_ARCHITECTURES = Set.of(
+            "amd64", "x86_64", "aarch64", "arm64", "riscv64",
+            "ppc64le", "ppc64");
 
     private static final MemoryLayout POLLFD_LAYOUT = MemoryLayout.structLayout(
             ValueLayout.JAVA_INT.withName("fd"),
@@ -190,7 +204,11 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
 
     static {
         String reason = null;
-        if (ValueLayout.ADDRESS.byteSize() != Long.BYTES) {
+        String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ENGLISH);
+        if (!SUPPORTED_ARCHITECTURES.contains(arch)) {
+            reason = sm.getString("quicPlatform.unsupportedArch",
+                    arch, String.join(", ", SUPPORTED_ARCHITECTURES));
+        } else if (ValueLayout.ADDRESS.byteSize() != Long.BYTES) {
             reason = sm.getString("quicPlatform.unsupportedAbi",
                     String.valueOf(ValueLayout.ADDRESS.byteSize() * 8));
         } else if (!MISSING_SYMBOLS.isEmpty()) {

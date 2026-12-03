@@ -611,6 +611,18 @@ public class QuicConnectionWrapper implements QuicConnection {
 
 
     /**
+     * Returns a stable identifier for this connection. The public OpenSSL
+     * QUIC API does not expose the wire QUIC connection ID, so the native
+     * connection handle address is used as the transport-specific opaque
+     * identifier. It is stable for the lifetime of the connection.
+     */
+    @Override
+    public String getConnectionId() {
+        return Long.toHexString(getSslAddress());
+    }
+
+
+    /**
      * Reads the SNI host name from the native connection SSL and caches it.
      * A non-empty value is marked resolved immediately; an empty value only
      * becomes authoritative once the handshake has completed. Must only be
@@ -1217,8 +1229,11 @@ public class QuicConnectionWrapper implements QuicConnection {
      * as accepted, so the caller drops its pending state instead of retrying
      * forever (quiche-parity semantics).
      * <p>
-     * Must be called on the QUIC poll thread: it writes to the native stream
-     * SSL object, which is not thread-safe.
+     * Must be called on the QUIC poll thread, or on the stop thread once the
+     * poll loop has stopped (the shutdown drain calls it through
+     * {@code flushPendingProtocolData()}): it writes to the native stream SSL
+     * object, which is not thread-safe, so the caller must be the single
+     * permitted native caller.
      *
      * @param stream The stream to write to
      * @param data   The data to write, from the buffer's current position to
@@ -1377,8 +1392,13 @@ public class QuicConnectionWrapper implements QuicConnection {
      * {@code finishStreamDispatch()} once the handler has finished, ordered
      * before the connection free. Callers must therefore keep the connection
      * SSL alive until all active handlers complete
-     * ({@link #hasActiveHandlers()} / pending-free deferral). Must run on the
-     * QUIC poll thread.
+     * ({@link #hasActiveHandlers()} / pending-free deferral).
+     * <p>
+     * The method makes Java bookkeeping changes and guarded native SSL frees;
+     * it may run on the QUIC poll thread, on the stop/start thread once the
+     * poll loop has stopped, or on the last worker completing a deferred free,
+     * provided the caller has established that no live poll thread can race
+     * the native release.
      */
     public void closeAllStreams() {
         boolean failed = hasStreamFreeFailure();

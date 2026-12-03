@@ -166,6 +166,15 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
     private volatile long maxConcurrentStreams = 100;
 
     /**
+     * Maximum number of request-body bytes that this connector reads and
+     * discards after the response has already been completed but before the
+     * request stream is torn down (the HTTP/3 equivalent of the HTTP/1.1
+     * {@code maxSwallowSize} bound). A negative value disables the bound.
+     * The default matches HTTP/1.1: 2 MiB.
+     */
+    private volatile int maxSwallowSize = 2 * 1024 * 1024;
+
+    /**
      * Whether to enable CONNECT protocol (RFC 9220).
      */
     private volatile boolean enableConnectProtocol = false;
@@ -411,14 +420,15 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      * <p>
      * This accessor returns the configured value. The effective value used for
      * enforcement and advertisement is clamped by the connection manager to
-     * {@link Constants#MAX_FIELD_SECTION_SIZE_FOR_FRAME_LIMIT} (4473915
-     * bytes, the largest decoded field section that fits the 16 MiB per-frame
-     * buffer) and by the QPACK decoder and SETTINGS encoder to the non-negative
-     * int range. Values above those bounds are clamped for the decoder, the
-     * advertisement and the inbound frame preflight; non-positive values are
-     * enforced and advertised as an explicit zero-byte limit. A JMX client
-     * therefore sees the configured value, which may differ from the effective
-     * value computed by those consumers.
+     * {@link Constants#MAX_FIELD_SECTION_SIZE_FOR_FRAME_LIMIT} (the largest
+     * decoded field section that fits the
+     * {@link Constants#MAX_FRAME_LENGTH} per-frame buffer) and by the QPACK
+     * decoder and SETTINGS encoder to the non-negative int range. Values above
+     * those bounds are clamped for the decoder, the advertisement and the
+     * inbound frame preflight; non-positive values are enforced and advertised
+     * as an explicit zero-byte limit. A JMX client therefore sees the
+     * configured value, which may differ from the effective value computed by
+     * those consumers.
      *
      * @return the configured maximum field-section size, not the effective
      *         clamped value
@@ -456,11 +466,12 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      * and advertise via {@code SETTINGS_MAX_FIELD_SECTION_SIZE}.
      * <p>
      * The effective value is clamped to
-     * {@link Constants#MAX_FIELD_SECTION_SIZE_FOR_FRAME_LIMIT} (4473915 bytes)
-     * and to the non-negative int range for the decoder, the advertisement and
-     * the inbound frame preflight. A value of zero is enforced and advertised
-     * as an explicit zero-byte limit; a negative value is treated the same
-     * way.
+     * {@link Constants#MAX_FIELD_SECTION_SIZE_FOR_FRAME_LIMIT} (the largest
+     * decoded field section that fits the {@link Constants#MAX_FRAME_LENGTH}
+     * per-frame buffer) and to the non-negative int range for the decoder, the
+     * advertisement and the inbound frame preflight. A value of zero is
+     * enforced and advertised as an explicit zero-byte limit; a negative value
+     * is treated the same way.
      *
      * @param maxFieldSectionSize The maximum field-section size in bytes
      */
@@ -508,6 +519,36 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
                     Long.valueOf(MAX_CONCURRENT_STREAMS)));
         }
         this.maxConcurrentStreams = maxConcurrentStreams;
+    }
+
+
+    /**
+     * Returns the maximum number of request-body bytes that will be read and
+     * discarded after a response has been completed. This bounds the
+     * after-response scan when the application answered before consuming the
+     * request body, matching the HTTP/1.1 {@code maxSwallowSize} semantics.
+     *
+     * @return The maximum discarded request-body size in bytes, or a negative
+     *         value when the bound is disabled
+     */
+    public int getMaxSwallowSize() {
+        return maxSwallowSize;
+    }
+
+
+    /**
+     * Sets the maximum number of request-body bytes that will be read and
+     * discarded after a response has been completed. When the bound is
+     * exceeded, the connector stops reading the request stream and abandons
+     * the read side (with {@code STOP_SENDING H3_NO_ERROR} where the
+     * transport supports it) instead of spending worker time discarding
+     * peer data that is no longer needed.
+     *
+     * @param maxSwallowSize The maximum discarded request-body size in bytes;
+     *                       a negative value disables the bound
+     */
+    public void setMaxSwallowSize(int maxSwallowSize) {
+        this.maxSwallowSize = maxSwallowSize;
     }
 
 

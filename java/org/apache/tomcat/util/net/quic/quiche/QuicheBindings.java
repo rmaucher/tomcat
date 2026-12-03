@@ -56,10 +56,9 @@ import org.apache.tomcat.util.res.StringManager;
  * This class is entirely self-contained: it requires only {@code libquiche}
  * (which bundles its own TLS stack) and libc, never libssl.
  * <p>
- * The {@code quiche_send_info.at} pacing hint is read by the endpoint's
- * {@code sendLoop()} only as part of the send-info snapshot; it is not
- * scheduled, so packets are sent when produced rather than at the recorded
- * pacing time.
+ * The {@code quiche_send_info.at} pacing hint is not inspected or scheduled by
+ * the endpoint's {@code sendLoop()}; packets are sent when they are produced
+ * rather than at the recorded pacing time.
  */
 public final class QuicheBindings {
 
@@ -77,8 +76,9 @@ public final class QuicheBindings {
      * The quiche version series whose C FFI struct layouts (in particular
      * {@code quiche_recv_info} and {@code quiche_send_info}) the descriptors
      * in this class were validated against. Re-validate the layouts against
-     * {@code quiche/include/quiche.h} and bump this constant to adopt a newer
-     * quiche series.
+     * {@code quiche/include/quiche.h}, then bump both this series constant and
+     * {@link #QUICHE_MIN_VERSION} to adopt a newer quiche series; the gate
+     * checks both.
      */
     private static final String QUICHE_ABI_SERIES = "0.30";
 
@@ -88,7 +88,8 @@ public final class QuicheBindings {
      * reset, STOP_SENDING and empty-FIN fixes, and binds the
      * {@code quiche_config_set_max_outstanding_sent_packets()} symbol added
      * in that release. The struct layouts did not change in 0.30.1, so the
-     * series constant above still describes the validated ABI.
+     * series constant above still describes the validated ABI. Keep the two
+     * constants in the same series; the version gate checks each explicitly.
      */
     private static final String QUICHE_MIN_VERSION = "0.30.1";
 
@@ -227,10 +228,10 @@ public final class QuicheBindings {
 
     /**
      * Whether the given {@code quiche_version()} string is inside the
-     * supported compatibility window: the same major/minor series as
-     * {@link #QUICHE_MIN_VERSION} and at least its patch level. Patch
-     * suffixes such as {@code "-rc1"} are accepted; the leading numeric
-     * portion is compared.
+     * supported compatibility window: the major/minor series declared by
+     * {@link #QUICHE_ABI_SERIES}, the same series and at least the patch
+     * level declared by {@link #QUICHE_MIN_VERSION}. Patch suffixes such as
+     * {@code "-rc1"} are accepted; the leading numeric portion is compared.
      *
      * @param version The version string; may be {@code null}
      *
@@ -238,11 +239,40 @@ public final class QuicheBindings {
      */
     static boolean isVersionCompatible(String version) {
         int[] actual = parseVersion(version);
+        int[] series = parseSeries(QUICHE_ABI_SERIES);
         int[] required = parseVersion(QUICHE_MIN_VERSION);
-        return actual != null && required != null &&
+        return actual != null && series != null && required != null &&
+                actual[0] == series[0] &&
+                actual[1] == series[1] &&
                 actual[0] == required[0] &&
                 actual[1] == required[1] &&
                 actual[2] >= required[2];
+    }
+
+
+    /**
+     * Parses the leading numeric major and minor components of a quiche
+     * series string such as {@code "0.30"}.
+     *
+     * @param series The series string; may be {@code null}
+     *
+     * @return The two components, or {@code null} if the leading components
+     *         are not numeric
+     */
+    private static int[] parseSeries(String series) {
+        if (series == null) {
+            return null;
+        }
+        String[] parts = series.split("\\.");
+        if (parts.length < 2) {
+            return null;
+        }
+        int major = leadingInt(parts[0]);
+        int minor = leadingInt(parts[1]);
+        if (major < 0 || minor < 0) {
+            return null;
+        }
+        return new int[] { major, minor };
     }
 
 
@@ -2088,7 +2118,8 @@ public final class QuicheBindings {
      * @param sa  The sockaddr
      * @param len The sockaddr length
      *
-     * @return The address, or {@code null} if the family is unknown
+     * @return The address, or {@code null} if the family is unknown or the
+     *         sockaddr is shorter than the 4-byte family/port prefix
      */
     static InetSocketAddress readSockaddr(MemorySegment sa, int len) {
         if (sa == null || sa.equals(MemorySegment.NULL) || len < 4) {

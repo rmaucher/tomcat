@@ -16,6 +16,7 @@
  */
 package org.apache.coyote.http3;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
@@ -42,13 +43,16 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
+import java.util.zip.GZIPInputStream;
 
 import jakarta.servlet.RequestDispatcher;
+import jakarta.servlet.ServletConnection;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.WriteListener;
 import jakarta.servlet.http.HttpServlet;
@@ -112,6 +116,76 @@ public class TestHttp3Functional extends Http3TestBase {
         validateStatus(response, 200);
         Assert.assertTrue(response.getBodyAsString().contains(
                 "METHOD: GET"));
+    }
+
+
+    @Test
+    public void testServletConnectionUsesQuicConnectionId() throws Exception {
+        // Servlet 6.0 ServletConnection.getProtocolConnectionId() must return
+        // the QUIC connection ID for HTTP/3 (an empty string is only for
+        // protocols that define no connection identifier). Use a stub QUIC
+        // connection so the value passed by the processor can be checked
+        // without depending on a native transport API.
+        Http3Processor processor = new Http3Processor(newHttp3Protocol(),
+                TEST_ADAPTER);
+        StubQuicSocketWrapper wrapper = new StubQuicSocketWrapper() {
+            @Override
+            public QuicConnection getConnection() {
+                return new StubQuicConnection() {
+                    @Override
+                    public String getConnectionId() {
+                        return "0123456789abcdef";
+                    }
+                };
+            }
+        };
+        Method setWrapper = AbstractProcessor.class.getDeclaredMethod(
+                "setSocketWrapper", SocketWrapperBase.class);
+        setWrapper.setAccessible(true);
+        setWrapper.invoke(processor, wrapper);
+
+        Method getServletConnection = Http3Processor.class.getDeclaredMethod(
+                "getServletConnection");
+        getServletConnection.setAccessible(true);
+        ServletConnection connection = (ServletConnection)
+                getServletConnection.invoke(processor);
+        Assert.assertEquals("h3", connection.getProtocol());
+        Assert.assertEquals("The HTTP/3 protocol connection ID must be the "
+                + "QUIC connection ID", "0123456789abcdef",
+                connection.getProtocolConnectionId());
+    }
+
+
+    @Test
+    public void testServletConnectionProtocolIdIsExposedOnTheWire()
+            throws Exception {
+        // The endpoint-specific transports must supply a non-empty connection
+        // identifier to ServletConnection for HTTP/3.
+        startHttp3Server(ctxt -> {
+            Tomcat.addServlet(ctxt, "servletConnection", new HttpServlet() {
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                protected void doGet(HttpServletRequest req,
+                        HttpServletResponse resp) throws IOException {
+                    ServletConnection connection =
+                            req.getServletConnection();
+                    resp.setContentType("text/plain");
+                    resp.getWriter().print(connection.getProtocol() + ":" +
+                            connection.getProtocolConnectionId());
+                }
+            });
+            ctxt.addServletMapping("/servlet-connection",
+                    "servletConnection");
+        });
+
+        Http3Response response = get("/servlet-connection");
+        validateStatus(response, 200);
+        String body = response.getBodyAsString();
+        Assert.assertTrue("The protocol must be h3: " + body,
+                body.startsWith("h3:"));
+        Assert.assertTrue("HTTP/3 must expose a non-empty QUIC connection ID: "
+                + body, body.length() > "h3:".length());
     }
 
 
@@ -716,6 +790,145 @@ public class TestHttp3Functional extends Http3TestBase {
 
 
     @Test
+    public void testAfterResponseBodyDiscardIsBoundedByMaxSwallowSize()
+            throws Exception {
+        // The after-response scan must not discard an unbounded amount of
+        // request-body data after the response. The connector's maxSwallowSize
+        // (the HTTP/1.1 equivalent) stops the scan and abandons the read side
+        // with H3_NO_ERROR.
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        protocol.setMaxSwallowSize(4);
+        Http3Processor processor = new Http3Processor(protocol, TEST_ADAPTER);
+        processor.setStreamId(0);
+
+        AtomicLong abortCode = new AtomicLong(-1);
+        StubQuicSocketWrapper wrapper = new StubQuicSocketWrapper() {
+            @Override
+            public boolean shutdownRead(long appErrorCode) {
+                abortCode.set(appErrorCode);
+                return true;
+            }
+        };
+        Method setWrapper = AbstractProcessor.class.getDeclaredMethod(
+                "setSocketWrapper", SocketWrapperBase.class);
+        setWrapper.setAccessible(true);
+        setWrapper.invoke(processor, wrapper);
+
+        byte[] first = Base64.getDecoder().decode(buildFrameB64(
+                Constants.H3_DATA, new byte[] { 1, 2, 3 }));
+        byte[] second = Base64.getDecoder().decode(buildFrameB64(
+                Constants.H3_DATA, new byte[] { 4, 5, 6 }));
+        byte[] combined = new byte[first.length + second.length];
+        System.arraycopy(first, 0, combined, 0, first.length);
+        System.arraycopy(second, 0, combined, first.length, second.length);
+        setProcessorInputBuffer(processor, combined);
+
+        Method decode = Http3Processor.class.getDeclaredMethod(
+                "decodeTrailerSectionAfterResponse", SocketWrapperBase.class);
+        decode.setAccessible(true);
+        decode.invoke(processor, wrapper);
+
+        Field swallowed = Http3Processor.class.getDeclaredField(
+                "swallowedBodyBytes");
+        swallowed.setAccessible(true);
+        Assert.assertEquals("Only the first DATA frame may be discarded "
+                + "before the budget is exceeded", 3,
+                swallowed.getLong(processor));
+        Assert.assertEquals("Exceeding maxSwallowSize must abandon the read "
+                + "side with H3_NO_ERROR", Http3Error.H3_NO_ERROR.getCode(),
+                abortCode.get());
+        Assert.assertNull("A budget stop is not a request error",
+                wrapper.connection.failureCode);
+    }
+
+
+    @Test
+    public void testMaxSwallowAbortQueuesStreamCancellationAndEndsInput()
+            throws Exception {
+        // Abandoning the read side after the maxSwallowSize budget is
+        // exceeded is also a QPACK abandonment (RFC 9204 Section 2.2.2.2).
+        // The decoder must queue a Stream Cancellation and the input buffer
+        // must be terminal so a later read cannot resume parsing from the
+        // already-consumed DATA frame header.
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        protocol.setMaxSwallowSize(4);
+        Http3ConnectionManager manager = new Http3ConnectionManager(protocol);
+        StubQuicConnection connection = new StubQuicConnection() {
+            @Override
+            public QuicConnectionManager getQuicConnectionManager() {
+                return manager;
+            }
+        };
+        manager.connectionOpen(connection);
+
+        Http3Processor processor = new Http3Processor(protocol, TEST_ADAPTER);
+        processor.setStreamId(0);
+        processor.setSharedQpackDecoder(manager.getSharedDecoder());
+        processor.setConnectionState(manager.getState(connection));
+
+        AtomicLong abortCode = new AtomicLong(-1);
+        StubQuicSocketWrapper wrapper = new StubQuicSocketWrapper() {
+            @Override
+            public QuicConnection getConnection() {
+                return connection;
+            }
+
+            @Override
+            public boolean shutdownRead(long appErrorCode) {
+                abortCode.set(appErrorCode);
+                return true;
+            }
+        };
+        Method setWrapper = AbstractProcessor.class.getDeclaredMethod(
+                "setSocketWrapper", SocketWrapperBase.class);
+        setWrapper.setAccessible(true);
+        setWrapper.invoke(processor, wrapper);
+
+        byte[] frame = Base64.getDecoder().decode(buildFrameB64(
+                Constants.H3_DATA, new byte[10]));
+        setProcessorInputBuffer(processor, frame);
+
+        Method decode = Http3Processor.class.getDeclaredMethod(
+                "decodeTrailerSectionAfterResponse", SocketWrapperBase.class);
+        decode.setAccessible(true);
+        decode.invoke(processor, wrapper);
+
+        Assert.assertEquals("Exceeding maxSwallowSize must abandon the read "
+                + "side with H3_NO_ERROR", Http3Error.H3_NO_ERROR.getCode(),
+                abortCode.get());
+        Assert.assertNull("A budget stop is not a request error",
+                connection.failureCode);
+
+        Field pendingField = Http3ConnectionManager.ConnectionState.class
+                .getDeclaredField("pendingCancellations");
+        pendingField.setAccessible(true);
+        Set<?> cancellations = (Set<?>) pendingField.get(
+                manager.getState(connection));
+        Assert.assertTrue("Abandoning the read side must queue a Stream "
+                + "Cancellation for the request stream",
+                cancellations.contains(Long.valueOf(0)));
+
+        Object h3Input = processor.getRequest().getInputBuffer();
+        Method aborted = h3Input.getClass().getDeclaredMethod(
+                "isStreamAborted");
+        aborted.setAccessible(true);
+        Assert.assertEquals("The abandoned input buffer must be terminal",
+                Boolean.TRUE, aborted.invoke(h3Input));
+
+        // The frame header has already been consumed. A late read must
+        // report the abandonment instead of parsing the retained payload as
+        // a frame header.
+        try {
+            processor.getRequest().getInputBuffer().doRead(
+                    ApplicationBufferHandler.EMPTY);
+            Assert.fail("A read after the read side was abandoned must fail");
+        } catch (IOException expected) {
+            // Expected
+        }
+    }
+
+
+    @Test
     public void testGetWithDeclaredBodyOverrunStreamReset() throws Exception {
         startHttp3Server();
 
@@ -830,6 +1043,42 @@ public class TestHttp3Functional extends Http3TestBase {
         Assert.assertTrue("The suppressed error response must still claim "
                 + "the response as started",
                 startedField.getBoolean(processor));
+    }
+
+
+    @Test
+    public void testHeaderWritersSuppressedAfterResponseConcluded()
+            throws Exception {
+        // Final response HEADERS must never follow the response FIN. Both
+        // response-header entry points guard responseConcluded like the
+        // trailer, interim-response and body writers, so a future call path
+        // cannot emit HEADERS after the conclusion.
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        Http3Processor processor = new Http3Processor(protocol, null);
+        processor.setStreamId(0);
+
+        Field concludedField =
+                Http3Processor.class.getDeclaredField("responseConcluded");
+        concludedField.setAccessible(true);
+        concludedField.setBoolean(processor, true);
+
+        // A null wrapper would fail the call outright if the guard were
+        // missing and the methods reached the write path.
+        Method sendHeaders = Http3Processor.class.getDeclaredMethod(
+                "sendResponseHeadersInternal", SocketWrapperBase.class);
+        sendHeaders.setAccessible(true);
+        sendHeaders.invoke(processor, new Object[] { null });
+
+        Method sendErrorResponse = Http3Processor.class.getDeclaredMethod(
+                "sendErrorResponse", SocketWrapperBase.class, Integer.TYPE);
+        sendErrorResponse.setAccessible(true);
+        sendErrorResponse.invoke(processor, null, Integer.valueOf(500));
+
+        Field startedField =
+                Http3Processor.class.getDeclaredField("responseStarted");
+        startedField.setAccessible(true);
+        Assert.assertFalse("A concluded response must not claim a new header "
+                + "write", startedField.getBoolean(processor));
     }
 
 
@@ -1066,6 +1315,75 @@ public class TestHttp3Functional extends Http3TestBase {
 
 
     @Test
+    public void testEarlyHintsUsesCurrentResponseHeaders() throws Exception {
+        // Servlet 6.2 sendEarlyHints() sends a 103 using the current response
+        // headers. The HTTP/3 implementation must not reduce that set to
+        // Link/Location only; otherwise application and container fields are
+        // lost and the HTTP/3 result differs from HTTP/1.1 and HTTP/2.
+        Http3Processor processor = new Http3Processor(newHttp3Protocol(),
+                TEST_ADAPTER);
+        processor.setStreamId(0);
+        CapturingQuicSocketWrapper wrapper =
+                new CapturingQuicSocketWrapper();
+        Method setWrapper = AbstractProcessor.class.getDeclaredMethod(
+                "setSocketWrapper", SocketWrapperBase.class);
+        setWrapper.setAccessible(true);
+        setWrapper.invoke(processor, wrapper);
+
+        processor.getRequest().getResponse().setHeader("x-test", "value");
+        processor.getRequest().getResponse().setHeader("link",
+                "</style.css>; rel=preload");
+        processor.earlyHints();
+
+        Map<String,String> headers = decodeResponseHeaderFrame(
+                wrapper.captured.toByteArray());
+        Assert.assertEquals("103", headers.get(":status"));
+        Assert.assertEquals("A 103 response must use the current response "
+                + "headers", "value", headers.get("x-test"));
+        Assert.assertEquals("</style.css>; rel=preload",
+                headers.get("link"));
+    }
+
+
+    @Test
+    public void testEarlyHintsDoesNotForwardInterimForbiddenFields()
+            throws Exception {
+        // RFC 9110 Section 8.6 forbids Content-Length in a 1xx response, and
+        // RFC 9114 Section 4.3 does not allow request pseudo-header fields in
+        // a response. Early Hints copies the current response headers, so it
+        // must filter both even when they were supplied through the internal
+        // Coyote MimeHeaders API (for example by a Valve) or through
+        // Response.setHeader() for a pseudo-header name.
+        Http3Processor processor = new Http3Processor(newHttp3Protocol(),
+                TEST_ADAPTER);
+        processor.setStreamId(0);
+        CapturingQuicSocketWrapper wrapper =
+                new CapturingQuicSocketWrapper();
+        Method setWrapper = AbstractProcessor.class.getDeclaredMethod(
+                "setSocketWrapper", SocketWrapperBase.class);
+        setWrapper.setAccessible(true);
+        setWrapper.invoke(processor, wrapper);
+
+        processor.getRequest().getResponse().getMimeHeaders()
+                .addValue("content-length").setString("5");
+        processor.getRequest().getResponse().getMimeHeaders()
+                .addValue(":method").setString("GET");
+        processor.getRequest().getResponse().setHeader("x-test", "value");
+        processor.earlyHints();
+
+        Map<String,String> headers = decodeResponseHeaderFrame(
+                wrapper.captured.toByteArray());
+        Assert.assertEquals("103", headers.get(":status"));
+        Assert.assertEquals("A 103 response must still carry the valid "
+                + "current response headers", "value", headers.get("x-test"));
+        Assert.assertNull("A 1xx response must not carry Content-Length",
+                headers.get("content-length"));
+        Assert.assertNull("A response must not carry request "
+                + "pseudo-headers", headers.get(":method"));
+    }
+
+
+    @Test
     public void testEarlyHintsWriteFailureIsStreamScoped() throws Exception {
         AbstractHttp3Protocol protocol = newHttp3Protocol();
         Http3Processor processor = new Http3Processor(protocol, TEST_ADAPTER);
@@ -1192,6 +1510,7 @@ public class TestHttp3Functional extends Http3TestBase {
                 processor.getRequest().getResponse();
         Map<String,String> trailers = new HashMap<>();
         trailers.put("x-trailer", "\u0100");
+        trailers.put("x-null", null);
         response.setStatus(200);
         response.setTrailerFields(() -> trailers);
 
@@ -1213,7 +1532,8 @@ public class TestHttp3Functional extends Http3TestBase {
             public void publish(LogRecord record) {
                 if (record.getLevel() == Level.WARNING &&
                         record.getMessage() != null &&
-                        record.getMessage().contains("x-trailer")) {
+                        (record.getMessage().contains("x-trailer") ||
+                                record.getMessage().contains("x-null"))) {
                     warnings.incrementAndGet();
                 }
             }
@@ -1238,8 +1558,8 @@ public class TestHttp3Functional extends Http3TestBase {
             logger.removeHandler(handler);
         }
 
-        Assert.assertEquals("A dropped trailer value must still produce "
-                + "the encoder's warning", 1, warnings.get());
+        Assert.assertEquals("Every dropped trailer value must still produce "
+                + "the encoder's warning", 2, warnings.get());
         Field trailersSent = Http3Processor.class.getDeclaredField(
                 "trailersSent");
         trailersSent.setAccessible(true);
@@ -1284,7 +1604,7 @@ public class TestHttp3Functional extends Http3TestBase {
                 "streamCancellationSent");
         cancellationSent.setAccessible(true);
         Assert.assertTrue("An abandoned trailer read must queue the QPACK " +
-                "Stream Cancellation", cancellationSent.getBoolean(processor));
+                "Stream Cancellation", ((AtomicBoolean) cancellationSent.get(processor)).get());
     }
 
 
@@ -1294,13 +1614,21 @@ public class TestHttp3Functional extends Http3TestBase {
         // When the transport stream that carried the swallowed request is
         // still open, the replay must not pretend that it ended cleanly: a
         // later trailer section would be hidden and no QPACK Stream
-        // Cancellation would be queued. Mark the read side abandoned instead.
+        // Cancellation would be queued. Mark the read side abandoned instead
+        // and ask the peer to stop sending with STOP_SENDING H3_NO_ERROR.
         Http3Processor processor = new Http3Processor(newHttp3Protocol(), null);
         processor.setStreamId(0);
+        AtomicBoolean stopSending = new AtomicBoolean();
         StubQuicSocketWrapper wrapper = new StubQuicSocketWrapper() {
             @Override
             public QuicStream getQuicStream() {
                 return new StubQuicStream();
+            }
+
+            @Override
+            public boolean shutdownRead(long appErrorCode) {
+                stopSending.set(true);
+                return true;
             }
         };
         Method setWrapper = AbstractProcessor.class.getDeclaredMethod(
@@ -1328,7 +1656,9 @@ public class TestHttp3Functional extends Http3TestBase {
         cancellationSent.setAccessible(true);
         Assert.assertTrue("Abandoning the replaced request stream must queue "
                 + "the QPACK Stream Cancellation",
-                cancellationSent.getBoolean(processor));
+                ((AtomicBoolean) cancellationSent.get(processor)).get());
+        Assert.assertTrue("An open replaced request stream must receive "
+                + "STOP_SENDING H3_NO_ERROR", stopSending.get());
     }
 
 
@@ -1739,8 +2069,15 @@ public class TestHttp3Functional extends Http3TestBase {
                 TEST_ADAPTER);
         processor.setStreamId(0);
 
+        AtomicLong abortCode = new AtomicLong(-1);
         ControlledQuicSocketWrapper wrapper =
-                new ControlledQuicSocketWrapper();
+                new ControlledQuicSocketWrapper() {
+                    @Override
+                    public boolean shutdownRead(long appErrorCode) {
+                        abortCode.set(appErrorCode);
+                        return true;
+                    }
+                };
         Method setWrapper = AbstractProcessor.class.getDeclaredMethod(
                 "setSocketWrapper", SocketWrapperBase.class);
         setWrapper.setAccessible(true);
@@ -1766,6 +2103,9 @@ public class TestHttp3Functional extends Http3TestBase {
                 + "stream", wrapper.concluded);
         Assert.assertEquals("A completed CLOSE_CLEAN response must not be "
                 + "replaced with a stream reset", -1, wrapper.resetCode);
+        Assert.assertEquals("The CLOSE_CLEAN completion path must stop an "
+                + "unread request body with STOP_SENDING H3_NO_ERROR",
+                Http3Error.H3_NO_ERROR.getCode(), abortCode.get());
     }
 
 
@@ -1814,6 +2154,94 @@ public class TestHttp3Functional extends Http3TestBase {
                 + "replaced with a stream reset", -1, wrapper.resetCode);
         Assert.assertTrue("The queued body chunk must reach the transport",
                 wrapper.sentBytes >= 1024);
+    }
+
+
+    @Test
+    public void testAsyncCloseCleanErrorFinishesCompressionAndTrailers()
+            throws Exception {
+        // The CLOSE_CLEAN asynchronous path bypasses finishResponse() and
+        // dispatchEndRequest(). terminateStreamOnError() must still finish
+        // the compression stream and emit response trailers before the FIN;
+        // otherwise the client receives an incomplete gzip member and loses
+        // the trailing HEADERS frame.
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        protocol.setCompression("on");
+        protocol.setCompressionMinSize(0);
+        Http3Processor processor = new Http3Processor(protocol, TEST_ADAPTER);
+        processor.setStreamId(0);
+
+        ControlledQuicSocketWrapper wrapper =
+                new CapturingQuicSocketWrapper();
+        Method setWrapper = AbstractProcessor.class.getDeclaredMethod(
+                "setSocketWrapper", SocketWrapperBase.class);
+        setWrapper.setAccessible(true);
+        setWrapper.invoke(processor, wrapper);
+
+        processor.getRequest().setMethod("GET");
+        processor.getRequest().getMimeHeaders().addValue("accept-encoding")
+                .setString("gzip");
+        Response response = processor.getRequest().getResponse();
+        response.setStatus(200);
+        response.setContentType("text/plain");
+        response.setTrailerFields(() -> Map.of("x-test-trailer", "value"));
+
+        Method sendHeaders = Http3Processor.class.getDeclaredMethod(
+                "sendResponseHeadersInternal", SocketWrapperBase.class);
+        sendHeaders.setAccessible(true);
+        sendHeaders.invoke(processor, wrapper);
+
+        byte[] body = "0123456789abcdef".repeat(256).getBytes(
+                StandardCharsets.ISO_8859_1);
+        response.doWrite(ByteBuffer.wrap(body));
+
+        processor.action(ActionCode.DISABLE_SWALLOW_INPUT, null);
+        Method getErrorState = AbstractProcessor.class.getDeclaredMethod(
+                "getErrorState");
+        getErrorState.setAccessible(true);
+        Assert.assertEquals("The test setup requires CLOSE_CLEAN",
+                ErrorState.CLOSE_CLEAN, getErrorState.invoke(processor));
+
+        processor.recycle();
+        Assert.assertTrue("A CLOSE_CLEAN response must be concluded",
+                wrapper.concluded);
+        Assert.assertEquals("A completed CLOSE_CLEAN response must not be "
+                + "replaced with a stream reset", -1, wrapper.resetCode);
+
+        List<Map<String,String>> headerBlocks = new ArrayList<>();
+        ByteArrayOutputStream data = new ByteArrayOutputStream();
+        ByteBuffer frames = ByteBuffer.wrap(
+                ((CapturingQuicSocketWrapper) wrapper).captured.toByteArray());
+        while (frames.hasRemaining()) {
+            long frameType = Qpack.decodeQuicInteger(frames);
+            long frameLength = Qpack.decodeQuicInteger(frames);
+            Assert.assertTrue("The captured frame is truncated",
+                    frameLength <= frames.remaining());
+            ByteBuffer payload = frames.slice();
+            payload.limit((int) frameLength);
+            frames.position(frames.position() + (int) frameLength);
+            if (frameType == Constants.H3_DATA) {
+                byte[] bytes = new byte[payload.remaining()];
+                payload.get(bytes);
+                data.write(bytes, 0, bytes.length);
+            } else if (frameType == Constants.H3_HEADERS) {
+                Map<String,String> headers = new HashMap<>();
+                QpackDecoder decoder = new QpackDecoder();
+                decoder.decodeHeaderBlock(payload,
+                        (name, value) -> headers.put(name, value));
+                headerBlocks.add(headers);
+            }
+        }
+
+        try (GZIPInputStream gzip = new GZIPInputStream(
+                new ByteArrayInputStream(data.toByteArray()))) {
+            Assert.assertArrayEquals("The compressed body must be complete "
+                    + "before the FIN", body, gzip.readAllBytes());
+        }
+        Assert.assertTrue("The trailer HEADERS frame must be sent before "
+                + "the FIN", headerBlocks.stream().anyMatch(
+                        headers -> "value".equals(
+                                headers.get("x-test-trailer"))));
     }
 
 
@@ -2044,10 +2472,17 @@ public class TestHttp3Functional extends Http3TestBase {
         });
         Http3Processor processor =
                 new Http3Processor(protocol, protocol.getAdapter());
+        AtomicLong abortCode = new AtomicLong(-1);
         StubQuicSocketWrapper wrapper = new StubQuicSocketWrapper() {
             @Override
             protected void writeBlocking(ByteBuffer from) {
                 from.position(from.limit());
+            }
+
+            @Override
+            public boolean shutdownRead(long appErrorCode) {
+                abortCode.set(appErrorCode);
+                return true;
             }
 
             @Override
@@ -2068,6 +2503,9 @@ public class TestHttp3Functional extends Http3TestBase {
                 buildFrameB64(0x01, fieldSection)));
 
         Assert.assertEquals(SocketState.CLOSED, processor.service(wrapper));
+        Assert.assertEquals("An adapter failure response must stop an unread "
+                + "request body with STOP_SENDING H3_NO_ERROR",
+                Http3Error.H3_NO_ERROR.getCode(), abortCode.get());
 
         Field finSent = Http3Processor.class.getDeclaredField("finSent");
         finSent.setAccessible(true);
@@ -2854,6 +3292,213 @@ public class TestHttp3Functional extends Http3TestBase {
 
 
     @Test
+    public void testBodyAfterResponseResetUsesBlockingWrites() throws Exception {
+        // Response.reset() clears the WriteListener after interim frames may
+        // have latched the non-blocking output path. The subsequent DATA
+        // write must fall back to blocking I/O instead of queueing behind a
+        // write-interest callback that no listener remains to drive; the
+        // queued interim frames must be drained first.
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        Http3Processor processor = new Http3Processor(protocol, TEST_ADAPTER);
+        processor.setStreamId(0);
+
+        ControlledQuicSocketWrapper wrapper =
+                new ControlledQuicSocketWrapper();
+        wrapper.writable = false;
+        Method setWrapper = AbstractProcessor.class.getDeclaredMethod(
+                "setSocketWrapper", SocketWrapperBase.class);
+        setWrapper.setAccessible(true);
+        setWrapper.invoke(processor, wrapper);
+        setWriteListener(processor);
+
+        // Queue a 103 interim response without flushing it.
+        processor.earlyHints();
+        Field outputBufferField = Http3Processor.class.getDeclaredField(
+                "outputBuffer");
+        outputBufferField.setAccessible(true);
+        Object outputBuffer = outputBufferField.get(processor);
+        Method hasPendingData = outputBuffer.getClass().getDeclaredMethod(
+                "hasPendingData");
+        hasPendingData.setAccessible(true);
+        Assert.assertTrue("The interim response must be queued",
+                ((Boolean) hasPendingData.invoke(outputBuffer)).booleanValue());
+
+        processor.getRequest().getResponse().reset();
+        wrapper.writable = true;
+
+        Method sendHeaders = Http3Processor.class.getDeclaredMethod(
+                "sendResponseHeadersInternal", SocketWrapperBase.class);
+        sendHeaders.setAccessible(true);
+        sendHeaders.invoke(processor, wrapper);
+        Assert.assertFalse("The final HEADERS write must drain the queued "
+                + "interim response",
+                ((Boolean) hasPendingData.invoke(outputBuffer)).booleanValue());
+
+        // Flow control blocks the stream again. With the listener gone, the
+        // body write must drain through blocking I/O, not leave DATA frames
+        // on a queue that no callback will flush.
+        wrapper.writable = false;
+        int writeInterests = wrapper.writeInterestCount;
+        ByteBuffer body = ByteBuffer.wrap(new byte[4096]);
+        processor.getRequest().getResponse().doWrite(body);
+
+        Assert.assertEquals("The application chunk must be consumed", 4096,
+                body.position());
+        Assert.assertFalse("No DATA frame may be stranded on a queue without "
+                + "a write listener", ((Boolean) hasPendingData.invoke(
+                        outputBuffer)).booleanValue());
+        Assert.assertEquals("The cleared listener must not arm write "
+                + "interest for a queue it can never drain", writeInterests,
+                wrapper.writeInterestCount);
+    }
+
+
+    @Test
+    public void testEarlyResponseAbortsRequestReadWithNoError() throws Exception {
+        // RFC 9114 Section 4.1: when the server does not need the rest of a
+        // request after answering it, it SHOULD request that the client stop
+        // sending with H3_NO_ERROR, not the transport's neutral error 0.
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        Http3Processor processor = new Http3Processor(protocol, TEST_ADAPTER);
+        processor.setStreamId(0);
+
+        AtomicLong abortCode = new AtomicLong(-1);
+        StubQuicSocketWrapper wrapper = new StubQuicSocketWrapper() {
+            @Override
+            public boolean shutdownRead(long appErrorCode) {
+                abortCode.set(appErrorCode);
+                return true;
+            }
+        };
+        Method setWrapper = AbstractProcessor.class.getDeclaredMethod(
+                "setSocketWrapper", SocketWrapperBase.class);
+        setWrapper.setAccessible(true);
+        setWrapper.invoke(processor, wrapper);
+        setProcessorInputBuffer(processor, new byte[0]);
+
+        // The request stream is still open (the stub reports ReadState.OK)
+        // and the response scan has no more frames to consume.
+        Method scan = Http3Processor.class.getDeclaredMethod(
+                "scanRequestStreamAfterResponse",
+                SocketWrapperBase.class);
+        scan.setAccessible(true);
+        scan.invoke(processor, wrapper);
+
+        Assert.assertEquals("A normal early response must abort the request "
+                + "read side with H3_NO_ERROR",
+                Http3Error.H3_NO_ERROR.getCode(), abortCode.get());
+    }
+
+
+    @Test
+    public void testProtocolErrorResponseAbortsRequestReadWithNoError()
+            throws Exception {
+        // A protocol-generated 400/501 response completes the response without
+        // the normal after-response scan. If the request stream is still open,
+        // the read side must still be abandoned with STOP_SENDING H3_NO_ERROR
+        // (RFC 9114 Section 4.1), like the normal early-response path.
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        protocol.setAdapter(TEST_ADAPTER);
+        Http3Processor processor = new Http3Processor(protocol, TEST_ADAPTER);
+        processor.setStreamId(0);
+
+        AtomicLong abortCode = new AtomicLong(-1);
+        CapturingQuicSocketWrapper wrapper = new CapturingQuicSocketWrapper() {
+            @Override
+            public boolean shutdownRead(long appErrorCode) {
+                abortCode.set(appErrorCode);
+                return true;
+            }
+        };
+        Method setWrapper = AbstractProcessor.class.getDeclaredMethod(
+                "setSocketWrapper", SocketWrapperBase.class);
+        setWrapper.setAccessible(true);
+        setWrapper.invoke(processor, wrapper);
+
+        Method sendProtocolError = Http3Processor.class.getDeclaredMethod(
+                "sendProtocolErrorResponse", SocketWrapperBase.class, Integer.TYPE);
+        sendProtocolError.setAccessible(true);
+        Assert.assertEquals("The complete error response must close the "
+                + "stream", SocketState.CLOSED,
+                sendProtocolError.invoke(processor, wrapper, Integer.valueOf(400)));
+        Assert.assertEquals("An unread request body must be stopped with "
+                + "STOP_SENDING H3_NO_ERROR",
+                Http3Error.H3_NO_ERROR.getCode(), abortCode.get());
+    }
+
+
+    @Test
+    public void testTrailerReadinessAfterNoErrorAbortDoesNotReadStream()
+            throws Exception {
+        // After a normal early response has abandoned the request read side
+        // with STOP_SENDING H3_NO_ERROR, a later trailer-readiness probe must
+        // not read the abandoned stream. Residual partial-frame bytes followed
+        // by a clean FIN would otherwise be classified as a truncated frame
+        // and fail the whole connection with H3_FRAME_ERROR.
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        Http3Processor processor = new Http3Processor(protocol, TEST_ADAPTER);
+        processor.setStreamId(0);
+
+        AtomicInteger reads = new AtomicInteger();
+        AtomicBoolean eof = new AtomicBoolean(false);
+        AtomicReference<QuicStream.ReadState> readState =
+                new AtomicReference<>(QuicStream.ReadState.OK);
+        StubQuicSocketWrapper wrapper = new StubQuicSocketWrapper() {
+            @Override
+            public int read(boolean block, ByteBuffer to) throws IOException {
+                reads.incrementAndGet();
+                return eof.get() ? -1 : 0;
+            }
+
+            @Override
+            public QuicStream getQuicStream() {
+                return new StubQuicStream() {
+                    @Override
+                    public ReadState getReadState() {
+                        return readState.get();
+                    }
+                };
+            }
+        };
+        Method setWrapper = AbstractProcessor.class.getDeclaredMethod(
+                "setSocketWrapper", SocketWrapperBase.class);
+        setWrapper.setAccessible(true);
+        setWrapper.invoke(processor, wrapper);
+        // One byte of a frame header is retained when the response scan runs.
+        setProcessorInputBuffer(processor, new byte[] { 0 });
+
+        Method scan = Http3Processor.class.getDeclaredMethod(
+                "scanRequestStreamAfterResponse", SocketWrapperBase.class);
+        scan.setAccessible(true);
+        scan.invoke(processor, wrapper);
+
+        Field requestReadAborted = Http3Processor.class.getDeclaredField(
+                "requestReadAborted");
+        requestReadAborted.setAccessible(true);
+        Assert.assertTrue("The response scan must abandon the request read "
+                + "side", ((AtomicBoolean) requestReadAborted.get(processor)).get());
+
+        // The peer now FINishes the abandoned stream. No further read may be
+        // performed by readiness, and the residual partial frame must not be
+        // treated as a truncated final frame.
+        eof.set(true);
+        readState.set(QuicStream.ReadState.FINISHED);
+        int readsBeforeReadiness = reads.get();
+
+        Method trailerReady = Http3Processor.class.getDeclaredMethod(
+                "isTrailerFieldsReady");
+        trailerReady.setAccessible(true);
+        Assert.assertEquals("An abandoned read side cannot report ready "
+                + "trailer fields", Boolean.FALSE,
+                trailerReady.invoke(processor));
+        Assert.assertEquals("Readiness on an abandoned stream must not touch "
+                + "the wrapper", readsBeforeReadiness, reads.get());
+        Assert.assertNull("Readiness on an abandoned stream must not fail the "
+                + "connection", wrapper.connection.failureCode);
+    }
+
+
+    @Test
     public void testNonBlockingWritesQueueUntilWritable() throws Exception {
         AbstractHttp3Protocol protocol = newHttp3Protocol();
         Http3Processor processor = new Http3Processor(protocol, TEST_ADAPTER);
@@ -3058,6 +3703,38 @@ public class TestHttp3Functional extends Http3TestBase {
         ByteBuffer block = (ByteBuffer) encode.invoke(processor, headers, 0);
         Assert.assertTrue("The encoded header block must contain bytes",
                 block.remaining() >= 2);
+    }
+
+
+    @Test
+    public void testNullResponseHeaderNameDoesNotBreakProcessorHelpers()
+            throws Exception {
+        // MimeHeaders.addValue(String) accepts null through the internal
+        // Coyote API. The response status rewrite and the field-section size
+        // accounting must not dereference a null name; the unencodable field
+        // is left for QpackEncoder's invalid-name filter.
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        Http3Processor processor = new Http3Processor(protocol, TEST_ADAPTER);
+        MimeHeaders headers = new MimeHeaders();
+        headers.addValue((String) null).setString("null-name");
+        headers.addValue("x-valid").setString("abc");
+
+        Method setStatus = Http3Processor.class.getDeclaredMethod(
+                "setResponseStatus", MimeHeaders.class, int.class);
+        setStatus.setAccessible(true);
+        setStatus.invoke(processor, headers, Integer.valueOf(200));
+        Assert.assertEquals("The null-named field must be left for the "
+                + "encoder filter and exactly one :status must be added", 3,
+                headers.size());
+        Assert.assertEquals("200", headers.getValue(":status").toString());
+
+        Method size = Http3Processor.class.getDeclaredMethod(
+                "fieldSectionSize", MimeHeaders.class);
+        size.setAccessible(true);
+        // :status (32 + 7 + 3) + x-valid (32 + 7 + 3); the null name adds
+        // nothing to the section that the encoder will actually send.
+        Assert.assertEquals(84L,
+                ((Long) size.invoke(processor, headers)).longValue());
     }
 
 

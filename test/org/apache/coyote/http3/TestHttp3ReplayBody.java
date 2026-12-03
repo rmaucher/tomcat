@@ -21,6 +21,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 
 import org.junit.Assert;
@@ -208,7 +209,7 @@ public class TestHttp3ReplayBody extends Http3TestBase {
         cancellationSent.setAccessible(true);
         Assert.assertTrue("Abandoning the replaced request stream must queue "
                 + "the QPACK Stream Cancellation",
-                cancellationSent.getBoolean(processor));
+                ((AtomicBoolean) cancellationSent.get(processor)).get());
     }
 
 

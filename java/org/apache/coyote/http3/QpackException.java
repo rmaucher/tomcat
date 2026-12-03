@@ -64,11 +64,22 @@ public class QpackException extends Exception {
     private static final long serialVersionUID = 1L;
 
 
+    /**
+     * Constructs a new QPACK exception with the given message.
+     *
+     * @param msg The detail message
+     */
     public QpackException(String msg) {
         super(msg);
     }
 
 
+    /**
+     * Constructs a new QPACK exception with the given message and cause.
+     *
+     * @param msg The detail message
+     * @param cause The cause of this exception
+     */
     public QpackException(String msg, Throwable cause) {
         super(msg, cause);
     }

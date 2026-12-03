@@ -499,7 +499,7 @@ final class Qpack {
      * The size of a field line / dynamic table entry: RFC 9204 Section
      * 3.2.1 (entry size) and RFC 9114 Section 4.2.2 (field section limit)
      * use the same accounting - 32 bytes of overhead plus the byte lengths
-     * of the name and the value (a null value counts as zero).
+     * of the name and the value (a null name or value counts as zero).
      * <p>
      * Tomcat represents header values as ISO-8859-1 characters and the
      * decoder produces one character per wire byte, so the byte length is
@@ -509,13 +509,14 @@ final class Qpack {
      * accounting in QpackDecoder and the response field section size
      * accounting in Http3Processor so the two cannot drift.
      *
-     * @param name  Field line name
+     * @param name  Field line name, possibly null
      * @param value Field line value, possibly null
      *
      * @return The size in bytes
      */
     public static long entrySize(String name, String value) {
-        return 32L + name.length() + (value != null ? value.length() : 0);
+        return 32L + (name != null ? name.length() : 0) +
+                (value != null ? value.length() : 0);
     }
 
 

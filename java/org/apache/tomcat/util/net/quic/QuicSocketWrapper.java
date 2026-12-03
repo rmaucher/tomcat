@@ -199,6 +199,30 @@ public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
     public abstract boolean resetStream(long appErrorCode) throws IOException;
 
 
+    /**
+     * Requests that the peer stop sending on the read side of this stream by
+     * sending a {@code STOP_SENDING} frame (RFC 9000 Section 3.5) with the
+     * given application error code. Unlike {@link #resetStream(long)} this
+     * aborts only the receive direction, so a response that is still being
+     * written (or has already been concluded) is not affected. The default
+     * implementation returns {@code false}: a transport whose public API
+     * cannot request STOP_SENDING (currently the OpenSSL QUIC backend, which
+     * only emits the transport's neutral error 0 when the stream SSL is
+     * freed) leaves the caller to abandon the read side without a protocol
+     * error signal.
+     *
+     * @param appErrorCode The application protocol error code carried in the
+     *                     {@code STOP_SENDING} frame
+     *
+     * @return {@code true} if the request was accepted by the transport
+     *
+     * @throws IOException If an I/O error occurs
+     */
+    public boolean shutdownRead(long appErrorCode) throws IOException {
+        return false;
+    }
+
+
     // ------------------------------------- Addresses
 
     /**

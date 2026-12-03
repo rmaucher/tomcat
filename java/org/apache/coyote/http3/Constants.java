@@ -23,39 +23,78 @@ package org.apache.coyote.http3;
  */
 public final class Constants {
 
-    // HTTP/3 identifier
+    /**
+     * The ALPN protocol identifier for HTTP/3, "h3" (RFC 9114 Section 3.1).
+     */
     public static final String PROTOCOL_NAME = "h3";
 
-    // Frame types (RFC 9114 Section 11.2.1, Table 2)
-    // Note: trailers are not a distinct frame type; the trailer section is
-    // sent as a second HEADERS frame (RFC 9114 Section 4.1).
+    /**
+     * DATA frame type (RFC 9114 Section 7.2.1).
+     */
     public static final int H3_DATA = 0x00;
+    /**
+     * HEADERS frame type (RFC 9114 Section 7.2.2). Trailers are sent as a
+     * second HEADERS frame rather than as a distinct frame type (RFC 9114
+     * Section 4.1).
+     */
     public static final int H3_HEADERS = 0x01;
     // Frame types reserved to exercise unknown-frame handling are a whole
     // family (the form 0x1f*N+0x21), not a single value - classify a type
     // with isReservedFrame() below rather than a representative constant.
-    // PRIORITY_UPDATE frames (RFC 9218 Sections 7.2 and 16). Sent by
-    // clients on the control stream only; 0xF0700 targets request streams,
-    // 0xF0701 targets push streams. Servers MUST NOT send these frames.
-    // Payload: Prioritized Element ID (QUIC varint) + Priority Field Value
-    // (ASCII, same syntax as the Priority header field).
+    /**
+     * PRIORITY_UPDATE frame type targeting request streams (RFC 9218
+     * Section 7.2). Sent by clients on the control stream only; servers MUST
+     * NOT send this frame. Payload: Prioritized Element ID (QUIC varint) plus
+     * Priority Field Value (ASCII, same syntax as the Priority header field).
+     */
     public static final int H3_PRIORITY_UPDATE_REQUEST = 0xF0700;
+    /**
+     * PRIORITY_UPDATE frame type targeting push streams (RFC 9218
+     * Section 7.2). Sent by clients on the control stream only; servers MUST
+     * NOT send this frame. Payload: Prioritized Element ID (QUIC varint) plus
+     * Priority Field Value (ASCII, same syntax as the Priority header field).
+     */
     public static final int H3_PRIORITY_UPDATE_PUSH = 0xF0701;
+    /**
+     * CANCEL_PUSH frame type (RFC 9114 Section 7.2.3).
+     */
     public static final int H3_CANCEL_PUSH = 0x03;
+    /**
+     * SETTINGS frame type (RFC 9114 Section 7.2.4).
+     */
     public static final int H3_SETTINGS = 0x04;
+    /**
+     * PUSH_PROMISE frame type (RFC 9114 Section 7.2.5).
+     */
     public static final int H3_PUSH_PROMISE = 0x05;
+    /**
+     * GOAWAY frame type (RFC 9114 Section 7.2.6).
+     */
     public static final int H3_GOAWAY = 0x07;
+    /**
+     * MAX_PUSH_ID frame type (RFC 9114 Section 7.2.7).
+     */
     public static final int H3_MAX_PUSH_ID = 0x0d;
 
-    // QPACK stream types (RFC 9204 Section 4.2, Section 8.2)
-    // Written as first byte on QPACK unidirectional streams
+    /**
+     * QPACK encoder stream type, written as the first varint on a QPACK
+     * unidirectional stream (RFC 9204 Sections 4.2 and 8.2).
+     */
     public static final int H3_STREAM_TYPE_QPACK_ENCODER = 0x02;
+    /**
+     * QPACK decoder stream type, written as the first varint on a QPACK
+     * unidirectional stream (RFC 9204 Sections 4.2 and 8.2).
+     */
     public static final int H3_STREAM_TYPE_QPACK_DECODER = 0x03;
-    // Push stream (RFC 9114 Section 6.2.2): server-initiated only. A client
-    // sending one is a connection error of type H3_STREAM_CREATION_ERROR.
+    /**
+     * Push stream type (RFC 9114 Section 6.2.2). Push streams are
+     * server-initiated only; a client sending one is a connection error of
+     * type H3_STREAM_CREATION_ERROR.
+     */
     public static final int H3_STREAM_TYPE_PUSH = 0x01;
-
-    // Stream types (RFC 9114 Section 6.2)
+    /**
+     * Control stream type (RFC 9114 Section 6.2.1).
+     */
     public static final int H3_STREAM_TYPE_CONTROL = 0x00;
 
     // QUIC stream IDs for HTTP/3
@@ -69,7 +108,9 @@ public final class Constants {
     // streams are identified by the stream type written as the first varint
     // on the stream, not by stream ID (which is assigned in creation order).
 
-    // Default limits
+    /**
+     * Default maximum decoded field-section size in bytes.
+     */
     public static final int DEFAULT_MAX_FIELD_SECTION_SIZE = 16 * 1024;
 
     /**
@@ -138,20 +179,37 @@ public final class Constants {
                 (2L * Qpack.MAX_IRP_ENCODED_LENGTH + 12L)) * 4L / 15L;
     }
 
-    // HTTP/3 settings (RFC 9114 Section 7.2.4.1, RFC 9204 Section 5,
-    // RFC 9220 Section 5)
+    /**
+     * QPACK maximum dynamic table capacity setting identifier (RFC 9204
+     * Section 5).
+     */
     public static final long H3_SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0x01;
+    /**
+     * QPACK blocked streams setting identifier (RFC 9204 Section 5).
+     */
     public static final long H3_SETTINGS_QPACK_BLOCKED_STREAMS = 0x07;
+    /**
+     * Maximum field section size setting identifier (RFC 9114
+     * Section 7.2.4.1).
+     */
     public static final long H3_SETTINGS_MAX_FIELD_SECTION_SIZE = 0x06;
+    /**
+     * Extended CONNECT protocol setting identifier (RFC 9220 Section 5).
+     */
     public static final long H3_SETTINGS_ENABLE_CONNECT_PROTOCOL = 0x08;
-    // Not registered in the IANA "HTTP/3 Settings" registry; advertised
-    // only if explicitly enabled. Per RFC 9114 Sections 7.2.4 and 9,
-    // unknown setting identifiers MUST be ignored by the peer.
+    /**
+     * Experimental H2 compatible identity setting identifier. Not registered
+     * in the IANA "HTTP/3 Settings" registry; advertised only if explicitly
+     * enabled. Per RFC 9114 Sections 7.2.4 and 9, unknown setting identifiers
+     * MUST be ignored by the peer.
+     */
     public static final long H3_SETTINGS_H2_COMPATIBLE_IDENTITY = 0x22;
-    // Reserved experimental setting identifier: the family 0x1f * N + 0x21
-    // for non-negative N (RFC 9114 Section 7.2.4.1; N = 0 here). Members
-    // have no defined meaning and MUST be ignored by the receiver; sending
-    // one exercises that requirement.
+    /**
+     * Reserved experimental setting identifier from the family 0x1f * N +
+     * 0x21 for non-negative N (RFC 9114 Section 7.2.4.1; N = 0 here). Members
+     * have no defined meaning and MUST be ignored by the receiver; sending
+     * one exercises that requirement.
+     */
     public static final long H3_SETTINGS_EXPERIMENTAL = 0x21;
 
 
@@ -198,6 +256,94 @@ public final class Constants {
         return frameType >= 0x21 && (frameType - 0x21) % 0x1f == 0;
     }
 
+
+    /**
+     * Checks whether a frame type is valid only on the control stream
+     * (SETTINGS, CANCEL_PUSH, GOAWAY and MAX_PUSH_ID) or is a PRIORITY_UPDATE
+     * frame, which RFC 9218 Section 7.2 confines to the client control
+     * stream. These frame types are not unknown extension frames to be
+     * ignored on a request stream: their receipt outside the control stream
+     * is a connection error of type H3_FRAME_UNEXPECTED.
+     * <p>
+     * PUSH_PROMISE is deliberately not included in this predicate.
+     * RFC 9114 Section 7.2.5 defines it as a request-stream frame sent by
+     * servers, not a control-stream frame; a client that sends it is rejected
+     * separately by {@link #isForbiddenOnRequestStream(long)}.
+     *
+     * @param frameType The frame type to classify
+     *
+     * @return {@code true} if the frame type is confined to the control
+     *         stream
+     */
+    public static boolean isControlStreamOnlyFrame(long frameType) {
+        return frameType == H3_SETTINGS ||
+                frameType == H3_CANCEL_PUSH ||
+                frameType == H3_GOAWAY ||
+                frameType == H3_MAX_PUSH_ID ||
+                frameType == H3_PRIORITY_UPDATE_REQUEST ||
+                frameType == H3_PRIORITY_UPDATE_PUSH;
+    }
+
+
+    /**
+     * Checks whether a frame type must not appear on a client request stream:
+     * control-stream-only frames, PRIORITY_UPDATE frames, the HTTP/2 frame
+     * types reserved by HTTP/3 (RFC 9114 Sections 4.1, 7.2.3 through 7.2.8,
+     * 11.2.1 and RFC 9218 Section 7.2) and PUSH_PROMISE. RFC 9114 Section
+     * 7.2.5 defines PUSH_PROMISE as a server-sent request-stream frame; a
+     * client MUST NOT send it, so its receipt on a client request stream is a
+     * connection error of type H3_FRAME_UNEXPECTED.
+     *
+     * @param frameType The frame type to classify
+     *
+     * @return {@code true} if the frame type is invalid on a request stream
+     */
+    public static boolean isForbiddenOnRequestStream(long frameType) {
+        return isControlStreamOnlyFrame(frameType) ||
+                frameType == H3_PUSH_PROMISE ||
+                isHttp2ReservedFrame(frameType);
+    }
+
+
+    /**
+     * Checks whether a frame type is one this implementation parses on the
+     * client control stream (as opposed to an unknown value that must be
+     * ignored, RFC 9114 Section 9).
+     *
+     * @param frameType The frame type to classify
+     *
+     * @return {@code true} if the frame type is handled on the client control
+     *         stream
+     */
+    public static boolean isKnownClientControlFrame(long frameType) {
+        return frameType == H3_SETTINGS ||
+                frameType == H3_CANCEL_PUSH ||
+                frameType == H3_GOAWAY ||
+                frameType == H3_MAX_PUSH_ID ||
+                frameType == H3_PRIORITY_UPDATE_REQUEST ||
+                frameType == H3_PRIORITY_UPDATE_PUSH;
+    }
+
+
+    /**
+     * Checks whether a frame type is a defined HTTP/3 frame whose receipt on
+     * the client control stream MUST be treated as a connection error of
+     * type H3_FRAME_UNEXPECTED rather than ignored as an unknown value:
+     * DATA and HEADERS belong to request (or push) streams (RFC 9114
+     * Sections 7.2.1 and 7.2.2) and PUSH_PROMISE is never sent by a client
+     * (Section 7.2.5).
+     *
+     * @param frameType The frame type to classify
+     *
+     * @return {@code true} if the frame type is invalid on the client control
+     *         stream
+     */
+    public static boolean isForbiddenOnClientControlStream(long frameType) {
+        return frameType == H3_DATA ||
+                frameType == H3_HEADERS ||
+                frameType == H3_PUSH_PROMISE;
+    }
+
     /**
      * Clamps a configured long into the [0, Integer.MAX_VALUE] range the
      * QPACK decoder limits and the advertised SETTINGS values use. Shared
@@ -217,13 +363,15 @@ public final class Constants {
         return (int) Math.max(0, Math.min(value, Integer.MAX_VALUE));
     }
 
-    // Request attribute carrying the :protocol pseudo-header value of an
-    // extended CONNECT request (RFC 9220 Section 3). The value is kept
-    // separate from the scheme (:scheme and :protocol are distinct
-    // pseudo-headers, RFC 9220 Section 3.1). The processor uses the attribute
-    // to answer an unsupported :protocol value with 501 and stores it so
-    // applications - and a future extended-CONNECT feature (e.g. WebSocket
-    // over HTTP/3) - can retrieve it.
+    /**
+     * Request attribute carrying the {@code :protocol} pseudo-header value of
+     * an extended CONNECT request (RFC 9220 Section 3). The value is kept
+     * separate from the scheme ({@code :scheme} and {@code :protocol} are
+     * distinct pseudo-headers, RFC 9220 Section 3.1). The processor uses the
+     * attribute to answer an unsupported {@code :protocol} value with 501 and
+     * stores it so applications - and a future extended-CONNECT feature (e.g.
+     * WebSocket over HTTP/3) - can retrieve it.
+     */
     public static final String ATTR_EXTENDED_CONNECT_PROTOCOL =
             "org.apache.coyote.http3.protocol";
 

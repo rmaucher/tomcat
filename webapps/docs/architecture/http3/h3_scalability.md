@@ -979,3 +979,134 @@ CPU did not increase at the server-bound shape. Raw shards are
 `/home/opencode/h3bench/out.curquiche*`, `out.cur2quiche*` and
 `out.basequiche*`. The benchmark base's original jars and connector
 configuration were restored afterwards.
+
+## 24. Final review-fix quiche performance check (2026-11-30)
+
+A final quick check covered the six code fixes and documentation/security fixes
+from the current `defects_quiche.md` review series (DQ-01 through DQ-06, the
+documentation corrections, and the actionable log/key-materialization
+hardening) on top of parent `78e59ece28` (`Remove defects`). The benchmark base
+was `/home/opencode/tomcat-http3`; the current and parent jars were built from
+their respective trees, only `tomcat-coyote-ffm.jar` was swapped between
+variants (the current `tomcat-coyote.jar` was held fixed; the review changes
+touch only the quiche FFM classes), the connector was changed to
+`Http3QuicheProtocol`, and the server was restarted between variants. The
+documented `8x25` load case (`connections=8`, `streams=25`, `procs=8`, 3 s
+warm-up, 12 s window) was run after a `1x32` JVM-warming run. Host load average
+was about 15.7-21.3, within the shared-host caveat in Section 2, and all runs
+had zero errors.
+
+| shape | variant | runs (rps) | mean rps | us/req | poller % |
+|---|---|---:|---:|---:|---:|
+| 8x25 | current review-fix tree | 91,651.5 / 91,404.5 | 91,528.0 | 10.8 / 10.8 | 98.92 / 98.92 |
+| 8x25 | parent `78e59ece28` | 91,479.0 / 90,849.2 | 91,164.1 | 10.8 / 10.9 | 99.17 / 99.17 |
+| 8x25 | Section 23 current sequential-fix tree | — | 90,616.6 | 10.95 | 98.92-99.08 |
+
+The current mean is 0.4 % above its parent on the same host window and 1.0 %
+above the Section 23 current-tree report, with 0.05-0.15 µs/req lower poller
+cost; the parent is also below the Section 23 number in this window. The
+absolute difference from the older Section 4 quiche `8x25` result
+(93,910.0 / 10.6 µs/req) remains host-state noise: the parent measured in the
+same window is at the same 90.8-91.5k level. The small current-tree advantage
+is inside the shared-host run-to-run spread, not a claimed optimization.
+
+No measurable regression attributable to the review fixes was found, so no
+source bisection was required. Reviewed steady-state deltas are limited to the
+EOF readiness return, the write-lock check placement, the partial-capacity
+stream-write branch, a larger GRO receive buffer, and log sanitization on
+error/ALPN paths; none adds a per-request allocation or native hop to the
+normal success path. Poller CPU stayed at about 99 % and JVM CPU at about
+334-338 % for both variants. Raw shards are
+`/home/opencode/h3bench/out.cur01*`, `out.cur02*`, `out.par01*` and
+`out.par02*`. The benchmark base's original jars and connector configuration
+were restored afterwards.
+
+## 25. ngtcp2 review-fix regression check (2026-12-01)
+
+A quick regression check covered the sequential ngtcp2 defect fixes applied on
+top of parent `59e121727e` (`Remove defects`). The benchmark base was
+`/home/opencode/tomcat-http3`; only `tomcat-coyote.jar` and
+`tomcat-coyote-ffm.jar` were swapped, the connector was changed to
+`Http3Ngtcp2Protocol`, and the server was restarted between variants. The
+`tomcat-coyote.jar` files built from the current and parent trees are
+byte-identical; only the FFM jar differs, so the A/B isolates the ngtcp2
+transport changes. The documented `8x25` load case (`connections=8`,
+`streams=25`, `procs=8`, 3 s warm-up, 12 s window) was run after a `1x32`
+JVM-warming run; a `32x32` context run was added for each variant. Host load
+average ranged from about 12 to 22 during the runs, within the shared-host
+caveat in Section 2, and all runs had zero errors. The server used a clean
+`LD_LIBRARY_PATH` (system OpenSSL), avoiding the documented OpenSSL 4 /
+system-libssl mix that crashes ngtcp2's crypto helper.
+
+| shape | variant | runs (rps) | mean rps | us/req | poller % |
+|---|---|---:|---:|---:|---:|
+| 8x25 | current review-fix tree | 83,582.1 / 84,619.7 / 83,571.4 | 83,924.4 | 11.8 / 11.7 / 11.8 | 98.58 / 98.92 / 98.58 |
+| 8x25 | parent `59e121727e` | 84,271.8 / 85,143.6 / 83,814.5 | 84,410.0 | 11.7 / 11.6 / 11.8 | 98.58 / 98.83 / 98.50 |
+| 8x25 | Section 21 report | — | 82,910.5 | 11.7-12.1 | — |
+| 32x32 | current review-fix tree | 76,795.3 | 76,795.3 | 12.9 | 98.91 |
+| 32x32 | parent `59e121727e` | 76,640.5 | 76,640.5 | 12.9 | 98.67 |
+| 32x32 | Section 21 report | 76,097.5 | 76,097.5 | 13.0 | 99.00 |
+
+The current `8x25` mean is 0.6 % below its parent over three runs, but the
+ranges overlap (83.57-84.62k versus 83.81-85.14k) and the adjacent third runs
+measured 83.57k versus 83.81k, a 0.3 % difference. The `32x32` current run is
+0.2 % above its parent. Against the report, current `8x25` is 1.2 % above the
+Section 21 mean and `32x32` is 0.9 % above it; the parent measured in the same
+window is also at or above the report, so the absolute difference is host
+state rather than a code effect.
+
+No measurable regression attributable to the sequential fixes was found, so no
+source bisection was required. The steady-state additions are volatile
+liveness/closed checks on existing wrapper and dispatch paths (the
+`isClosing()` request-dispatch guard, the deregistered-stream read, and the
+binding closed checks); poller CPU stayed at 98.5-98.9 % for both variants and
+JVM CPU was 425-433 % on current versus 425-441 % on the parent, within
+run-to-run variation. Raw shards are `/home/opencode/h3bench/out.cur*` and
+`out.par*`. The benchmark base's original jars and connector configuration
+were restored afterwards.
+
+## 26. Unpushed HTTP/3 fix all-endpoint regression check (2026-12-02)
+
+A quick regression check covered the HTTP/3 defect fixes applied after the
+Section 25 tree, on top of parent `1b90a2454d`. The benchmark base was
+`/home/opencode/tomcat-http3`; current and parent `tomcat-coyote.jar` and
+`tomcat-coyote-ffm.jar` were built from their respective trees, swapped into
+the base, and the server was restarted between variants. The connector was
+changed to each endpoint in turn. The documented `8x25` load case
+(`connections=8`, `streams=25`, `procs=8`, 3 s warm-up, 12 s window) was run
+after a `1x32` JVM-warming run. Current and parent variants were interleaved
+on the same shared-host window; host load average was about 12-15 during the
+runs. All measured runs had zero errors.
+
+| endpoint | variant | runs (rps) | mean rps | us/req | poller % |
+|---|---|---:|---:|---:|---:|
+| OpenSSL | current | 90,501.2 / 92,934.9 | 91,718.1 | 10.5 / 10.3 | 95.08 / 95.50 |
+| OpenSSL | parent `1b90a2454d` | 90,583.3 / 90,753.4 | 90,668.4 | 10.5 / 10.5 | 95.25 / 95.00 |
+| quiche | current | 90,986.2 / 91,163.7 | 91,075.0 | 10.9 / 10.9 | 99.17 / 99.17 |
+| quiche | parent `1b90a2454d` | 90,028.4 / 90,674.6 | 90,351.5 | 11.0 / 11.0 | 99.33 / 99.42 |
+| ngtcp2 | current | 83,565.8 / 84,831.5 | 84,198.7 | 11.8 / 11.6 | 98.33 / 98.50 |
+| ngtcp2 | parent `1b90a2454d` | 83,994.7 / 84,712.7 | 84,353.7 | 11.7 / 11.6 | 98.42 / 98.42 |
+
+The current tree is 1.2 % faster than its parent on OpenSSL, 0.8 % faster on
+quiche and 0.2 % slower on ngtcp2; all differences are inside the same-window
+run-to-run spread.
+
+Against the report, OpenSSL is about 7.6 % below the Section 19 number
+(99,308.3 / 10.0), but the parent measured in the same window is 8.7 % below
+that report and only 1.2 % below the current tree. The absolute difference is
+therefore shared-host state, not an effect of the unpushed fixes. quiche is
+0.5 % below Section 24 (91,528.0 / 10.8); the parent is 1.3 % below that number
+in the same window. ngtcp2 is 0.3 % above Section 25 (83,924.4 / 11.8), while
+the parent is 0.5 % above it. No measurable regression attributable to the
+unpushed fixes was found, so no source bisection was required.
+
+The only steady-state additions are small per-request branches: the null-name
+checks in the response field-section path, the live-listener mode selection in
+the output buffer, the `responseConcluded` guards, the atomic Stream
+Cancellation read, and the read-side abort check after the response scan. None
+adds an allocation or native hop to a normal successful request; the measured
+poller and JVM CPU levels match the parent variants.
+
+The benchmark base's original `tomcat-coyote.jar`, `tomcat-coyote-ffm.jar` and
+`conf/server.xml` were restored afterwards. Raw shards are
+`/home/opencode/h3bench/out.ab-cur-*.json` and `out.ab-par-*.json`.

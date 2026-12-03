@@ -431,4 +431,37 @@ public class TestQpackEncoder {
         Assert.assertEquals("x-valid", emitted.get(0)[0]);
         Assert.assertEquals("ok", emitted.get(0)[1]);
     }
+
+
+    @Test
+    public void testInvalidPseudoHeaderNamesAreSkipped() throws Exception {
+        // A leading ':' identifies a pseudo-header, but the remainder must
+        // still be a non-empty token (RFC 9110 Section 5.6.2, RFC 9114
+        // Section 4.2). A name such as ":foo bar" or ":" is not a valid
+        // pseudo-header and must be dropped instead of being encoded as an
+        // undefined field.
+        List<String[]> emitted = decode(encodeFully(new QpackEncoder(),
+                headers(":foo bar", "bad", ":", "empty",
+                        "x-valid", "ok", ":path", "/ok")));
+        assertEmitted(emitted, ":path", "/ok", "x-valid", "ok");
+    }
+
+
+    @Test
+    public void testNullFieldNameIsSkipped() throws Exception {
+        // MimeHeaders.addValue(String) accepts null through the internal
+        // Coyote API, and MessageBytes.getName().toString() then returns
+        // null. A null name is as unencodable as an empty one; it must be
+        // dropped rather than abort the response with a NullPointerException.
+        MimeHeaders input = new MimeHeaders();
+        input.addValue((String) null).setString("null-name");
+        input.addValue("x-valid").setString("ok");
+        List<String[]> emitted = decode(encodeFully(new QpackEncoder(), input));
+        Assert.assertEquals(1, emitted.size());
+        Assert.assertEquals("x-valid", emitted.get(0)[0]);
+        Assert.assertEquals("ok", emitted.get(0)[1]);
+
+        // The shared field-size accounting must also accept a null name.
+        Assert.assertEquals(35L, Qpack.entrySize(null, "abc"));
+    }
 }

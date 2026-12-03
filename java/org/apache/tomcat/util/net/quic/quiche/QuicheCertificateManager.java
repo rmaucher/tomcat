@@ -26,6 +26,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
@@ -55,8 +56,10 @@ import org.apache.tomcat.util.res.StringManager;
  * so the endpoint serves the default host with a single certificate entry: the
  * RSA entry when one is configured (widest client support), otherwise the
  * single configured entry; further entries are ignored with a warning. When
- * the entry references a separate chain file, the manager materializes one
- * concatenated PEM (leaf + intermediates) for quiche to load.
+ * the entry references a separate chain file and the certificate file contains
+ * only the leaf, the manager materializes one concatenated PEM (leaf +
+ * intermediates) for quiche to load. If the certificate file already contains
+ * multiple certificates, the configured chain file is ignored with a warning.
  * <p>
  * The config swap/free is serialized by this manager's monitor (like the
  * OpenSSL transport's {@code QuicCertificateManager.swapConfig}); when the
@@ -528,8 +531,8 @@ class QuicheCertificateManager {
     /**
      * Materializes the concatenated PEM (leaf + intermediates) quiche loads
      * as a single chain file. The file is created atomically (temp + move)
-     * with owner-only permissions, and deleted when its generation is
-     * released.
+     * with owner-only permissions applied before its content is written,
+     * and deleted when its generation is released.
      * <p>
      * The file lives in {@code java.io.tmpdir} (deliberate, reviewed): its
      * content is public certificate-chain data only - the private key is
@@ -561,15 +564,17 @@ class QuicheCertificateManager {
 
     /**
      * Materializes a private key PEM for a non-file configuration resource
-     * (URL or classpath). The copy holds secret key material, so its
-     * permissions are tightened to owner-only and a failure to do so is
-     * logged as a warning rather than silently accepting broader access.
+     * (URL or classpath). The copy holds secret key material, so the temp file
+     * is created with owner-only permissions before any bytes are written; a
+     * failure to establish those permissions fails the materialization rather
+     * than accepting broader access.
      *
      * @param keyFile The configuration resource name
      *
-     * @return The owner-only (where supported) temporary PEM file
+     * @return The owner-only temporary PEM file
      *
-     * @throws IOException if the resource cannot be read or written
+     * @throws IOException if the resource cannot be read or written, or the
+     *                     file permissions cannot be restricted
      */
     private File materializeKeyPem(String keyFile) throws IOException {
         return materializePem(readConfigFileBytes(keyFile), "quiche-key-", true);
@@ -579,15 +584,22 @@ class QuicheCertificateManager {
     private File materializePem(byte[] data, String prefix, boolean sensitive)
             throws IOException {
         File dir = new File(System.getProperty("java.io.tmpdir", "."));
-        File tmp = File.createTempFile(prefix, ".pem", dir);
+        // Create the temp file with owner-only permissions atomically, before
+        // any certificate/key bytes are written. The target inherits those
+        // permissions from the atomic rename.
+        File tmp = Files.createTempFile(dir.toPath(), prefix, ".pem",
+                PosixFilePermissions.asFileAttribute(
+                        PosixFilePermissions.fromString("rw-------"))).toFile();
         File target = null;
         boolean materialized = false;
         try {
+            // Belt-and-braces: verify the permission attribute took effect and
+            // fail closed for sensitive material before writing it.
+            tightenPermissions(tmp, sensitive);
             Files.write(tmp.toPath(), data);
             target = new File(dir, prefix + pemFileSequence.incrementAndGet() +
                     "-" + System.nanoTime() + ".pem");
             Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE);
-            tightenPermissions(target, sensitive);
             materialized = true;
             return target;
         } finally {
@@ -680,15 +692,16 @@ class QuicheCertificateManager {
     }
 
 
-    private void tightenPermissions(File f, boolean sensitive) {
+    private void tightenPermissions(File f, boolean sensitive) throws IOException {
         try {
             Files.setPosixFilePermissions(f.toPath(),
-                    java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"));
+                    PosixFilePermissions.fromString("rw-------"));
         } catch (UnsupportedOperationException | IOException e) {
             if (sensitive) {
-                log.warn(sm.getString(
+                throw new IOException(sm.getString(
                         "quicheEndpoint.materializedKeyPermissions", f), e);
-            } else if (log.isDebugEnabled()) {
+            }
+            if (log.isDebugEnabled()) {
                 log.debug("Could not tighten permissions of " + f, e);
             }
         }
@@ -744,14 +757,19 @@ class QuicheCertificateManager {
         List<X509Certificate> chain;
         try {
             chain = readCertificates(certFile);
-            String chainFile = certificate.getCertificateChainFile();
-            if (chainFile != null && chainFile.length() > 0 &&
-                    chain.size() <= 1) {
-                chain.addAll(readCertificates(chainFile));
-            }
         } catch (IOException e) {
             log.warn(sm.getString("quicheEndpoint.certParseError", certFile), e);
             return null;
+        }
+        String chainFile = certificate.getCertificateChainFile();
+        if (chainFile != null && chainFile.length() > 0 &&
+                chain.size() <= 1) {
+            try {
+                chain.addAll(readCertificates(chainFile));
+            } catch (IOException e) {
+                log.warn(sm.getString("quicheEndpoint.certParseError", chainFile), e);
+                return null;
+            }
         }
         if (chain.isEmpty()) {
             return null;

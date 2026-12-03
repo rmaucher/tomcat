@@ -368,12 +368,21 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
      *
      * @param deadlineNanos Absolute deadline from {@link System#nanoTime()}
      *
-     * @return {@code true} to retry the read, {@code false} to give up
-     *         (interest is armed either way, so the poll loop delivers a
-     *         regular read event when data does arrive)
+     * @return {@code true} to retry the read, {@code false} to give up.
+     *         Interest is armed for the normal deadline path, so the poll
+     *         loop delivers a regular read event when data does arrive. The
+     *         endpoint-stopped early return does not arm interest: the poll
+     *         loop is gone and the caller must stop waiting.
      */
     @Override
     public boolean awaitReadableData(long deadlineNanos) {
+        // A prefetch can race the failed read above: it may move data (and a
+        // terminal read state) into the wrapper before the caller registers its
+        // waiter and reads the wakeup sequence. Consume that local state first
+        // instead of parking for a native edge that has already been consumed.
+        if (hasLocalReadReady()) {
+            return true;
+        }
         if (!endpoint.isEndpointRunning()) {
             // The endpoint is shutting down and no longer signals waiters.
             return false;
@@ -384,6 +393,9 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
         try {
             pumpConnectionEvents();
             registerReadInterest();
+            if (hasLocalReadReady()) {
+                return true;
+            }
             if (!endpoint.isEndpointRunning() ||
                     System.nanoTime() >= deadlineNanos) {
                 return false;
@@ -402,13 +414,53 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
 
 
     /**
+     * Whether a read can make progress without waiting for a new native
+     * readable edge: bytes are already in the wrapper read buffer, or the
+     * stream has moved to a terminal read state (the prefetch may have
+     * consumed the FIN/reset edge together with the data). The buffer probe
+     * uses {@code tryLock} because the poll thread may call the wait inline
+     * while an application reader owns the lock; such a reader will drain the
+     * buffer itself, and blocking here could deadlock a poll-thread hop.
+     *
+     * @return {@code true} if a read can make progress immediately
+     */
+    private boolean hasLocalReadReady() {
+        QuicStreamWrapper stream = getSocket();
+        if (stream == null) {
+            return false;
+        }
+        if (stream.isFreed() || stream.isDeregistered()) {
+            // The next read attempt reports the closed stream/EOF.
+            return true;
+        }
+        if (stream.getReadState() != QuicStream.ReadState.OK) {
+            // FINISHED/RESET_*/CONN_CLOSED: the next read reports EOF/error.
+            return true;
+        }
+        if (!readLock.tryLock()) {
+            return false;
+        }
+        try {
+            SocketBufferHandler handler = socketBufferHandler;
+            return handler != null && !handler.isReadBufferEmpty();
+        } finally {
+            readLock.unlock();
+        }
+    }
+
+
+    /**
      * One wait cycle of a stalled blocking write: see
      * {@link #awaitReadableData(long)} for the pattern, with write interest
      * and write events (flow-control updates) instead of read ones.
      *
      * @param deadlineNanos Absolute deadline from {@link System#nanoTime()}
      *
-     * @return {@code true} to retry the write, {@code false} to give up
+     * @return {@code true} to retry the write, {@code false} to give up.
+     *         Interest is armed on the normal retry and deadline paths, so the
+     *         poll loop delivers a write event when capacity arrives. The
+     *         endpoint-stopped early return does not arm interest: no poll
+     *         loop remains and the caller must stop waiting.
      */
     private boolean awaitWritable(long deadlineNanos) {
         if (!endpoint.isEndpointRunning()) {
@@ -471,14 +523,16 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
     @Override
     public boolean isReadyForRead() throws IOException {
         checkNotClosed();
-        SocketBufferHandler handler = socketBufferHandler;
-        if (handler == null) {
-            throw new EOFException(sm.getString("socketWrapper.quicStreamClosed"));
-        }
-        // Serialize the probe with application reads and the poll-thread
-        // prefetch: all three mutate the same read buffer.
+        // Serialize the probe with application reads, the poll-thread
+        // prefetch and doClose(): the closed state and the handler field are
+        // both checked under the read lock.
         readLock.lock();
         try {
+            checkNotClosed();
+            SocketBufferHandler handler = socketBufferHandler;
+            if (handler == null) {
+                throw new EOFException(sm.getString("socketWrapper.quicStreamClosed"));
+            }
             handler.configureReadBufferForRead();
             if (handler.getReadBuffer().remaining() > 0) {
                 return true;
@@ -509,14 +563,14 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
 
     @Override
     public boolean hasBufferedReadData() {
-        SocketBufferHandler handler = socketBufferHandler;
-        if (handler == null) {
-            return false;
-        }
-        // Serialize with the poll-thread prefetch and application reads, which
-        // mutate the same read buffer.
+        // Serialize with the poll-thread prefetch, application reads and
+        // doClose(), which clears the handler under this lock.
         readLock.lock();
         try {
+            SocketBufferHandler handler = socketBufferHandler;
+            if (handler == null) {
+                return false;
+            }
             return !handler.isReadBufferEmpty();
         } finally {
             readLock.unlock();
@@ -561,6 +615,7 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
             // poll thread can never wait on a reader it has to signal.
             readLock.lock();
             try {
+                checkNotClosed();
                 nRead = populateReadBuffer(handler, b, off, len);
                 if (nRead == 0) {
                     nRead = fillReadBuffer(handler);
@@ -612,6 +667,7 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
             // blocking wait.
             readLock.lock();
             try {
+                checkNotClosed();
                 nRead = populateReadBuffer(handler, to);
                 if (nRead == 0) {
                     int limit = handler.getReadBufferSize();
@@ -1061,7 +1117,9 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
             // processes incoming WINDOW_UPDATE/ACKs), arm write interest and
             // park until the poll thread signals a write event (flow-control
             // update) or a terminal stream state, bounded. Write interest is
-            // armed by awaitWritable on every return path.
+            // armed by awaitWritable on the normal retry/deadline paths; the
+            // endpoint-stopped early return does not arm it because no poll
+            // loop remains.
             if (!awaitWritable(deadline)) {
                 // Socket transport contract: a blocking write that runs out of
                 // time reports the timeout, matching the blocking reads.
@@ -1450,8 +1508,16 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
         } finally {
             // Release point of the documented post-close contract (above);
             // the read paths guard on it, the write paths never touch it.
-            socketBufferHandler = null;
-            writeLock.unlock();
+            // Take the read lock so a read already using the handler finishes
+            // before the field is cleared; a later read observes the closed
+            // state under the same lock instead of a cleared handler.
+            readLock.lock();
+            try {
+                socketBufferHandler = null;
+            } finally {
+                readLock.unlock();
+                writeLock.unlock();
+            }
         }
     }
 

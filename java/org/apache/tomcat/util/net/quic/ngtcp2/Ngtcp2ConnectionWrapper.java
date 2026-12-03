@@ -77,6 +77,14 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
     private final Set<CidKey> cids = ConcurrentHashMap.newKeySet();
 
     /**
+     * Stable identifier of this connection for the ServletConnection API,
+     * taken from the first connection ID registered for the connection. The
+     * set of connection IDs can change over the connection lifetime; the
+     * field keeps the first one so the identifier remains stable.
+     */
+    private volatile String connectionId;
+
+    /**
      * The negotiated ALPN protocol (e.g., "h3").
      */
     private volatile String negotiatedProtocol;
@@ -409,6 +417,13 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
             }
         }
         return result;
+    }
+
+
+    @Override
+    public String getConnectionId() {
+        String result = connectionId;
+        return result == null ? "" : result;
     }
 
 
@@ -954,20 +969,25 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
 
     /**
      * Balances the active-handler references of dispatch tasks that the
-     * executor discarded during shutdownNow(), and clears the processing flag
-     * those tasks held. A parked claim waiter waits on that flag; leaving it
-     * set retains the connection forever even though no handler will ever run.
-     * Called by the stop path after the executor has terminated.
+     * executor discarded during shutdownNow() and returns the streams whose
+     * processing claims those tasks held. The caller clears the claims and
+     * releases any parked claim-retry waiters; a parked waiter waits on that
+     * claim and holding it would retain the connection forever even though no
+     * handler will ever run. Called by the stop/start paths after the executor
+     * has terminated.
+     *
+     * @return The streams whose queued dispatch tasks were discarded unrun
      */
-    void discardQueuedDispatches() {
+    List<Ngtcp2StreamWrapper> discardQueuedDispatches() {
         int discarded = queuedDispatches.getAndSet(0);
         if (discarded > 0) {
             activeHandlers.addAndGet(-discarded);
         }
-        for (Ngtcp2StreamWrapper stream : queuedDispatchStreams) {
-            stream.clearProcessing();
-        }
+        List<Ngtcp2StreamWrapper> streams =
+                new ArrayList<>(queuedDispatchStreams.size());
+        streams.addAll(queuedDispatchStreams);
         queuedDispatchStreams.clear();
+        return streams;
     }
 
 
@@ -1109,10 +1129,10 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
      * <p>
      * As required by the {@link QuicConnection#writeToStream} contract, the
      * buffer's position is advanced by exactly the number of accepted bytes.
-     * The write itself is atomic: the stream's writable capacity is checked
-     * and the send is only attempted when the whole buffer fits, so in
-     * practice the accepted count is either nothing (position unchanged, the
-     * caller retries with the same bytes) or everything.
+     * A positive capacity smaller than the buffer sends only that prefix,
+     * making progress with the stream and connection credit currently
+     * available instead of waiting for a later, larger window. A zero
+     * capacity accepts nothing and is retried later.
      *
      * @param stream The stream to write to
      * @param data   The data to write, from the buffer's current position to
@@ -1149,14 +1169,21 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
             data.position(startPos + bytes.length);
             return bytes.length;
         }
-        if (capacity < bytes.length) {
+        if (capacity <= 0) {
             // Nothing accepted: leave the buffer for a retry with the
             // same bytes (per the interface contract).
             data.position(startPos);
             return 0;
         }
+        int toSend = bytes.length;
+        if (capacity < bytes.length) {
+            // Send the prefix admitted by the current stream/connection
+            // credit so the peer can acknowledge it and release more credit
+            // instead of stalling until the whole window grows.
+            toSend = (int) capacity;
+        }
         long written = Ngtcp2Bindings.ngtcp2_conn_stream_send(conn, s.getStreamId(),
-                bytes, 0, bytes.length, false);
+                bytes, 0, toSend, false);
         if (written == Ngtcp2Bindings.NGTCP2_ERR_CALLBACK_FAILURE) {
             Ngtcp2Endpoint ep = endpoint;
             if (ep != null) {
@@ -1172,7 +1199,7 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
             data.position(startPos + bytes.length);
             return bytes.length;
         }
-        int accepted = written > 0 ? (int) Math.min(written, bytes.length) : 0;
+        int accepted = written > 0 ? (int) Math.min(written, toSend) : 0;
         data.position(startPos + accepted);
         return accepted;
     }
@@ -1195,6 +1222,9 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
      */
     void addCid(CidKey cid) {
         cids.add(cid);
+        if (connectionId == null) {
+            connectionId = cid.toString();
+        }
     }
 
 
@@ -1299,8 +1329,12 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
      * there is nothing to free beyond bookkeeping; a stream whose HTTP
      * handler is still running keeps its processing flag and finishes
      * against the (still alive) connection - the connection free itself is
-     * deferred until all active handlers complete. Must run on the QUIC poll
-     * thread.
+     * deferred until all active handlers complete.
+     * <p>
+     * The method makes only Java/bookkeeping changes, so it may be called by
+     * the start/stop threads during retention cleanup as well as by the QUIC
+     * poll thread. The native connection free remains poll-thread confined
+     * (or runs on the stop thread once the poll loop has stopped).
      */
     public void closeAllStreams() {
         int discardedWaiters = 0;

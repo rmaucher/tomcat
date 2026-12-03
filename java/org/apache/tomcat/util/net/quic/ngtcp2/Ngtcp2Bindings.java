@@ -38,6 +38,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
@@ -55,13 +56,14 @@ import org.apache.tomcat.util.openssl.openssl_h;
  * and is the only place that knows about ngtcp2's callback-driven model and
  * native struct layouts.
  * <p>
- * Target ABI: ngtcp2 1.16.x and 1.26.x. The layout constants below were
- * generated and validated against the installed 1.16 headers; the binding
- * passes the versioned slices CALLBACKS_V2, SETTINGS_V3 and
- * TRANSPORT_PARAMS_V1. The 1.26 acceptance assumes those slices keep their
- * 1.16 offsets/lengths - it is a runtime-gate policy, not a separately
- * proven 1.26 layout. Re-validate these constants before widening the gate
- * if a header changes a slice.
+ * Target ABI: ngtcp2 1.16.x, with 1.26.x accepted only when its versioned
+ * slices keep the 1.16 offsets/lengths used by this binding. The layout
+ * constants below were generated and validated against the installed 1.16
+ * headers; the binding passes the versioned slices CALLBACKS_V2, SETTINGS_V3
+ * and TRANSPORT_PARAMS_V1. There is no in-repository layout validation for
+ * 1.26, so that acceptance is a runtime-gate policy, not a separately proven
+ * 1.26 layout. Re-validate these constants before widening the gate if a
+ * header changes a slice.
  */
 public final class Ngtcp2Bindings {
 
@@ -78,6 +80,16 @@ public final class Ngtcp2Bindings {
     static final int NGTCP2_MAX_CONN_ID_LEN = 20;
     static final int NGTCP2_MAX_UDP_PAYLOAD_SIZE = 1200;
     static final int NGTCP2_STATELESS_RESET_TOKENLEN = 16;
+
+    /**
+     * Architectures whose Linux UAPI uses the asm-generic/x86 values for
+     * {@code O_NONBLOCK}/{@code O_CLOEXEC}; MIPS, Alpha and PA-RISC override
+     * them, so selecting this binding there would pass the wrong
+     * non-blocking/close-on-exec flags to socket(2)/eventfd(2).
+     */
+    private static final Set<String> SUPPORTED_ARCHITECTURES = Set.of(
+            "amd64", "x86_64", "aarch64", "arm64", "riscv64",
+            "ppc64le", "ppc64");
 
     /**
      * Server-advertised limit for client-initiated unidirectional streams.
@@ -322,8 +334,8 @@ public final class Ngtcp2Bindings {
 
     private static final MethodHandle sslSetExData$handle = createSslHandle(
             "SSL_set_ex_data",
-            FunctionDescriptor.ofVoid(openssl_h.C_POINTER, ValueLayout.JAVA_INT,
-                    openssl_h.C_POINTER));
+            FunctionDescriptor.of(ValueLayout.JAVA_INT, openssl_h.C_POINTER,
+                    ValueLayout.JAVA_INT, openssl_h.C_POINTER));
 
     private static final MethodHandle ngtcp2SettingsDefault$handle = createHandle(
             "ngtcp2_settings_default_versioned",
@@ -643,8 +655,10 @@ public final class Ngtcp2Bindings {
         // On a 32-bit Linux JVM these handles may resolve while the structures
         // are wrong, which corrupts native memory instead of failing cleanly.
         boolean lp64 = ValueLayout.ADDRESS.byteSize() == 8;
+        String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ENGLISH);
+        boolean supportedArch = SUPPORTED_ARCHITECTURES.contains(arch);
         NGTCP2_AVAILABLE = SYMBOLS_AVAILABLE && abi && CRYPTO_LOOKUP != null &&
-                linux && lp64;
+                linux && lp64 && supportedArch;
         if (!linux) {
             log.warn(sm.getString("ngtcp2Bindings.unsupportedPlatform",
                     System.getProperty("os.name", "unknown")));
@@ -652,6 +666,10 @@ public final class Ngtcp2Bindings {
         if (!lp64) {
             log.warn(sm.getString("ngtcp2Bindings.unsupportedAddressSize",
                     String.valueOf(ValueLayout.ADDRESS.byteSize())));
+        }
+        if (!supportedArch) {
+            log.warn(sm.getString("ngtcp2Bindings.unsupportedArch",
+                    arch, String.join(", ", SUPPORTED_ARCHITECTURES)));
         }
         if (!abi && versionNum != 0) {
             log.warn(sm.getString("ngtcp2Bindings.abiMismatch",
@@ -1058,8 +1076,15 @@ public final class Ngtcp2Bindings {
             writeCid(dcid, 0, clientScid, clientScidLen);
             writeCid(scid, 0, serverScid, serverScidLen);
 
-            MemorySegment local = arena.allocate(localSockaddrLen);
-            MemorySegment remote = arena.allocate(peerSockaddrLen);
+            // The ngtcp2 write APIs require each ngtcp2_path address buffer to
+            // hold at least sizeof(ngtcp2_sockaddr_union) (28 bytes), and
+            // ngtcp2_addr_copy() writes the current path's address into the
+            // caller-provided pointer. Allocate a full sockaddr_storage for
+            // both addresses so a later path-family change (for example IPv4
+            // to IPv6) cannot overflow an exact-size IPv4 (16-byte) copy. The
+            // actual lengths stay in localSockaddrLen/peerSockaddrLen.
+            MemorySegment local = arena.allocate(SOCKADDR_STORAGE_SIZE);
+            MemorySegment remote = arena.allocate(SOCKADDR_STORAGE_SIZE);
             MemorySegment.copy(localSockaddr, 0, local, 0, localSockaddrLen);
             MemorySegment.copy(peerSockaddr, 0, remote, 0, peerSockaddrLen);
 
@@ -1142,7 +1167,19 @@ public final class Ngtcp2Bindings {
             MemorySegment connRef = arena.allocate(CONN_REF_SIZE);
             connRef.set(openssl_h.C_POINTER, CONN_REF_GET_CONN, CB_GET_CONN_STUB);
             connRef.set(openssl_h.C_POINTER, CONN_REF_USER_DATA, conn);
-            sslSetExData(ssl, 0, connRef);
+            if (sslSetExData(ssl, 0, connRef) == 0) {
+                // ngtcp2_crypto_ossl later dereferences SSL_get_app_data();
+                // do not create a connection whose TLS callbacks cannot find
+                // their ngtcp2_crypto_conn_ref.
+                cryptoOsslCtxDel(osslCtx);
+                osslCtx = MemorySegment.NULL;
+                openssl_h.SSL_free(ssl);
+                ssl = MemorySegment.NULL;
+                ngtcp2ConnDel(conn);
+                conn = MemorySegment.NULL;
+                arena.close();
+                return MemorySegment.NULL;
+            }
             openssl_h.SSL_set_accept_state(ssl);
             ngtcp2ConnSetTlsNative(conn, osslCtx);
 
@@ -1601,6 +1638,29 @@ public final class Ngtcp2Bindings {
             MemorySegment dest, int destLen, MemorySegment finOut,
             MemorySegment errOut) {
         ConnState st = state(conn);
+        try {
+            return ngtcp2_conn_stream_recv0(conn, id, dest, destLen, finOut,
+                    errOut);
+        } catch (Throwable t) {
+            // The other facade entry points translate unexpected Java
+            // exceptions into a binding failure. Do the same here so a read
+            // failure surfaces as a fatal binding error instead of an
+            // unchecked exception through the poll hop.
+            if (st != null) {
+                noteError(st, NGTCP2_ERR_CALLBACK_FAILURE);
+            }
+            if (log.isDebugEnabled()) {
+                log.debug("ngtcp2_conn_stream_recv binding failure", t);
+            }
+            return NGTCP2_ERR_CALLBACK_FAILURE;
+        }
+    }
+
+
+    private static long ngtcp2_conn_stream_recv0(MemorySegment conn, long id,
+            MemorySegment dest, int destLen, MemorySegment finOut,
+            MemorySegment errOut) {
+        ConnState st = state(conn);
         if (st == null) {
             return NGTCP2_ERR_DONE;
         }
@@ -1680,7 +1740,7 @@ public final class Ngtcp2Bindings {
     static long ngtcp2_conn_stream_send(MemorySegment conn, long id,
             byte[] data, int off, int len, boolean fin) {
         ConnState st = state(conn);
-        if (st == null) {
+        if (st == null || st.closed) {
             return NGTCP2_ERR_STREAM_NOT_FOUND;
         }
         StreamState ss = st.streams.get(Long.valueOf(id));
@@ -1693,6 +1753,9 @@ public final class Ngtcp2Bindings {
                 return NGTCP2_ERR_STREAM_NOT_FOUND;
             }
             ss = st.streams.computeIfAbsent(Long.valueOf(id), StreamState::new);
+        }
+        if (ss.closed || ss.resetLocal) {
+            return NGTCP2_ERR_STREAM_SHUT_WR;
         }
         if (!ss.nativeOpen && (id & 3) == 3) {
             try (Arena arena = Arena.ofConfined()) {
@@ -1735,9 +1798,6 @@ public final class Ngtcp2Bindings {
                 }
                 return NGTCP2_ERR_CALLBACK_FAILURE;
             }
-        }
-        if (ss.closed || ss.resetLocal) {
-            return NGTCP2_ERR_STREAM_SHUT_WR;
         }
         int accepted = len;
         if (len > 0) {
@@ -1790,7 +1850,7 @@ public final class Ngtcp2Bindings {
 
     static long ngtcp2_conn_stream_capacity(MemorySegment conn, long id) {
         ConnState st = state(conn);
-        if (st == null) {
+        if (st == null || st.closed) {
             return -1;
         }
         StreamState ss = st.streams.get(Long.valueOf(id));
@@ -2193,10 +2253,21 @@ public final class Ngtcp2Bindings {
             outLen.set(ValueLayout.JAVA_LONG, 0, 0L);
             return;
         }
-        String name = p.reinterpret(256).getString(0);
-        st.sniData = st.arena.allocateFrom(name, StandardCharsets.US_ASCII);
+        // Copy the raw NUL-terminated SNI bytes and report the native byte
+        // length. Re-encoding through a Java String and using String.length()
+        // would under-count the allocated bytes for supplementary characters
+        // (US_ASCII encodes each surrogate pair as one '?'), letting the
+        // caller reinterpret() past the arena allocation.
+        MemorySegment sni = p.reinterpret(256);
+        int len = 0;
+        while (len < 256 && sni.get(ValueLayout.JAVA_BYTE, len) != 0) {
+            len++;
+        }
+        st.sniData = st.arena.allocate(len + 1L);
+        MemorySegment.copy(sni, 0, st.sniData, 0, len);
+        st.sniData.set(ValueLayout.JAVA_BYTE, len, (byte) 0);
         out.set(openssl_h.C_POINTER, 0, st.sniData);
-        outLen.set(ValueLayout.JAVA_LONG, 0, name.length());
+        outLen.set(ValueLayout.JAVA_LONG, 0, len);
     }
 
     /**
@@ -2371,10 +2442,17 @@ public final class Ngtcp2Bindings {
                 st.draining = true;
                 st.closed = true;
                 break;
-            case NGTCP2_ERR_CLOSING:
             case NGTCP2_ERR_DROP_CONN:
             case NGTCP2_ERR_IDLE_CLOSE:
                 st.closed = true;
+                break;
+            case NGTCP2_ERR_CLOSING:
+                // CLOSING is a lifecycle state, not a completed close: the
+                // locally generated CONNECTION_CLOSE may still be parked on
+                // the endpoint's pending-send queue. Do not set st.closed
+                // until ngtcp2_conn_mark_close_delivered() confirms the
+                // packet reached the socket, or the endpoint would stop
+                // trying to transmit it.
                 break;
             default:
                 break;
@@ -2727,9 +2805,9 @@ public final class Ngtcp2Bindings {
         }
     }
 
-    private static void sslSetExData(MemorySegment ssl, int idx, MemorySegment data) {
+    private static int sslSetExData(MemorySegment ssl, int idx, MemorySegment data) {
         try {
-            sslSetExData$handle.invokeExact(ssl, idx, data);
+            return (int) sslSetExData$handle.invokeExact(ssl, idx, data);
         } catch (Throwable t) {
             throw new AssertionError(t);
         }

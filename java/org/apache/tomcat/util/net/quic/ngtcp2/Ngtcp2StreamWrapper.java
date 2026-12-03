@@ -45,9 +45,17 @@ import org.apache.tomcat.util.net.quic.QuicStream;
  */
 public class Ngtcp2StreamWrapper implements QuicStream {
 
-    /** Stream direction flags (parity with the OpenSSL transport's types). */
+    /**
+     * Read direction flag (parity with the OpenSSL transport's types).
+     */
     public static final int TYPE_READ = 1;
+    /**
+     * Write direction flag (parity with the OpenSSL transport's types).
+     */
     public static final int TYPE_WRITE = 2;
+    /**
+     * Bidirectional direction flag, combining read and write.
+     */
     public static final int TYPE_BIDI = TYPE_READ | TYPE_WRITE;
 
     /**
@@ -275,6 +283,18 @@ public class Ngtcp2StreamWrapper implements QuicStream {
      */
     public ByteBuffer getReadBuffer() {
         return readBuffer;
+    }
+
+
+    /**
+     * Whether the stream's pre-read buffer currently holds bytes. The buffer
+     * is written on the poll thread between reads; this probe is for the
+     * poll-thread re-arm sweeps and the read-wait local-readiness check.
+     *
+     * @return {@code true} if buffered bytes are waiting for a reader
+     */
+    public boolean hasBufferedReadData() {
+        return readBuffer != null && readBuffer.position() > 0;
     }
 
 

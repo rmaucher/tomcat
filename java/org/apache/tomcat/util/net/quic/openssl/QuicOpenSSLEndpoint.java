@@ -37,6 +37,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
@@ -164,6 +165,20 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      */
     private static final int DEFAULT_READ_BUFFER_SIZE = 16384;
     private static final int MIN_READ_BUFFER_SIZE = 1;
+    /**
+     * Upper bound for the per-stream read buffer. This is a trusted
+     * configuration value, but an unbounded value can multiply into
+     * hundreds of megabytes per connection; 1 MiB matches the receive
+     * flow-control scale without allowing accidental OOM.
+     */
+    private static final int MAX_READ_BUFFER_SIZE = 1024 * 1024;
+    /**
+     * Bound for the primary server-unidirectional stream's pending
+     * notification buffer (GOAWAY/stream-limit frames). Matches the sibling
+     * transports; a blocked control stream must not grow the buffer without
+     * bound.
+     */
+    private static final int MAX_CONTROL_STREAM_NOTIFICATION_BUFFER = 8192;
 
     /**
      * Initial read-buffer size for accepted client unidirectional streams,
@@ -393,7 +408,9 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
     // Attacker-influenced per-connection/per-stream warnings. A client can
     // trigger these repeatedly (no ALPN, critical-stream closure, failed
     // resets), so each warning is emitted at most once per interval instead of
-    // at the per-connection/per-stream rate. Accessed on the poll thread only.
+    // at the per-connection/per-stream rate. Most accesses are poll-thread
+    // only; the stop-time shutdown drain may also emit server-uni/teardown
+    // warnings on the stop thread after the poll loop has stopped.
     private static final long SECURITY_WARNING_LOG_INTERVAL_MS = 60_000;
     private long lastAlpnNotServedLogMs = 0;
     private long lastCriticalStreamClosedLogMs = 0;
@@ -402,7 +419,11 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
     /**
      * Last warning time per message key for the remaining attacker-influenced
      * warning paths (server UNI stream creation failure, deferred stream-drain
-     * timeouts and unexpected poll-handler failures). Poll-thread only.
+     * timeouts and unexpected poll-handler failures). The map is concurrent
+     * because the stop-time shutdown drain can call
+     * {@link #logRateLimitedWarning(String, Throwable, Object...)} on the stop
+     * thread after the poll loop has stopped; all other callers are on the
+     * poll thread.
      */
     private final Map<String, Long> rateLimitedWarningLastLog =
             new ConcurrentHashMap<>();
@@ -526,9 +547,14 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             new ConcurrentHashMap<>();
 
     /**
-     * Poll items for registered streams. Stream items stay in the poll subset
-     * for their whole registered lifetime; idle connections, by contrast, are
-     * only added for the iterations in which the ready-channel API reports
+     * Poll items for registered streams. This set tracks a stream item for its
+     * whole registered lifetime; membership in an individual poll-subset pass
+     * is decided separately: wrapper-backed bidirectional streams are added
+     * every pass, a ready connection adds all its registered stream items, and
+     * other stream items (for example server-initiated unidirectional streams)
+     * are polled through the bounded linger window or when their connection is
+     * reported ready by the ready-channel API. Idle connections, by contrast,
+     * are only added for the iterations in which the ready-channel API reports
      * them. Concurrent because stream registration/deregistration follows the
      * same poll-thread confinement as the poll set, but teardown and worker
      * paths can also reach the removal hook.
@@ -674,6 +700,16 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      * and resources before creating or releasing a generation.
      */
     private volatile boolean failedStopCleanupRequired;
+
+    /**
+     * Monotonic count of fatal binding failures recorded by
+     * {@link #recordFatalBindingFailure(String, Throwable)}. Stop cleanup
+     * snapshots this at entry and keeps {@link #failedStopCleanupRequired} set
+     * if a fatal failure is recorded while the cleanup steps run; this avoids
+     * clearing the marker that {@link #markPollLoopFailed()} set during the
+     * stop.
+     */
+    private final AtomicInteger fatalBindingFailureCount = new AtomicInteger();
 
     /**
      * Single owner of the queues that cross the poll-thread confinement
@@ -1174,7 +1210,8 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
 
     /**
      * Sets the per-stream read buffer size. A value below
-     * {@code MIN_READ_BUFFER_SIZE} is logged and ignored.
+     * {@code MIN_READ_BUFFER_SIZE} or above {@code MAX_READ_BUFFER_SIZE} is
+     * logged and ignored.
      *
      * @param readBufferSize The read buffer size in bytes
      */
@@ -1189,6 +1226,16 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             log.warn(sm.getString("quicEndpoint.readBufferSizeInvalid",
                     String.valueOf(readBufferSize),
                     String.valueOf(MIN_READ_BUFFER_SIZE),
+                    String.valueOf(this.readBufferSize)));
+            return;
+        }
+        if (readBufferSize > MAX_READ_BUFFER_SIZE) {
+            // Every accepted bidirectional and identified client uni stream
+            // can allocate this buffer; an unbounded value multiplied by the
+            // stream limit and connection count can exhaust the heap.
+            log.warn(sm.getString("quicEndpoint.readBufferSizeTooLarge",
+                    String.valueOf(readBufferSize),
+                    String.valueOf(MAX_READ_BUFFER_SIZE),
                     String.valueOf(this.readBufferSize)));
             return;
         }
@@ -1315,6 +1362,16 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             log.warn(sm.getString("quicEndpoint.failedStopRecovery", getName()));
             stopInternal();
             releaseBindResources();
+            if (failedStopCleanupRequired) {
+                // The recovery stop did not clean up its native generation;
+                // replacing the bind resources now would strand it.
+                throw new IllegalStateException(sm.getString(
+                        "quicEndpoint.failedStopRecoveryFailed", getName()));
+            }
+            if (hasActiveRetainedHandlers()) {
+                throw new IllegalStateException(sm.getString(
+                        "quicEndpoint.retainedHandlersRunning", getName()));
+            }
         }
         synchronized (retainedCleanupLock) {
             // Complete deferred frees of connections whose handlers finished
@@ -1382,9 +1439,9 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      * {@code SSL_CTX} is already initialized is rejected: replacing the context
      * under a live listener/retained connections would leak the old generation
      * and expose inconsistent TLS state. Use
-     * {@link #reloadCertificates(String)} for a live certificate reload
-     * instead. A reload that fails keeps the previous snapshot and fails the
-     * management operation.
+     * {@link #reloadCertificates(String, Runnable)} for a live certificate
+     * reload instead. A reload that fails keeps the previous snapshot and
+     * fails the management operation.
      *
      * @throws IllegalStateException If the endpoint is already initialized
      * @throws Exception If the TLS setup failed
@@ -1449,8 +1506,12 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
 
 
     /**
-     * Releases the native resources allocated by {@link #bind()} in reverse
-     * order. Idempotent and safe to call when nothing (or only part) has been
+     * Releases the native resources allocated by {@link #bind()}: the mailbox
+     * drains, retained connections, listener, UDP socket, certificate
+     * generation/poll set and the wakeup primitive. The order is chosen for
+     * safety/idempotence rather than being the exact reverse of allocation;
+     * these objects are independent once the poll thread has stopped.
+     * Idempotent and safe to call when nothing (or only part) has been
      * allocated; used from {@link #unbind()}, which {@code AbstractEndpoint}
      * also calls when {@code bind()} fails, so a failed or partial bind can
      * always be reclaimed. The poll thread is not running at this point (bind
@@ -1685,7 +1746,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
     private boolean ensureServedProtocol(QuicConnectionWrapper conn,
             boolean deferProtocolCheck) {
         if (conn == null || conn.isClosed() || conn.isFreed() ||
-                conn.hasConnectionFreeFailure()) {
+                conn.isClosing() || conn.hasConnectionFreeFailure()) {
             return false;
         }
 
@@ -2195,8 +2256,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      *               the new snapshot; may be {@code null} when the caller did
      *               not change that map
      *
-     * @throws IllegalStateException If the native configuration could not be
-     *         rebuilt; the previous configuration stays active
+     * @throws CertificateReloadException If the native configuration could
+     *         not be rebuilt; this is an {@link IllegalArgumentException}
+     *         carrying the specific failure and whether the management map may
+     *         be rolled back. The previous configuration stays active.
      */
     private void reloadCertificates(String reason,
             Runnable rollbackManagementState) {
@@ -2226,8 +2289,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      *               the new snapshot; may be {@code null} when the caller did
      *               not change that map
      *
-     * @throws IllegalStateException If the native configuration could not be
-     *         rebuilt; the previous configuration stays active
+     * @throws CertificateReloadException If the native configuration could
+     *         not be rebuilt; this is an {@link IllegalArgumentException}
+     *         carrying the specific failure and whether the management map may
+     *         be rolled back. The previous configuration stays active.
      */
     private void reloadCertificatesLocked(String reason,
             Runnable rollbackManagementState) {
@@ -2850,6 +2915,12 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             // the same listener and poll set.
             log.warn(sm.getString("quicEndpoint.failedStopRecovery", getName()));
             stopInternal();
+            if (failedStopCleanupRequired) {
+                // The recovery stop did not clean up its native generation;
+                // starting a new loop over it would use leaked state.
+                throw new IllegalStateException(sm.getString(
+                        "quicEndpoint.failedStopRecoveryFailed", getName()));
+            }
         }
         if (hasActiveRetainedHandlers()) {
             // Previous-generation handlers still own streams whose poll items
@@ -2936,6 +3007,15 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                     reclaimRetainedConnection(iterator.next(), true);
                 }
             }
+            if (failedStopCleanupRequired) {
+                // A fatal native failure was recorded by mailbox.open()'s
+                // discard listeners or by the retention sweep while this start
+                // was preparing the generation. Do not publish a poll thread
+                // over it; a later start/bind can run the normal failed-stop
+                // recovery once the binding is repaired.
+                throw new IllegalStateException(sm.getString(
+                        "quicEndpoint.startAbortedBindingFailure", getName()));
+            }
         }
         // Drop protocol-data bookkeeping left over from the previous
         // generation. A handler that outlived the stop budget can mark a
@@ -3004,9 +3084,21 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         // starts native cleanup or fails until the stop has finished.
         synchronized (certificateManagementLock) {
             running = false;
+            // Stop accepting new QUIC connections/streams for the duration of
+            // the stop cleanup. A direct endpoint stop must not let the
+            // shutdown receive path create fresh connections.
+            paused = true;
             stopThread = Thread.currentThread();
         }
+        // Wake workers already parked in blocking reads/writes now that the
+        // endpoint is stopping. Their wait methods observe the cleared running
+        // flag on the next cycle; an executor that does not interrupt running
+        // tasks would otherwise leave them parked for the full timeout. This
+        // must also run before the poll-thread join, including the early-return
+        // path when the join times out.
+        signalAllStreamWaiters();
         boolean cleanupFailed = false;
+        int fatalFailuresAtStopStart = fatalBindingFailureCount.get();
         try {
             if (pollThread != null) {
                 pollThread.interrupt();
@@ -3248,6 +3340,12 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             // be flushed before the connection SSL is freed below.
             flushQueuedConnectionCloses();
 
+            // Queued handshakes owned by the listener are not in the Java
+            // connection map and would otherwise be freed by SSL_free(listener)
+            // without any CONNECTION_CLOSE. Refuse a bounded batch while the
+            // listener/engine are still alive.
+            refusePendingHandshakesForShutdown();
+
             // Free all connection SSL objects explicitly. The shared freed CAS
             // (freeSslOnce) makes this safe against a Cleaner that already ran for
             // the same connection, so shutdown does not rely on the wrappers still
@@ -3395,7 +3493,8 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             // references. This mirrors NioEndpoint, whose unbind() frees the
             // bind-time resources that stopInternal() leaves behind.
 
-            failedStopCleanupRequired = cleanupFailed;
+            failedStopCleanupRequired = cleanupFailed ||
+                    fatalBindingFailureCount.get() != fatalFailuresAtStopStart;
             if (log.isInfoEnabled()) {
                 log.info(sm.getString("quicEndpoint.stopped", getName()));
             }
@@ -3499,6 +3598,16 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 }
                 if (conn.hasActiveHandlers()) {
                     activity = true;
+                }
+                if (conn.isClosing()) {
+                    // A peer-initiated/connection-level close has already
+                    // terminated application work. Keep waking parked workers
+                    // so they observe the terminal state, but do not flush
+                    // staged response/protocol data or create further streams.
+                    if (signalStreamWaiters(conn)) {
+                        activity = true;
+                    }
+                    continue;
                 }
                 for (QuicStreamWrapper stream : conn.getServerUniStreams()) {
                     try {
@@ -3609,7 +3718,9 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         for (QuicOpenSSLSocketWrapper wrapper : streamWrappers.values()) {
             QuicStreamWrapper stream = wrapper.getSocket();
             if (stream == null || stream.isFreed() || stream.isDeregistered() ||
-                    wrapper.isClosed()) {
+                    wrapper.isClosed() ||
+                    (stream.getConnection() != null &&
+                            stream.getConnection().isClosing())) {
                 continue;
             }
             try {
@@ -3988,8 +4099,12 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      * {@code UnsatisfiedLinkError}). Both mean the binding is unusable and the
      * endpoint generation must fail closed instead of retrying per connection.
      * <p>
-     * This helper deliberately walks the cause chain because hop tasks expose
-     * binding failures wrapped in {@code ExecutionException}.
+     * The failure must originate in the generated or local binding classes
+     * ({@code openssl_h}/{@code openssl_h_*} or {@code QuicBindings}); an
+     * application or protocol {@code AssertionError}/{@code LinkageError} must
+     * be handled as an ordinary error and not mark the whole generation fatally
+     * broken. This helper deliberately walks the cause chain because hop tasks
+     * expose binding failures wrapped in {@code ExecutionException}.
      *
      * @param t The failure to inspect
      *
@@ -3997,11 +4112,38 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      */
     static Throwable findFatalBindingFailure(Throwable t) {
         for (Throwable cause = t; cause != null; cause = cause.getCause()) {
-            if (cause instanceof AssertionError || cause instanceof LinkageError) {
+            if ((cause instanceof AssertionError || cause instanceof LinkageError) &&
+                    isBindingFailureOrigin(cause)) {
                 return cause;
             }
         }
         return null;
+    }
+
+
+    /**
+     * Whether an {@link AssertionError}/{@link LinkageError} originated in the
+     * native bindings rather than in application or protocol code. The
+     * generated OpenSSL wrappers throw the generic
+     * {@code AssertionError("should not reach here")}; requiring a stack frame
+     * from {@code QuicBindings} or the generated {@code openssl_h*} classes
+     * keeps an application assertion or a webapp {@link LinkageError} from
+     * being misclassified as a broken native library.
+     *
+     * @param t The throwable to inspect
+     *
+     * @return {@code true} if the throwable has a native-binding frame
+     */
+    private static boolean isBindingFailureOrigin(Throwable t) {
+        for (StackTraceElement element : t.getStackTrace()) {
+            String className = element.getClassName();
+            if (QuicBindings.class.getName().equals(className) ||
+                    className.startsWith(
+                            "org.apache.tomcat.util.openssl.openssl_h")) {
+                return true;
+            }
+        }
+        return false;
     }
 
 
@@ -4025,6 +4167,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         if (fatal == null) {
             return null;
         }
+        fatalBindingFailureCount.incrementAndGet();
         log.error(sm.getString(
                 "quicEndpoint.bindingAssertionFailure", operation), fatal);
         markPollLoopFailed();
@@ -4181,6 +4324,13 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         DiscardablePollTask hopTask = new DiscardablePollTask() {
             @Override
             public void run() {
+                if (future.isDone()) {
+                    // The caller timed out or was interrupted before this task
+                    // ran and has already given up on the result. Do not touch
+                    // the caller-owned buffers captured by the task after it
+                    // has returned.
+                    return;
+                }
                 try {
                     future.complete(task.call());
                 } catch (Throwable t) {
@@ -4214,7 +4364,16 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             throw new RejectedExecutionException(
                     sm.getString("quicEndpoint.pollTaskRejected"));
         }
-        return future.get(POLL_TASK_HOP_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        try {
+            return future.get(POLL_TASK_HOP_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            future.cancel(false);
+            throw e;
+        } catch (InterruptedException e) {
+            future.cancel(false);
+            Thread.currentThread().interrupt();
+            throw e;
+        }
     }
 
 
@@ -4283,6 +4442,12 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             if (log.isDebugEnabled()) {
                 log.debug("Error signalling QUIC stream waiters after poll-loop failure", t);
             }
+        }
+        QuicWakeup wakeup = quicWakeup;
+        if (wakeup != null) {
+            // Wake the poll loop so it observes running=false promptly instead
+            // of waiting out its current poll cap.
+            wakeup.kick();
         }
     }
 
@@ -4550,9 +4715,13 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      *     be freed), or a sticky stream-free failure exists;</li>
      * <li>the executor's {@code activeHandlers} count is non-zero.</li>
      * </ul>
-     * The worker that brings {@code activeHandlers} to zero schedules the
-     * deferred free as a poll task. A retained connection is recorded in
-     * {@code stoppedBusyConnections} for the later retention/reclaim sweeps.
+     * The worker that brings {@code activeHandlers} to zero normally schedules
+     * the deferred free as a poll task. If the mailbox is already closed and no
+     * poll thread is alive (endpoint stopped), the worker instead invokes the
+     * retained-connection reclaim path directly, which performs the same queue
+     * drains and final free on the permitted native caller. A connection that
+     * still needs later cleanup is recorded in {@code stoppedBusyConnections}
+     * for the retention/reclaim sweeps.
      *
      * @param conn The connection whose SSL should be freed
      */
@@ -5416,11 +5585,13 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                     if (!protocolDataConns.isEmpty()) {
                         protocolDataRetry.clear();
                         for (QuicConnectionWrapper conn : protocolDataConns) {
-                            if (conn.isClosed() || conn.isFreed()) {
+                            if (conn.isClosed() || conn.isFreed() ||
+                                    conn.isClosing()) {
                                 // Balance a mark left by a worker that
                                 // raced the teardown clear; the wrapper
                                 // now rejects new marks on a closed/freed
-                                // connection.
+                                // connection, and a closing connection must
+                                // not receive new application work.
                                 setConnectionProtocolDataPending(conn, false);
                                 continue;
                             }
@@ -6390,10 +6561,12 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
 
 
     /**
-     * Sends a QUIC {@code CONNECTION_CLOSE} frame with the given application
+     * Queues a QUIC {@code CONNECTION_CLOSE} frame with the given application
      * protocol error code in the application error code field (for HTTP/3,
-     * RFC 9114 Section 8) and flushes it to the network. Must be called on
-     * the QUIC poll thread while the connection SSL is still alive.
+     * RFC 9114 Section 8). The frame is not flushed by this method: the caller
+     * (or the shutdown batch/teardown path) drives the engine tick that
+     * transmits it. Must be called on the QUIC poll thread while the connection
+     * SSL is still alive.
      *
      * @param conn             The connection to close
      * @param protocolErrorCode The application protocol error code to carry
@@ -6661,6 +6834,13 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      * rate the engine completes handshakes for the pending connections).
      */
     private static final int REJECT_BURST_LIMIT = 32;
+    /**
+     * Upper bound on pending handshakes refused during stop cleanup. The
+     * listener's queue is already bounded by the transport parameters; this
+     * caps the stop-time work and leaves anything beyond it to the listener
+     * free path.
+     */
+    private static final int SHUTDOWN_PENDING_REJECT_LIMIT = 4096;
 
     /**
      * Flush ticks used when draining >1 rejection in one iteration. All
@@ -6693,8 +6873,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      * iterations for the remainder.
      *
      * @param maxPending Maximum connections to accept-and-reject in this call
+     *
+     * @return The number of pending handshakes consumed and rejected
      */
-    private void rejectIncomingConnections(int maxPending) {
+    private int rejectIncomingConnections(int maxPending) {
         java.util.List<MemorySegment> rejected = null;
         int drained = 0;
         try {
@@ -6717,7 +6899,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 drained++;
             }
             if (rejected == null) {
-                return;
+                return drained;
             }
             // Transmit every queued frame: one tick per channel of the batched
             // connections (the engine ticks everything at once), with a spare
@@ -6739,6 +6921,52 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                     }
                 }
             }
+        }
+        return drained;
+    }
+
+
+    /**
+     * Refuses queued handshakes still held by the listener during endpoint
+     * stop. OpenSSL owns a listener-side pending-connection queue that is not
+     * part of the Java connection map; freeing the listener would discard
+     * those channels without sending a CONNECTION_CLOSE. Drain a bounded
+     * batch first while the engine is still alive so the peers learn the
+     * server refused them instead of waiting for their handshake timeout.
+     * <p>
+     * Called after the poll loop has stopped, when this thread is the only
+     * native caller. The listener queue is consumed directly and the engine
+     * is ticked only to flush the queued refusal frames, so this does not
+     * create new endpoint connections.
+     */
+    private void refusePendingHandshakesForShutdown() {
+        if (listener == null || listener.equals(MemorySegment.NULL)) {
+            return;
+        }
+        boolean previousPaused = paused;
+        paused = true;
+        try {
+            long deadline = System.currentTimeMillis() + GRACEFUL_SHUTDOWN_DRAIN_MS;
+            int rejected = 0;
+            while (rejected < SHUTDOWN_PENDING_REJECT_LIMIT &&
+                    System.currentTimeMillis() < deadline) {
+                int drained = rejectIncomingConnections(REJECT_BURST_LIMIT);
+                if (drained == 0) {
+                    break;
+                }
+                rejected += drained;
+            }
+            if (log.isDebugEnabled() && rejected > 0) {
+                log.debug("Refused " + rejected +
+                        " pending handshake(s) during endpoint shutdown");
+            }
+        } catch (Throwable t) {
+            ExceptionUtils.handleThrowable(t);
+            if (log.isDebugEnabled()) {
+                log.debug("Error refusing pending handshakes during shutdown", t);
+            }
+        } finally {
+            paused = previousPaused;
         }
     }
 
@@ -7461,6 +7689,19 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             }
         }
         if (!conn.isFreed() && !teardownStarted) {
+            // The setup failure was caused by the server, not by a peer close:
+            // queue and flush a best-effort refusal before the native SSL is
+            // freed, so a client whose handshake was in flight does not have
+            // to wait for its handshake timeout.
+            try {
+                sendConnectionCloseWithError(conn, getConnectionRejectErrorCode());
+                flushConnectionClose(conn);
+            } catch (Throwable t) {
+                ExceptionUtils.handleThrowable(t);
+                if (log.isDebugEnabled()) {
+                    log.debug("Error sending setup-abort CONNECTION_CLOSE", t);
+                }
+            }
             try {
                 teardownConnection(conn, null);
             } catch (Throwable t) {
@@ -7525,7 +7766,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
     private void applyTransportStreamLimits(QuicConnectionWrapper conn,
             QuicConnectionManager connManager) {
         if (conn == null || conn.isClosed() || conn.isFreed() ||
-                conn.hasConnectionFreeFailure() ||
+                conn.isClosing() || conn.hasConnectionFreeFailure() ||
                 conn.isStreamLimitsReconciled()) {
             return;
         }
@@ -7626,7 +7867,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      */
     private void reconcileTransportStreamLimitsIfNeeded(QuicConnectionWrapper conn) {
         if (conn == null || conn.isClosed() || conn.isFreed() ||
-                conn.hasConnectionFreeFailure() ||
+                conn.isClosing() || conn.hasConnectionFreeFailure() ||
                 conn.isStreamLimitsReconciled() ||
                 conn.getNegotiatedProtocol() == null) {
             return;
@@ -7656,10 +7897,12 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      */
     private void createServerUniStreams(QuicPollItem connItem, QuicConnectionWrapper conn) throws Exception {
         QuicConnectionManager connManager = conn.getQuicConnectionManager();
-        if (connManager == null || conn.isClosed() || conn.isFreed()) {
+        if (connManager == null || conn.isClosed() || conn.isFreed() ||
+                conn.isClosing()) {
             // The connection has no protocol manager or is already gone: the
             // streams would have nothing protocol-valid to write, or must not
-            // be created on freed native state.
+            // be created on freed native state or after a connection close
+            // has been initiated.
             return;
         }
 
@@ -8322,10 +8565,15 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                     // executor: a re-submitted execution that observes the
                     // flag clear can no longer dispatch the same event again.
                     delivered = true;
-                    dispatchToExecutor(wrapper, stream, event, true);
-                    // Release the scheduling reference; the executor dispatch
-                    // carries its own until its processor finishes.
-                    releaseHandlerRef();
+                    try {
+                        dispatchToExecutor(wrapper, stream, event, true);
+                    } finally {
+                        // Release the scheduling reference even if the
+                        // executor facade throws an Error: the dispatch
+                        // reference/release is owned by dispatchToExecutor(),
+                        // but the scheduling reference must never leak.
+                        releaseHandlerRef();
+                    }
                     return;
                 }
                 if (System.nanoTime() - deadline < 0) {
@@ -8545,7 +8793,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      * @param conn The QUIC connection
      */
     private void requestServerUniStreamEvent(QuicConnectionWrapper conn) {
-        if (!isConnectionLive(conn)) {
+        if (!isConnectionLive(conn) || conn.isClosing()) {
             return;
         }
         QuicPollItem connItem = conn.getPollItem();
@@ -8963,6 +9211,9 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      */
     private void readBidiStreamImmediately(MemorySegment streamSsl, long streamId, QuicConnectionWrapper conn)
             throws IOException {
+        if (conn.isClosing()) {
+            return;
+        }
         QuicStreamWrapper stream = locateImmediatelyReadableStream(streamId, conn);
         if (stream == null) {
             return;
@@ -9064,12 +9315,13 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         int uniAccepted = 0;
         int bidiAccepted = 0;
         for (int attempt = 0; attempt < MAX_ACCEPT_PER_EVENT; attempt++) {
-            if (!isConnectionLive(conn)) {
+            if (!isConnectionLive(conn) || conn.isClosing()) {
                 // Inline protocol processing of a stream accepted in an
                 // earlier iteration (readUnidirectionalStreamImmediately ->
                 // processUniStreamData -> failConnection) tore the connection
-                // down: its SSL is freed (or the free is deferred) and every
-                // further native call below would run on freed memory.
+                // down, or the connection has entered its close state: its SSL
+                // is freed (or the free is deferred) and no new application
+                // stream may be accepted.
                 break;
             }
             QuicDiagnostics.clearErrorQueue();
@@ -9176,10 +9428,13 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      * heap segment cannot be handed over across the call. The buffer's
      * position is never consumed - callers anchor and advance it themselves.
      * <p>
-     * Must be called on the poll thread with a live stream SSL object. A
-     * caller hopped onto the poll thread must stay blocked while the call
-     * runs (as {@code callOnPollThread} does), so a zero-copy handover cannot
-     * see the buffer's content change underneath it.
+     * Must be called on the poll thread with a live stream SSL object, or on
+     * the stop thread once the poll loop has stopped (the shutdown drain calls
+     * it through {@code flushPendingProtocolData()}); the caller must be the
+     * single permitted native caller. A caller hopped onto the poll thread
+     * must stay blocked while the call runs (as {@code callOnPollThread} does),
+     * so a zero-copy handover cannot see the buffer's content change underneath
+     * it.
      *
      * @param streamSsl The stream SSL to write to
      * @param data      The bytes to write; position untouched by this method
@@ -9440,7 +9695,9 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      * Emits an attacker-influenced warning at most once per
      * {@link #SECURITY_WARNING_LOG_INTERVAL_MS} per message key. The first
      * occurrence is reported immediately; suppressed occurrences are available
-     * at debug level. Poll-thread only.
+     * at debug level. Normally called on the poll thread; the stop-time
+     * shutdown drain may call it on the stop thread after the poll loop has
+     * stopped, which is why the per-key map is concurrent.
      *
      * @param messageKey The {@code LocalStrings} message key
      * @param cause      The cause to log, or {@code null} for a message-only log
@@ -9472,6 +9729,16 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             int streamType, QuicConnectionWrapper conn) throws IOException {
         if (log.isDebugEnabled()) {
             log.debug("Stream accepted: id=" + streamId + " type=" + streamType);
+        }
+
+        if (conn.isClosing()) {
+            // A close has been initiated between the accept and this call (for
+            // example an inline protocol callback). Do not create wrappers,
+            // poll items or read buffers for a stream that belongs to a
+            // closing connection; it must be released before the connection
+            // SSL can be freed (SSL_new_stream(3)).
+            freeUnregisteredStreamSsl(streamSsl, conn);
+            return;
         }
 
         QuicConnectionManager connManager = null;
@@ -9522,7 +9789,9 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                     ByteBuffer.allocate(initialReadBufferSize));
 
             // Reference: stream monitors ER | EW base events only.
-            // R and W are managed separately via pe_resume_read/pe_pause_write.
+            // R and W are managed separately by the socket wrapper's
+            // registerReadInterest()/registerWriteInterest() and the poll
+            // item's setWantEvents(), not by quiche-style pe_* callbacks.
             long events = QuicPoll.SSL_POLL_EVENT_ER |
                       QuicPoll.SSL_POLL_EVENT_EW;
             QuicPollItem streamItem = new QuicPollItem(streamSsl, events, stream,
@@ -9806,6 +10075,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         if (!isStreamLive(stream)) {
             return;
         }
+        QuicConnectionWrapper conn = stream.getConnection();
+        if (conn != null && conn.isClosing()) {
+            return;
+        }
         ByteBuffer readBuf = stream.getReadBuffer();
         if (readBuf == null) {
             return;
@@ -9831,7 +10104,6 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             }
         }
 
-        QuicConnectionWrapper conn = stream.getConnection();
         if (readBuf.position() > 0 && conn != null) {
             // Process the data (new and/or retained) for unidirectional-stream
             // processing: flips/compacts the buffer, runs the protocol, then
@@ -9942,6 +10214,11 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      */
     private void processUniStreamData(QuicStreamWrapper stream,
             QuicConnectionWrapper conn, QuicConnectionManager connManager) {
+        if (conn.isClosing()) {
+            // A connection-level close has been initiated; do not feed
+            // further client unidirectional data to the protocol.
+            return;
+        }
         ByteBuffer readBuf = stream.getReadBuffer();
         // A client uni stream starts with a small buffer while its type is
         // unknown. Once identified as a control/QPACK stream it needs the
@@ -10645,8 +10922,18 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         // SETTINGS arrived are served by their R event; clients that never
         // send a control stream at all (non-conformant, but observed in the
         // wild) still get responses.
-
-        dispatchToExecutor(wrapper, stream, event, prefetchClaimed);
+        if (event == SocketEvent.OPEN_READ && !prefetchClaimed &&
+                !wrapper.hasReadWaiter()) {
+            // The prefetch claim was lost to a running handler, so the direct
+            // dispatch below would silently drop the OPEN_READ edge (R was
+            // stripped above and the claim owner only re-arms interest on
+            // some exit paths). Park the delivery in the claim-retry
+            // machinery so the async listener receives it after the claim is
+            // released instead of waiting for an unrelated network event.
+            scheduleStreamDispatch(wrapper, stream, SocketEvent.OPEN_READ);
+        } else {
+            dispatchToExecutor(wrapper, stream, event, prefetchClaimed);
+        }
     }
 
 
@@ -10839,8 +11126,18 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             // The active-handler reference above is now held by a queued task.
             // The task and the stop path race on the queued record's claim:
             // only a task that never starts is balanced by the stop path.
-            QuicConnectionWrapper.QueuedDispatch queuedDispatch =
-                    conn.incrQueuedDispatch(stream);
+            QuicConnectionWrapper.QueuedDispatch queuedDispatch;
+            try {
+                queuedDispatch = conn.incrQueuedDispatch(stream);
+            } catch (Error e) {
+                // The queued record could not be created. Release the claim
+                // and active-handler reference taken above before propagating
+                // the Error; no task exists that could own them.
+                stream.clearProcessing();
+                wakeClaimWaiters(stream, conn);
+                finishStreamDispatch(stream, conn, true);
+                throw e;
+            }
             Runnable queued = () -> {
                 if (!queuedDispatch.tryClaim()) {
                     // The stop path claimed the record first and already
@@ -10886,6 +11183,20 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                             "Executor rejected the dispatch for stream " +
                                     Long.valueOf(stream.getStreamId()));
                 }
+            } catch (Error e) {
+                // An executor/facade Error means the normal dispatch
+                // accounting may not have run. Balance the claim and
+                // active-handler reference only when no task owned the queued
+                // record; a task that won its claim remains responsible for
+                // its own accounting. Rethrow the Error after releasing, so
+                // fatal binding handling still sees it.
+                if (queuedDispatch.tryClaim()) {
+                    conn.decrQueuedDispatch(queuedDispatch);
+                    stream.clearProcessing();
+                    wakeClaimWaiters(stream, conn);
+                    finishStreamDispatch(stream, conn, true);
+                }
+                throw e;
             }
         }
     }
@@ -11276,8 +11587,13 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      */
     private boolean sendStreamLimitNotification(QuicConnectionManager connManager,
             QuicConnectionManager.ConnectionState state) {
+        long previousGoawayId = state.getLastSentGoawayId();
         QuicConnectionWrapper conn = (QuicConnectionWrapper) state.getConnection();
         if (!queueStreamLimitNotification(connManager, state)) {
+            // queueStreamLimitNotification() restores its own captured
+            // identifier, but restore here as well so a failure before that
+            // capture cannot suppress the next notification.
+            state.setLastSentGoawayId(previousGoawayId);
             return false;
         }
         QuicStreamWrapper primaryStream = conn.getServerUniStream(0);
@@ -11288,12 +11604,15 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             // protocol is notified (a failed control stream is a connection
             // error for HTTP/3) and the stream is closed; the caller must not
             // mark the GOAWAY as sent.
+            state.setLastSentGoawayId(previousGoawayId);
             handleServerUniWriteResult(primaryStream, writeResult);
             return false;
         }
         if (log.isDebugEnabled()) {
-            log.debug("Stream limit notification sent, lastStreamId=" +
-                    state.getLastProcessedStreamId());
+            log.debug("Stream limit notification " +
+                    (writeResult == UniStreamWriteResult.RETRY ?
+                            "queued (retry pending)" : "sent") +
+                    ", lastStreamId=" + state.getLastProcessedStreamId());
         }
         return true;
     }
@@ -11312,6 +11631,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      */
     private boolean queueStreamLimitNotification(QuicConnectionManager connManager,
             QuicConnectionManager.ConnectionState state) {
+        long previousGoawayId = state.getLastSentGoawayId();
         try {
             QuicConnectionWrapper conn = (QuicConnectionWrapper) state.getConnection();
             QuicStreamWrapper primaryStream = conn.getServerUniStream(0);
@@ -11334,6 +11654,23 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             // already pending, preserving wire order).
             ByteBuffer existing = primaryStream.getWriteBuffer();
             if (existing != null && existing.hasRemaining()) {
+                if (existing.remaining() + data.length >
+                        MAX_CONTROL_STREAM_NOTIFICATION_BUFFER) {
+                    // The control stream is not draining (typically because
+                    // the peer did not grant server uni-stream flow control).
+                    // Drop this notification rather than growing the buffer
+                    // without bound. getStreamLimitFrame() already advanced
+                    // the recorded identifier, so restore it for a later
+                    // attempt.
+                    state.setLastSentGoawayId(previousGoawayId);
+                    if (log.isDebugEnabled()) {
+                        log.debug("Dropping stream limit notification on 0x" +
+                                Long.toHexString(conn.getSslAddress()) +
+                                ": control-stream buffer would exceed " +
+                                MAX_CONTROL_STREAM_NOTIFICATION_BUFFER + " bytes");
+                    }
+                    return false;
+                }
                 ByteBuffer combined = ByteBuffer.allocate(existing.remaining() + data.length);
                 combined.put(existing);
                 combined.put(data);
@@ -11344,6 +11681,9 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             }
             return true;
         } catch (Throwable t) {
+            // A failure after getStreamLimitFrame() must not leave the
+            // identifier recorded as sent.
+            state.setLastSentGoawayId(previousGoawayId);
             ExceptionUtils.handleThrowable(t);
             if (log.isDebugEnabled()) {
                 log.debug("Error queuing stream limit notification", t);

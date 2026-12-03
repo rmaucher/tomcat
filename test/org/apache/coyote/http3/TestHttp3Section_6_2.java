@@ -39,6 +39,53 @@ public class TestHttp3Section_6_2 extends Http3TestBase {
 
 
     @Test
+    public void testControlStreamFrameClassification() {
+        // PUSH_PROMISE is a request-stream frame sent by servers
+        // (RFC 9114 Section 7.2.5), not a control-stream frame. A client
+        // sending it is still rejected on a client request stream.
+        Assert.assertTrue("SETTINGS is confined to the control stream",
+                Constants.isControlStreamOnlyFrame(Constants.H3_SETTINGS));
+        Assert.assertTrue("PRIORITY_UPDATE is confined to the client control stream",
+                Constants.isControlStreamOnlyFrame(
+                        Constants.H3_PRIORITY_UPDATE_REQUEST));
+        Assert.assertFalse("PUSH_PROMISE is not confined to the control stream",
+                Constants.isControlStreamOnlyFrame(
+                        Constants.H3_PUSH_PROMISE));
+
+        Assert.assertTrue("A client must not send PUSH_PROMISE on a request stream",
+                Constants.isForbiddenOnRequestStream(
+                        Constants.H3_PUSH_PROMISE));
+        Assert.assertTrue("SETTINGS is invalid on a request stream",
+                Constants.isForbiddenOnRequestStream(Constants.H3_SETTINGS));
+        Assert.assertTrue("An HTTP/2 reserved frame is invalid on a request stream",
+                Constants.isForbiddenOnRequestStream(0x02));
+        Assert.assertFalse("DATA is valid on a request stream",
+                Constants.isForbiddenOnRequestStream(Constants.H3_DATA));
+        Assert.assertFalse("HEADERS is valid on a request stream",
+                Constants.isForbiddenOnRequestStream(Constants.H3_HEADERS));
+        Assert.assertFalse("An unknown frame is not rejected here",
+                Constants.isForbiddenOnRequestStream(0x0a));
+
+        Assert.assertTrue("PUSH_PROMISE is invalid on the client control stream",
+                Constants.isForbiddenOnClientControlStream(
+                        Constants.H3_PUSH_PROMISE));
+        Assert.assertTrue("DATA is invalid on the client control stream",
+                Constants.isForbiddenOnClientControlStream(Constants.H3_DATA));
+        Assert.assertTrue("HEADERS is invalid on the client control stream",
+                Constants.isForbiddenOnClientControlStream(
+                        Constants.H3_HEADERS));
+        Assert.assertFalse("SETTINGS is valid on the client control stream",
+                Constants.isForbiddenOnClientControlStream(
+                        Constants.H3_SETTINGS));
+        Assert.assertTrue("SETTINGS is handled on the client control stream",
+                Constants.isKnownClientControlFrame(Constants.H3_SETTINGS));
+        Assert.assertFalse("PUSH_PROMISE is not handled as a client control frame",
+                Constants.isKnownClientControlFrame(
+                        Constants.H3_PUSH_PROMISE));
+    }
+
+
+    @Test
     public void testServerSettings() throws Exception {
         startHttp3Server();
 

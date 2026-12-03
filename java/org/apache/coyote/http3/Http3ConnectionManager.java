@@ -174,6 +174,12 @@ public class Http3ConnectionManager implements QuicConnectionManager {
     private final boolean settingsH2CompatibleIdentity;
 
 
+    /**
+     * Creates the per-connection manager for the given HTTP/3 protocol
+     * handler, snapshotting the current settings values for this connection.
+     *
+     * @param protocol The HTTP/3 protocol handler for this connection
+     */
     public Http3ConnectionManager(AbstractHttp3Protocol protocol) {
         this.protocol = protocol;
         this.settingsQpackMaxTableCapacity =
@@ -632,7 +638,7 @@ public class Http3ConnectionManager implements QuicConnectionManager {
         ByteBuffer settingsPayload = encodeServerSettings();
         int settingsLen = settingsPayload.remaining();
 
-        // Debug: log payload bytes
+        // Trace: log payload bytes
         if (log.isTraceEnabled()) {
             StringBuilder sb = new StringBuilder("SETTINGS payload (");
             sb.append(settingsLen).append(" bytes): ");
@@ -819,7 +825,7 @@ public class Http3ConnectionManager implements QuicConnectionManager {
             }
 
             if (Constants.isHttp2ReservedFrame(frameType) ||
-                    isForbiddenOnClientControlStream(frameType)) {
+                    Constants.isForbiddenOnClientControlStream(frameType)) {
                 // HTTP/2 frame types reserved by HTTP/3 (0x02, 0x06, 0x08,
                 // 0x09) have no meaning here, and DATA, HEADERS and
                 // PUSH_PROMISE carry request/push-stream semantics a client
@@ -858,7 +864,7 @@ public class Http3ConnectionManager implements QuicConnectionManager {
                         Http3Error.H3_FRAME_UNEXPECTED);
             }
 
-            if (!isKnownClientControlFrame(frameType)) {
+            if (!Constants.isKnownClientControlFrame(frameType)) {
                 // Unknown frame type on the control stream: skip the
                 // payload. Per RFC 9114 Section 9, unknown values in
                 // extensible protocol elements (including frame types)
@@ -900,12 +906,12 @@ public class Http3ConnectionManager implements QuicConnectionManager {
                 if (log.isDebugEnabled()) {
                     log.debug(sm.getString(
                             "http3ConnectionManager.pushIdFrameMalformed",
-                            Long.valueOf(frameType), Long.valueOf(frameLength)));
+                            Long.toHexString(frameType), Long.valueOf(frameLength)));
                 }
                 throw new Http3Exception(
                         sm.getString(
                                 "http3ConnectionManager.pushIdFrameMalformed",
-                                Long.valueOf(frameType), Long.valueOf(frameLength)),
+                                Long.toHexString(frameType), Long.valueOf(frameLength)),
                         Http3Error.H3_FRAME_ERROR);
             }
 
@@ -1031,40 +1037,6 @@ public class Http3ConnectionManager implements QuicConnectionManager {
 
 
     /*
-     * Whether the frame type is one this server parses on the client
-     * control stream (as opposed to an unknown value that must be ignored,
-     * RFC 9114 Section 9). The HTTP/2 reserved types and the frames
-     * classified by isForbiddenOnClientControlStream() are deliberately not
-     * part of this set: they are rejected before this check is reached.
-     */
-    private static boolean isKnownClientControlFrame(long frameType) {
-        return frameType == Constants.H3_SETTINGS ||
-                frameType == Constants.H3_CANCEL_PUSH ||
-                frameType == Constants.H3_GOAWAY ||
-                frameType == Constants.H3_MAX_PUSH_ID ||
-                frameType == Constants.H3_PRIORITY_UPDATE_REQUEST ||
-                frameType == Constants.H3_PRIORITY_UPDATE_PUSH;
-    }
-
-
-    /*
-     * Whether the frame type is a defined HTTP/3 frame whose receipt on
-     * the client control stream MUST be treated as a connection error of
-     * type H3_FRAME_UNEXPECTED rather than ignored as an unknown value:
-     * DATA and HEADERS belong to request (or push) streams (RFC 9114
-     * Sections 7.2.1 and 7.2.2) and PUSH_PROMISE is never sent by a client
-     * (Section 7.2.5). These types do not appear in
-     * Constants.isHttp2ReservedFrame() because they overlap with defined
-     * HTTP/3 frames; nothing there re-adds the control-stream rejection.
-     */
-    private static boolean isForbiddenOnClientControlStream(long frameType) {
-        return frameType == Constants.H3_DATA ||
-                frameType == Constants.H3_HEADERS ||
-                frameType == Constants.H3_PUSH_PROMISE;
-    }
-
-
-    /*
      * Reads the single QUIC variable-length integer (the Push ID) that makes
      * up the payload of the GOAWAY, MAX_PUSH_ID and CANCEL_PUSH frames
      * (RFC 9114 Sections 7.2.3, 7.2.6 and 7.2.7) and advances the buffer
@@ -1080,11 +1052,11 @@ public class Http3ConnectionManager implements QuicConnectionManager {
         if (id < 0 || data.position() != payloadStart + frameLength) {
             if (log.isDebugEnabled()) {
                 log.debug(sm.getString("http3ConnectionManager.pushIdFrameMalformed",
-                        Long.valueOf(frameType), Long.valueOf(frameLength)));
+                        Long.toHexString(frameType), Long.valueOf(frameLength)));
             }
             throw new Http3Exception(
                     sm.getString("http3ConnectionManager.pushIdFrameMalformed",
-                            Long.valueOf(frameType), Long.valueOf(frameLength)),
+                            Long.toHexString(frameType), Long.valueOf(frameLength)),
                     Http3Error.H3_FRAME_ERROR);
         }
         return id;
@@ -2230,36 +2202,75 @@ public class Http3ConnectionManager implements QuicConnectionManager {
         }
 
 
+        /**
+         * Returns whether the client's control stream has been identified.
+         *
+         * @return {@code true} if the client control stream is open
+         */
         public boolean isClientControlStreamOpen() {
             return clientControlStreamId >= 0;
         }
 
 
+        /**
+         * Records the stream ID of the client's control stream.
+         *
+         * @param streamId The client control stream ID
+         */
         public void setClientControlStreamId(long streamId) {
             this.clientControlStreamId = streamId;
         }
 
 
+        /**
+         * Returns whether the client's QPACK encoder stream has been
+         * identified.
+         *
+         * @return {@code true} if the client QPACK encoder stream is open
+         */
         public boolean isClientQpackEncoderStreamOpen() {
             return clientQpackEncoderStreamId >= 0;
         }
 
 
+        /**
+         * Records the stream ID of the client's QPACK encoder stream.
+         *
+         * @param streamId The client QPACK encoder stream ID
+         */
         public void setClientQpackEncoderStreamId(long streamId) {
             this.clientQpackEncoderStreamId = streamId;
         }
 
 
+        /**
+         * Returns whether the client's QPACK decoder stream has been
+         * identified.
+         *
+         * @return {@code true} if the client QPACK decoder stream is open
+         */
         public boolean isClientQpackDecoderStreamOpen() {
             return clientQpackDecoderStreamId >= 0;
         }
 
 
+        /**
+         * Records the stream ID of the client's QPACK decoder stream.
+         *
+         * @param streamId The client QPACK decoder stream ID
+         */
         public void setClientQpackDecoderStreamId(long streamId) {
             this.clientQpackDecoderStreamId = streamId;
         }
 
 
+        /**
+         * Records a client unidirectional stream whose type is unknown and
+         * whose remaining data is being read and discarded (RFC 9114
+         * Section 9).
+         *
+         * @param streamId The discarded client unidirectional stream ID
+         */
         public void markUniStreamDiscarded(long streamId) {
             discardedUniStreamIds.add(streamId);
         }
@@ -2352,6 +2363,14 @@ public class Http3ConnectionManager implements QuicConnectionManager {
         }
 
 
+        /**
+         * Returns whether the given unidirectional stream is currently being
+         * read and discarded because its stream type is unknown.
+         *
+         * @param streamId The identifier of the unidirectional stream
+         *
+         * @return {@code true} if the stream is being discarded
+         */
         public boolean isUniStreamDiscarded(long streamId) {
             return discardedUniStreamIds.contains(streamId);
         }
@@ -2435,11 +2454,23 @@ public class Http3ConnectionManager implements QuicConnectionManager {
         }
 
 
+        /**
+         * Returns the largest MAX_PUSH_ID value received from the client, or
+         * {@code -1} if no MAX_PUSH_ID frame has been received (RFC 9114
+         * Section 7.2.7).
+         *
+         * @return The maximum push ID, or {@code -1} if none was received
+         */
         public long getMaxPushId() {
             return maxPushId;
         }
 
 
+        /**
+         * Records the largest MAX_PUSH_ID value received from the client.
+         *
+         * @param maxPushId The maximum push ID
+         */
         public void setMaxPushId(long maxPushId) {
             this.maxPushId = maxPushId;
         }
@@ -2457,16 +2488,35 @@ public class Http3ConnectionManager implements QuicConnectionManager {
         }
 
 
+        /**
+         * Records the peer's advertised SETTINGS_MAX_FIELD_SECTION_SIZE
+         * (RFC 9114 Section 4.2.2). A negative value means "unlimited".
+         *
+         * @param peerMaxFieldSectionSize The peer's maximum field section
+         *                                size
+         */
         public void setPeerMaxFieldSectionSize(long peerMaxFieldSectionSize) {
             this.peerMaxFieldSectionSize = peerMaxFieldSectionSize;
         }
 
 
+        /**
+         * Returns the most recent GOAWAY identifier received from the client
+         * (a Push ID, RFC 9114 Section 7.2.6), or {@code -1} if no GOAWAY has
+         * been received.
+         *
+         * @return The last received GOAWAY identifier, or {@code -1}
+         */
         public long getLastGoawayId() {
             return lastGoawayId;
         }
 
 
+        /**
+         * Records the most recent GOAWAY identifier received from the client.
+         *
+         * @param lastGoawayId The GOAWAY identifier
+         */
         public void setLastGoawayId(long lastGoawayId) {
             this.lastGoawayId = lastGoawayId;
         }

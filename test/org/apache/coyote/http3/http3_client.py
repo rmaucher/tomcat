@@ -67,9 +67,9 @@ Commands:
         [--trailer "Name: value"]... [--body <b64>] [--requests N]
         [--cancel-after BYTES] [--authority NAME] [--sni NAME]
         [--ca FILE] [--timeout SECS]
-        Perform HTTP/3 requests. With --cancel-after the request stream is
-        reset (H3_REQUEST_CANCELLED) once at least BYTES response body bytes
-        have been received and the partial response is reported.
+        Perform HTTP/3 requests. With --cancel-after the request is cancelled
+        with STOP_SENDING (H3_REQUEST_CANCELLED) once at least BYTES response
+        body bytes have been received and the partial response is reported.
 
     raw HOST PORT [--control <b64>] [--fin-control] [--no-control]
         [--no-qpack-streams] [--decoder <b64>]
@@ -126,6 +126,13 @@ DEFAULT_TIMEOUT = 20.0
 COMPLETED_GRACE = 0.5
 ERROR_GRACE = 1.5
 MAX_WAIT_GRACE = 2.0
+
+# After cancelling a request (--cancel-after), keep the connection open for a
+# bounded grace period before the client exits. Closing the QUIC connection
+# immediately after sending STOP_SENDING can race the server's handling of the
+# cancellation (including async-listener error delivery), which makes
+# cancellation observations flaky under load.
+CANCEL_GRACE = 1.5
 
 # HTTP/3 frame types (RFC 9114 Section 7.2, Table 2)
 H3_DATA = 0x00
@@ -251,9 +258,9 @@ class H3ClientProtocol(QuicConnectionProtocol):
         response stream is complete, or raises if the connection is
         terminated. header_blocks is the list of all HEADERS frames
         received on the stream (interim responses, final response,
-        trailers). When cancel_after is set the request stream is reset
-        with H3_REQUEST_CANCELLED (RFC 9114 Section 4.2) once at least
-        that many response body bytes have been received and the Future
+        trailers). When cancel_after is set the request is cancelled with
+        STOP_SENDING and H3_REQUEST_CANCELLED (RFC 9114 Section 4.2) once at
+        least that many response body bytes have been received and the Future
         resolves with the partial body.
         """
         stream_id = self._quic.get_next_available_stream_id()
@@ -336,8 +343,11 @@ class H3ClientProtocol(QuicConnectionProtocol):
                         not response["cancelled"] and
                         len(response["data"]) >= response["cancel_after"]):
                     response["cancelled"] = True
-                    # Client cancels the request (RFC 9114 Section 4.2).
-                    self._quic.reset_stream(h3_event.stream_id, 0x109)
+                    # Client cancels the request (RFC 9114 Section 4.2):
+                    # STOP_SENDING asks the server to stop sending the
+                    # response. The GET request stream carries no body, so
+                    # there is no request data to reset.
+                    self._quic.stop_stream(h3_event.stream_id, 0x109)
                     self.transmit()
                     self._complete(response)
                 if h3_event.stream_ended:
@@ -363,12 +373,13 @@ def _make_client_protocol(authority):
 
 async def h3_requests(host, port, path, method, extra_headers, body,
                       extra_trailers, count, timeout, sni, ca,
-                      cancel_after=None):
+                      cancel_after=None, max_stream_data=None):
     """
     Connect to host:port (QUIC/UDP), send HTTP/3 requests and return a
     list of (headers, trailers, body) plus protocol level error markers.
     """
-    configuration = make_configuration(host, port, None, sni, ca)
+    configuration = make_configuration(host, port, None, sni, ca,
+                                       max_stream_data)
 
     async with connect(host, port, configuration=configuration,
                        create_protocol=_make_client_protocol(
@@ -381,6 +392,12 @@ async def h3_requests(host, port, path, method, extra_headers, body,
                 asyncio.gather(*futures, return_exceptions=True), timeout)
         except asyncio.TimeoutError:
             raise TimeoutError(f"timed out after {timeout} seconds")
+        if cancel_after is not None:
+            # The request has been cancelled, but the server still has to
+            # process STOP_SENDING/RESET_STREAM and run its async error
+            # handling. Keep the connection open for a bounded grace period
+            # so closing it does not race that work.
+            await asyncio.sleep(CANCEL_GRACE)
         return results, client.stream_error, client.connection_error, \
             client._h3.received_settings
 
@@ -426,7 +443,8 @@ def cmd_get(args):
               asyncio.wait_for(h3_requests(
                   args.host, args.port, args.path, args.method, extra,
                   body, trailers or None, args.requests, args.timeout,
-                  args.sni, args.ca, args.cancel_after),
+                  args.sni, args.ca, args.cancel_after,
+                  args.max_stream_data),
               timeout=2 * args.timeout))
     except TimeoutError as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
@@ -1020,9 +1038,13 @@ def main():
                        help="number of concurrent requests")
     p_get.add_argument("--cancel-after", type=int, default=None,
                        metavar="BYTES",
-                       help="reset the request stream "
+                       help="cancel the request with STOP_SENDING "
                             "(H3_REQUEST_CANCELLED) once at least BYTES "
                             "response body bytes have been received")
+    p_get.add_argument("--max-stream-data", type=int, default=None,
+                       metavar="N",
+                       help="advertise N as the per-stream flow-control "
+                            "window (default: protocol default)")
     add_common(p_get)
 
     p_raw = sub.add_parser("raw",

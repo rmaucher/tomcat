@@ -44,6 +44,10 @@ public class QpackBlockedException extends QpackException {
     private static final StringManager sm =
             StringManager.getManager(QpackBlockedException.class);
 
+    /**
+     * Number of dynamic table inserts required before the blocked field
+     * section can be decoded.
+     */
     private final long requiredInsertCount;
 
 

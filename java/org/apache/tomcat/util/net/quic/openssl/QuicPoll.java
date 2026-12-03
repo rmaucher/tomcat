@@ -59,70 +59,174 @@ public final class QuicPoll {
         // Utility class - constants, layout and the SSL_poll() driver only.
     }
 
-    // BIO_POLL_DESCRIPTOR type constants
+    /**
+     * BIO_POLL_DESCRIPTOR type value for an SSL object.
+     */
     public static final int BIO_POLL_DESCRIPTOR_TYPE_SSL = 2;
 
-    // SSL_POLL_EVENT constants - values of the SSL_POLL_EVENT_* enum in
-    // OpenSSL's ssl.h (not exposed by the generated openssl_h bindings)
-    // Failure: SSL_poll() failed to poll the item. SSL_poll() sets it on the
-    // failing item and returns 0; items after the first failing item are not
-    // processed and therefore report no events (SSL_poll(3) still initialises
-    // all revents before returning). The endpoint must evict such items.
-    public static final long SSL_POLL_EVENT_F = 1L << 0;       // Failure (item could not be polled)
-    public static final long SSL_POLL_EVENT_EL = 1L << 1;      // Listener error
-    public static final long SSL_POLL_EVENT_EC = 1L << 2;      // Connection close
-    // Connection closed and drained (OpenSSL's "Exception on Conn Drained":
-    // the channel has reached the terminated state)
+    /*
+     * SSL_POLL_EVENT constants - values of the SSL_POLL_EVENT_* enum in
+     * OpenSSL's ssl.h (not exposed by the generated openssl_h bindings).
+     */
+    /**
+     * Failure: {@code SSL_poll()} failed to poll the item. {@code SSL_poll()}
+     * sets it on the failing item and returns 0; items after the first failing
+     * item are not processed and therefore report no events ({@code SSL_poll(3)}
+     * still initialises all revents before returning). The endpoint must evict
+     * such items.
+     */
+    public static final long SSL_POLL_EVENT_F = 1L << 0;
+    /**
+     * Listener error.
+     */
+    public static final long SSL_POLL_EVENT_EL = 1L << 1;
+    /**
+     * Connection close.
+     */
+    public static final long SSL_POLL_EVENT_EC = 1L << 2;
+    /**
+     * Connection closed and drained (OpenSSL's "Exception on Conn Drained":
+     * the channel has reached the terminated state).
+     */
     public static final long SSL_POLL_EVENT_ECD = 1L << 3;
-    public static final long SSL_POLL_EVENT_ER = 1L << 4;      // Stream read error
-    public static final long SSL_POLL_EVENT_EW = 1L << 5;      // Stream write error
-    public static final long SSL_POLL_EVENT_R = 1L << 6;       // Readable
-    public static final long SSL_POLL_EVENT_W = 1L << 7;       // Writable
-    public static final long SSL_POLL_EVENT_IC = 1L << 8;      // Incoming connection
-    public static final long SSL_POLL_EVENT_ISB = 1L << 9;     // Incoming bidirectional stream
-    public static final long SSL_POLL_EVENT_ISU = 1L << 10;    // Incoming unidirectional stream
-    public static final long SSL_POLL_EVENT_OSB = 1L << 11;    // Outgoing bidirectional stream
-    public static final long SSL_POLL_EVENT_OSU = 1L << 12;    // Outgoing unidirectional stream
+    /**
+     * Stream read error.
+     */
+    public static final long SSL_POLL_EVENT_ER = 1L << 4;
+    /**
+     * Stream write error.
+     */
+    public static final long SSL_POLL_EVENT_EW = 1L << 5;
+    /**
+     * Readable.
+     */
+    public static final long SSL_POLL_EVENT_R = 1L << 6;
+    /**
+     * Writable.
+     */
+    public static final long SSL_POLL_EVENT_W = 1L << 7;
+    /**
+     * Incoming connection.
+     */
+    public static final long SSL_POLL_EVENT_IC = 1L << 8;
+    /**
+     * Incoming bidirectional stream.
+     */
+    public static final long SSL_POLL_EVENT_ISB = 1L << 9;
+    /**
+     * Incoming unidirectional stream.
+     */
+    public static final long SSL_POLL_EVENT_ISU = 1L << 10;
+    /**
+     * Outgoing bidirectional stream.
+     */
+    public static final long SSL_POLL_EVENT_OSB = 1L << 11;
+    /**
+     * Outgoing unidirectional stream.
+     */
+    public static final long SSL_POLL_EVENT_OSU = 1L << 12;
 
-    // Composite event masks
-    // Flag: ssl.h SSL_POLL_FLAG_NO_HANDLE_EVENTS. SSL_poll() must not drive
-    // the QUIC engine itself (no tick); the endpoint ticks explicitly with
-    // SSL_handle_events() so ONE tick per loop iteration services the whole
-    // shared engine (all connections of the listener ticked per OpenSSL 4.x
-    // reactor model) instead of one full-engine tick per poll item.
+    /**
+     * Flag corresponding to OpenSSL's {@code SSL_POLL_FLAG_NO_HANDLE_EVENTS}.
+     * {@code SSL_poll()} must not drive the QUIC engine itself (no tick); the
+     * endpoint ticks explicitly with {@code SSL_handle_events()} so one tick
+     * per loop iteration services the whole shared engine (all connections of
+     * the listener ticked per the OpenSSL 4.x reactor model) instead of one
+     * full-engine tick per poll item.
+     */
     public static final long SSL_POLL_FLAG_NO_HANDLE_EVENTS = 1L << 0;
+    /**
+     * Composite mask for read-ready or stream read error.
+     */
     public static final long SSL_POLL_EVENT_RE = SSL_POLL_EVENT_R | SSL_POLL_EVENT_ER;
+    /**
+     * Composite mask for write-ready or stream write error.
+     */
     public static final long SSL_POLL_EVENT_WE = SSL_POLL_EVENT_W | SSL_POLL_EVENT_EW;
+    /**
+     * Composite mask for an incoming bidirectional or unidirectional stream.
+     */
     public static final long SSL_POLL_EVENT_IS = SSL_POLL_EVENT_ISB | SSL_POLL_EVENT_ISU;
+    /**
+     * Composite mask for an outgoing bidirectional or unidirectional stream.
+     */
     public static final long SSL_POLL_EVENT_OS = SSL_POLL_EVENT_OSB | SSL_POLL_EVENT_OSU;
+    /**
+     * Composite mask for listener, connection and stream errors, including
+     * connection close.
+     */
     public static final long SSL_POLL_EVENT_E =
             SSL_POLL_EVENT_EL | SSL_POLL_EVENT_EC | SSL_POLL_EVENT_ER | SSL_POLL_EVENT_EW;
 
-    // SSL_STREAM constants
+    /*
+     * SSL_STREAM constants.
+     */
+    /**
+     * Read stream type.
+     */
     public static final int SSL_STREAM_TYPE_READ = 1;
+    /**
+     * Write stream type.
+     */
     public static final int SSL_STREAM_TYPE_WRITE = 2;
+    /**
+     * Bidirectional stream type.
+     */
     public static final int SSL_STREAM_TYPE_BIDI = 3;
-
+    /**
+     * Unidirectional stream flag.
+     */
     public static final long SSL_STREAM_FLAG_UNI = 1L << 0;
 
-    // SSL_accept_stream() flags (different from SSL_new_stream() flags)
-    // OpenSSL ssl.h: SSL_ACCEPT_STREAM_UNI=2, SSL_ACCEPT_STREAM_BIDI=4.
-    // OpenSSL 3.5 defines only SSL_ACCEPT_STREAM_NO_BLOCK and its
-    // ossl_quic_accept_stream() ignores unknown flag bits, accepting the next
-    // pending stream of any direction. The directional flags were added in
-    // OpenSSL 3.6. Call sites must therefore route per-stream handling by the
-    // observed SSL_get_stream_type(), not by the flag they passed.
+    /*
+     * SSL_accept_stream() flags (different from SSL_new_stream() flags).
+     * OpenSSL ssl.h: SSL_ACCEPT_STREAM_UNI=2, SSL_ACCEPT_STREAM_BIDI=4.
+     */
+    /**
+     * {@code SSL_accept_stream()} flag for accepting unidirectional streams
+     * only (OpenSSL 3.6+). OpenSSL 3.5 defines only
+     * {@code SSL_ACCEPT_STREAM_NO_BLOCK} and its
+     * {@code ossl_quic_accept_stream()} ignores unknown flag bits, accepting
+     * the next pending stream of any direction. Call sites must therefore
+     * route per-stream handling by the observed {@code SSL_get_stream_type()},
+     * not by the flag they passed.
+     */
     public static final long SSL_ACCEPT_STREAM_UNI = 2L;
+    /**
+     * {@code SSL_accept_stream()} flag for accepting bidirectional streams
+     * only (OpenSSL 3.6+).
+     */
     public static final long SSL_ACCEPT_STREAM_BIDI = 4L;
 
-    // SSL_STREAM_STATE_* values from ssl.h; SSL_STREAM_STATE_NONE (0, the
-    // "not a stream" sentinel) is never reported through the read/write
-    // state getters and stays undefined.
+    /*
+     * SSL_STREAM_STATE_* values from ssl.h; SSL_STREAM_STATE_NONE (0, the
+     * "not a stream" sentinel) is never reported through the read/write state
+     * getters and stays undefined.
+     */
+    /**
+     * Stream state is OK. The {@code SSL_STREAM_STATE_NONE} (0) sentinel is
+     * never reported through the read/write state getters and stays undefined.
+     */
     public static final int SSL_STREAM_STATE_OK = 1;
+    /**
+     * Stream state is wrong for the requested direction.
+     */
     public static final int SSL_STREAM_STATE_WRONG_DIR = 2;
+    /**
+     * Stream state is finished (the FIN has been sent or received).
+     */
     public static final int SSL_STREAM_STATE_FINISHED = 3;
+    /**
+     * Stream was reset locally.
+     */
     public static final int SSL_STREAM_STATE_RESET_LOCAL = 4;
+    /**
+     * Stream was reset by the peer.
+     */
     public static final int SSL_STREAM_STATE_RESET_REMOTE = 5;
+    /**
+     * The connection the stream belongs to is closed.
+     */
     public static final int SSL_STREAM_STATE_CONN_CLOSED = 6;
 
     /**

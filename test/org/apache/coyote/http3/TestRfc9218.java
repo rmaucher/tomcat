@@ -348,6 +348,57 @@ public class TestRfc9218 extends Http3TestBase {
 
 
     @Test
+    public void testInvalidCombinedPriorityFieldLinesResetDefaults()
+            throws Exception {
+        // RFC 9110 Sections 5.2 and 5.3 combine repeated field lines into one
+        // comma-separated value, and RFC 9218 Section 4 defines that value as
+        // a Structured Fields Dictionary. If the combined value is invalid,
+        // parameters parsed from a prefix of it must not survive: the
+        // dictionary as a whole is rejected and the RFC defaults apply.
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        Http3Processor processor = new Http3Processor(protocol, null);
+        processor.setStreamId(0);
+
+        processor.emitHeader("priority", "u=5, i");
+        Assert.assertEquals("The first valid line must apply", 5,
+                processor.getUrgency());
+        Assert.assertTrue(processor.getIncremental());
+
+        // A trailing comma makes the combined value unparseable (the parser
+        // rejects the end-of-input marker in place of a dictionary member).
+        processor.emitHeader("priority", "");
+        Assert.assertEquals("An invalid combined value must reset the stale "
+                + "urgency to the RFC default", Priority.DEFAULT_URGENCY,
+                processor.getUrgency());
+        Assert.assertEquals("An invalid combined value must reset the stale "
+                + "incremental parameter to the RFC default",
+                Priority.DEFAULT_INCREMENTAL, processor.getIncremental());
+    }
+
+
+    @Test
+    public void testInvalidPriorityFieldDoesNotOverrideUpdate()
+            throws Exception {
+        // A newer PRIORITY_UPDATE wins over the request's older Priority
+        // header field (RFC 9218 Section 7). Resetting the parameters after
+        // an invalid combined header value must not clobber that update.
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        Http3Processor processor = new Http3Processor(protocol, null);
+        processor.setStreamId(0);
+        processor.setPriority(
+                Priority.parsePriority(new StringReader("u=6, i")));
+
+        processor.emitHeader("priority", "u=2, i");
+        processor.emitHeader("priority", "");
+
+        Assert.assertEquals("An invalid header value must not override a "
+                + "newer PRIORITY_UPDATE", 6, processor.getUrgency());
+        Assert.assertTrue("An invalid header value must not override a "
+                + "newer PRIORITY_UPDATE", processor.getIncremental());
+    }
+
+
+    @Test
     public void testEmptyPriorityUpdateAppliesDefaults() throws Exception {
         AbstractHttp3Protocol protocol = newHttp3Protocol();
         Http3ConnectionManager manager = new Http3ConnectionManager(protocol);

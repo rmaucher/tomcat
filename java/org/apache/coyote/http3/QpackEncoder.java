@@ -47,10 +47,24 @@ public class QpackEncoder {
 
 
     /**
+     * Default constructor.
+     */
+    public QpackEncoder() {
+        // Default constructor
+    }
+
+
+    /**
      * Encoding state.
      */
     public enum State {
+        /**
+         * The complete header block was encoded into the target buffer.
+         */
         COMPLETE,
+        /**
+         * The target buffer was too small and encoding can be resumed.
+         */
         UNDERFLOW
     }
 
@@ -161,42 +175,54 @@ public class QpackEncoder {
 
             boolean skip = false;
 
-            // Field names must be non-empty tokens (RFC 7230 Section 3.2,
+            // Field names must be non-empty tokens (RFC 9110 Section 5.6.2,
             // RFC 9114 Section 4.2); pseudo-header fields are identified by
-            // their leading ':' and are not tokens. Validate the original
-            // name before any case conversion: lower-casing first can fold a
-            // non-ASCII character into a different ASCII name (for example
-            // U+212A KELVIN SIGN becomes "k") and silently turn an invalid
-            // name into a valid one. Reject a name that cannot carry either
-            // form before looking at its first character (an empty name has
-            // none): the decode path (emitHeader) rejects such fields on
-            // receipt, and dropping the field here keeps a container-supplied
-            // invalid name (for example an empty-named trailer built straight
-            // from the servlet trailer map) from aborting the response
+            // their leading ':' and are not tokens, so the remainder after
+            // the colon must itself be a non-empty token. Validate the
+            // original name before any case conversion: lower-casing first
+            // can fold a non-ASCII character into a different ASCII name (for
+            // example U+212A KELVIN SIGN becomes "k") and silently turn an
+            // invalid name into a valid one. Reject a name that cannot carry
+            // either form before looking at its first character (an empty
+            // name has none): the decode path (emitHeader) rejects such
+            // fields on receipt, and dropping the field here keeps a
+            // container-supplied invalid name (for example an empty- or
+            // null-named header built straight from the internal MimeHeaders
+            // API or the servlet trailer map) from aborting the response
             // mid-flight.
-            boolean pseudo = !name.isEmpty() && name.charAt(0) == ':';
-            if (!pseudo && !HttpParser.isToken(name)) {
+            if (name == null) {
                 skip = true;
-                // The HTTP/2 response path logs a warning when it removes an
-                // invalid header. Match that visibility here rather than
-                // silently dropping an application-supplied field (which may
-                // be a security header such as CSP or HSTS). The invalid
-                // header is visited in both encoder passes, so warn only in
-                // the first pass to avoid a duplicate diagnostic.
                 if (firstPass) {
                     log.warn(sm.getString("qpackEncoder.invalidNameSkipped",
                             Http3Log.printable(name)));
                 }
             } else {
-                if (forceLowerCase) {
-                    name = toLowerCase(name);
-                }
-                if (firstPass) {
-                    if (!pseudo) {
-                        skip = true;
+                boolean pseudo = !name.isEmpty() && name.charAt(0) == ':';
+                boolean validName = pseudo
+                        ? name.length() > 1 && HttpParser.isToken(name.substring(1))
+                        : HttpParser.isToken(name);
+                if (!validName) {
+                    skip = true;
+                    // The HTTP/2 response path logs a warning when it removes
+                    // an invalid header. Match that visibility here rather
+                    // than silently dropping an application-supplied field
+                    // (which may be a security header such as CSP or HSTS).
+                    // The invalid header is visited in both encoder passes, so
+                    // warn only in the first pass to avoid a duplicate
+                    // diagnostic.
+                    if (firstPass) {
+                        log.warn(sm.getString("qpackEncoder.invalidNameSkipped",
+                                Http3Log.printable(name)));
                     }
                 } else {
-                    if (pseudo) {
+                    if (forceLowerCase) {
+                        name = toLowerCase(name);
+                    }
+                    if (firstPass) {
+                        if (!pseudo) {
+                            skip = true;
+                        }
+                    } else if (pseudo) {
                         skip = true;
                     }
                 }

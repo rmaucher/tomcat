@@ -25,6 +25,7 @@ import java.net.InetSocketAddress;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.util.concurrent.Callable;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
@@ -89,6 +90,16 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
      * write lock in HTTP/2's {@code Stream.StreamOutputBuffer}.
      */
     private final ReentrantLock writeLock = new ReentrantLock();
+
+    /**
+     * Serializes socket read-buffer access with {@link #doClose()}. The read
+     * paths use {@link SocketBufferHandler} methods (including the inherited
+     * {@code populateReadBuffer()}), so the field must not be cleared while a
+     * read is in progress; {@link #doClose()} takes this lock immediately
+     * before clearing it. Keeping this separate from {@link #writeLock} avoids
+     * blocking a reader behind a long blocking write.
+     */
+    private final ReentrantLock readLock = new ReentrantLock();
 
     /**
      * Number of trailing bytes of stream output held back so the stream FIN
@@ -177,8 +188,8 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
 
     /**
      * Returns the stream backing this wrapper iff its transport state is
-     * safe to touch: the stream is present, not freed, and the parent
-     * connection is neither closed nor freed. Callers translate a
+     * safe to touch: the stream is present, not freed, not deregistered, and
+     * the parent connection is neither closed nor freed. Callers translate a
      * {@code null} result into their own contract: read paths throw
      * {@code EOFException}, write paths throw {@code IOException}, and
      * best-effort paths ({@code concludeStream}, {@code resetStream},
@@ -188,7 +199,7 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
      */
     private Ngtcp2StreamWrapper liveStream() {
         Ngtcp2StreamWrapper stream = getSocket();
-        if (stream == null || stream.isFreed()) {
+        if (stream == null || stream.isFreed() || stream.isDeregistered()) {
             return null;
         }
         Ngtcp2ConnectionWrapper conn = stream.getConnection();
@@ -218,7 +229,11 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
      *
      * <p>The task must be a single fast operation (one native call) and
      * must never block: the poll thread is the only thread that drains the
-     * queue, so a blocking task would deadlock.</p>
+     * queue, so a blocking task would deadlock. The one deliberate carve-out
+     * is {@code concludeStream()}, whose task performs a bounded connection
+     * flush (up to the send-loop packet budget) so the concluding FIN reaches
+     * the wire before the loop can process a peer ACK that might collect the
+     * stream with the FIN still queued.</p>
      *
      * @param task The native operation to run on the poll thread
      * @return The task's result
@@ -296,6 +311,18 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
      */
     @Override
     public boolean awaitReadableData(long deadlineNanos) {
+        if (!endpoint.isEndpointRunning()) {
+            // The endpoint is shutting down and no longer signals waiters.
+            return false;
+        }
+        // A prefetch can race the failed read above: it may move data (and a
+        // terminal read state) into the wrapper before the caller registers
+        // its waiter and reads the wakeup sequence. Consume that local state
+        // first instead of parking for a native edge that has already been
+        // consumed.
+        if (hasLocalReadReady()) {
+            return true;
+        }
         long seq = readWakeups().get();
         Thread self = Thread.currentThread();
         Ngtcp2StreamWrapper stream = rearmStream();
@@ -311,7 +338,12 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
             // OPEN_READ is delivered when data arrives. awaitWritable() has
             // always done the equivalent.
             registerReadInterest();
-            if (System.nanoTime() >= deadlineNanos) {
+            if (hasLocalReadReady()) {
+                // Prefetched bytes or a terminal read state arrived between
+                // the failed read and the waiter registration.
+                return true;
+            }
+            if (!endpoint.isEndpointRunning() || System.nanoTime() >= deadlineNanos) {
                 return false;
             }
             if (endpoint.isPollThread()) {
@@ -340,6 +372,10 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
      * @return {@code true} to retry the write, {@code false} to give up
      */
     private boolean awaitWritable(long deadlineNanos) {
+        if (!endpoint.isEndpointRunning()) {
+            // The endpoint is shutting down and no longer signals waiters.
+            return false;
+        }
         long seq = writeWakeups().get();
         Thread self = Thread.currentThread();
         Ngtcp2StreamWrapper stream = rearmStream();
@@ -351,7 +387,7 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
         try {
             pumpConnectionEvents();
             registerWriteInterest();
-            if (System.nanoTime() >= deadlineNanos) {
+            if (!endpoint.isEndpointRunning() || System.nanoTime() >= deadlineNanos) {
                 return false;
             }
             if (endpoint.isPollThread()) {
@@ -377,21 +413,97 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
     }
 
 
+    /**
+     * Whether a read can make progress without waiting for a new native
+     * readable edge: bytes are already in the stream's prefetch buffer or the
+     * wrapper's read buffer, or the stream has moved to a terminal read state
+     * (the prefetch may have consumed the FIN/reset edge together with the
+     * data). The wrapper buffer probe uses {@code tryLock} because the poll
+     * thread calls this while an application reader may own the read lock;
+     * such a reader will drain the buffer itself, and blocking here could
+     * deadlock a poll-thread hop.
+     *
+     * @return {@code true} if a read can make progress immediately
+     */
+    boolean hasLocalReadReady() {
+        if (isClosed()) {
+            return true;
+        }
+        Ngtcp2StreamWrapper stream = getSocket();
+        if (stream == null) {
+            return false;
+        }
+        if (stream.isFreed() || stream.isDeregistered()) {
+            // The next read attempt reports the closed stream/EOF.
+            return true;
+        }
+        if (stream.getReadState() != QuicStream.ReadState.OK) {
+            // FINISHED/RESET_*/CONN_CLOSED: the next read reports EOF/error.
+            return true;
+        }
+        if (stream.hasBufferedReadData()) {
+            return true;
+        }
+        if (!readLock.tryLock()) {
+            return false;
+        }
+        try {
+            SocketBufferHandler handler = socketBufferHandler;
+            return handler != null && !handler.isReadBufferEmpty();
+        } finally {
+            readLock.unlock();
+        }
+    }
+
+
     // ------------------------------------- Read
 
     @Override
     public boolean isReadyForRead() throws IOException {
         checkNotClosed();
-        socketBufferHandler.configureReadBufferForRead();
-        if (socketBufferHandler.getReadBuffer().remaining() > 0) {
-            return true;
+        readLock.lock();
+        try {
+            checkNotClosed();
+            socketBufferHandler.configureReadBufferForRead();
+            if (socketBufferHandler.getReadBuffer().remaining() > 0) {
+                return true;
+            }
+            // A terminal read state is ready for the next read to report EOF
+            // or the reset/connection-closed error. Reporting false here would
+            // make a readiness-driven caller wait for an edge that will never
+            // arrive.
+            Ngtcp2StreamWrapper stream = getSocket();
+            if (stream != null) {
+                QuicStream.ReadState state = stream.getReadState();
+                if (state == QuicStream.ReadState.FINISHED ||
+                        state == QuicStream.ReadState.RESET_LOCAL ||
+                        state == QuicStream.ReadState.RESET_REMOTE ||
+                        state == QuicStream.ReadState.CONN_CLOSED) {
+                    return true;
+                }
+            }
+            // The probe itself may discover EOF (fillReadBuffer() returns -1
+            // and leaves the stream FINISHED). SocketWrapperBase.isReadyForRead()
+            // documents that true may be returned at the end of the input
+            // because the next read can report EOF immediately; returning false
+            // here would delay that read by one more readiness cycle. A zero
+            // result is a would-block, not EOF.
+            return fillReadBuffer() != 0;
+        } finally {
+            readLock.unlock();
         }
-        return fillReadBuffer() > 0;
     }
 
 
     @Override
     public int read(boolean block, byte[] b, int off, int len) throws IOException {
+        // A zero-length read is a no-op and must not fill or wait on the
+        // stream. The ByteBuffer overload has the same early return; without
+        // it a blocking zero-length read can consume data into the internal
+        // buffer and then wait for/return EOF instead of 0.
+        if (len == 0) {
+            return 0;
+        }
         // SocketWrapperBase contract: a blocking read waits for data. On a
         // would-block, wake the poll loop and retry, bounded. Each native
         // step runs on the poll thread (see onPollThread); the wait below
@@ -402,18 +514,24 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                 ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(blockingReadTimeoutMs())
                 : 0L;
         while (true) {
-            int nRead = populateReadBuffer(b, off, len);
-            if (nRead > 0) {
-                return nRead;
+            int nRead;
+            readLock.lock();
+            try {
+                checkNotClosed();
+                nRead = populateReadBuffer(b, off, len);
+                if (nRead == 0) {
+                    nRead = fillReadBuffer();
+                    if (nRead > 0) {
+                        socketBufferHandler.configureReadBufferForRead();
+                        nRead = Math.min(nRead, len);
+                        socketBufferHandler.getReadBuffer().get(b, off, nRead);
+                    }
+                }
+            } finally {
+                readLock.unlock();
             }
-            nRead = fillReadBuffer();
             if (nRead != 0) {
                 // Data (>0) or EOF (-1); either way this is the result.
-                if (nRead > 0) {
-                    socketBufferHandler.configureReadBufferForRead();
-                    nRead = Math.min(nRead, len);
-                    socketBufferHandler.getReadBuffer().get(b, off, nRead);
-                }
                 return nRead;
             }
             if (!block) {
@@ -441,26 +559,30 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                 ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(blockingReadTimeoutMs())
                 : 0L;
         while (true) {
-            int nRead = populateReadBuffer(to);
-            if (nRead > 0) {
-                return nRead;
-            }
-            int limit = socketBufferHandler.getReadBufferSize();
-            if (to.remaining() >= limit) {
-                // Direct path: read straight from the QUIC stream into the
-                // caller's buffer, up to its full remaining space.
-                nRead = fillReadBufferDirect(to);
-                if (nRead != 0) {
-                    return nRead;
-                }
-            } else {
-                nRead = fillReadBuffer();
-                if (nRead != 0) {
-                    if (nRead > 0) {
-                        nRead = populateReadBuffer(to);
+            int nRead;
+            readLock.lock();
+            try {
+                checkNotClosed();
+                nRead = populateReadBuffer(to);
+                if (nRead == 0) {
+                    int limit = socketBufferHandler.getReadBufferSize();
+                    if (to.remaining() >= limit) {
+                        // Direct path: read straight from the QUIC stream into
+                        // the caller's buffer, up to its full remaining space.
+                        nRead = fillReadBufferDirect(to);
+                    } else {
+                        nRead = fillReadBuffer();
+                        if (nRead > 0) {
+                            nRead = populateReadBuffer(to);
+                        }
                     }
-                    return nRead;
                 }
+            } finally {
+                readLock.unlock();
+            }
+            if (nRead != 0) {
+                // Data (>0) or EOF (-1); either way this is the result.
+                return nRead;
             }
             if (!block) {
                 return 0;
@@ -690,11 +812,42 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
     }
 
 
+    /**
+     * Aborts the read side of this QUIC stream with the given application
+     * error code by sending a {@code STOP_SENDING} frame via
+     * {@code ngtcp2_conn_stream_shutdown(READ, code)}. The native work runs
+     * on the poll thread through
+     * {@link Ngtcp2Endpoint#shutdownRead(Ngtcp2StreamWrapper, long)}. The
+     * write side and any queued response bytes are unaffected.
+     *
+     * @param errorCode The application protocol error code
+     *
+     * @return {@code true} if the read shutdown took effect
+     *
+     * @throws IOException If an I/O error occurs
+     */
     @Override
-    protected void writeBlocking(byte[] buf, int off, int len) throws IOException {
-        checkNotClosed();
+    public boolean shutdownRead(long errorCode) throws IOException {
+        Ngtcp2StreamWrapper stream = liveStream();
+        if (stream == null) {
+            return false;
+        }
         writeLock.lock();
         try {
+            Boolean done = onPollThread(
+                    () -> endpoint.shutdownRead(stream, errorCode));
+            return done != null && done;
+        } finally {
+            writeLock.unlock();
+        }
+    }
+
+
+    @Override
+    protected void writeBlocking(byte[] buf, int off, int len) throws IOException {
+        writeLock.lock();
+        try {
+            checkNotClosed();
             super.writeBlocking(buf, off, len);
         } finally {
             writeLock.unlock();
@@ -704,9 +857,9 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
 
     @Override
     protected void writeBlocking(ByteBuffer from) throws IOException {
-        checkNotClosed();
         writeLock.lock();
         try {
+            checkNotClosed();
             // With no staged output, forward the caller's buffer straight to
             // the ngtcp2 send queue instead of copying it through the socket
             // write buffer. HTTP/3 HEADERS frames and small bodies are the
@@ -727,9 +880,9 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
 
     @Override
     protected void writeNonBlocking(byte[] buf, int off, int len) throws IOException {
-        checkNotClosed();
         writeLock.lock();
         try {
+            checkNotClosed();
             super.writeNonBlocking(buf, off, len);
         } finally {
             writeLock.unlock();
@@ -739,9 +892,9 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
 
     @Override
     protected void writeNonBlocking(ByteBuffer from) throws IOException {
-        checkNotClosed();
         writeLock.lock();
         try {
+            checkNotClosed();
             super.writeNonBlocking(from);
         } finally {
             writeLock.unlock();
@@ -751,9 +904,9 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
 
     @Override
     protected void flushBlocking() throws IOException {
-        checkNotClosed();
         writeLock.lock();
         try {
+            checkNotClosed();
             super.flushBlocking();
             // super.flushBlocking() may just have created a new held-back
             // tail from the bytes it drained. Release it here as well: the
@@ -1079,10 +1232,21 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
         byte[] payload = fin ? java.util.Arrays.copyOfRange(data, off, off + len) : data;
         int payloadLen = fin ? payload.length : len;
         return onPollThread(() -> {
-            Ngtcp2ConnectionWrapper conn = stream.getConnection();
+            // Re-check liveness on the poll thread: the caller's liveStream()
+            // check may have happened before this hop was queued, and the
+            // connection/stream may have been closed or freed in the meantime.
+            // Never hand a freed connection pointer to the native calls below.
+            Ngtcp2StreamWrapper live = liveStream();
+            if (live == null) {
+                return WRITE_TERMINAL;
+            }
+            Ngtcp2ConnectionWrapper conn = live.getConnection();
+            if (conn == null) {
+                return WRITE_TERMINAL;
+            }
             MemorySegment connPtr = conn.getConn();
             long capacity = Ngtcp2Bindings.ngtcp2_conn_stream_capacity(connPtr,
-                    stream.getStreamId());
+                    live.getStreamId());
             if (Ngtcp2Bindings.isTerminalWriteCapacity(capacity)) {
                 // Any negative ngtcp2_conn_stream_capacity - ngtcp2 1.16
                 // returns StreamStopped (peer STOP_SENDING) or
@@ -1113,7 +1277,7 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
             }
             int toSend = (int) Math.min(capacity, payloadLen);
             long written = Ngtcp2Bindings.ngtcp2_conn_stream_send(connPtr,
-                    stream.getStreamId(), payload, fin ? 0 : off, toSend, fin);
+                    live.getStreamId(), payload, fin ? 0 : off, toSend, fin);
             if (written > 0) {
                 return (int) written;
             }
@@ -1357,10 +1521,13 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
         try {
             try {
                 Ngtcp2StreamWrapper stream = getSocket();
-                if (stream != null) {
+                if (stream != null && !stream.isFreed() &&
+                        !stream.isDeregistered()) {
                     // Remove the stream from the endpoint's bookkeeping. This
                     // must run on the poll thread: the poll loop must not be
                     // mid-sweep over the stream's state when it is removed.
+                    // A stream already retired by teardown/connection close
+                    // must not re-enter the address-keyed wrapper map.
                     if (!endpoint.isPollThread()) {
                         onPollThreadVoid(() -> endpoint.closeStreamByHandler(stream));
                     } else {
@@ -1368,6 +1535,13 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                     }
                 }
             } catch (Throwable t) {
+                Throwable fatal = endpoint.recordFatalBindingFailure("doClose", t);
+                if (fatal != null) {
+                    // A generated-binding failure means the native bindings
+                    // are broken; fail the generation instead of pretending
+                    // the close succeeded.
+                    throw (Error) fatal;
+                }
                 ExceptionUtils.handleThrowable(t);
                 if (isInterrupted(t)) {
                     // The calling request handler was interrupted - by the
@@ -1379,6 +1553,12 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                     if (log.isDebugEnabled()) {
                         log.debug(sm.getString("socketWrapper.quicCloseInterrupted"), t);
                     }
+                } else if (isShutdownRejection(t)) {
+                    // The endpoint poll thread/mailbox has stopped: the stop
+                    // path owns the stream cleanup, so this is expected noise.
+                    if (log.isDebugEnabled()) {
+                        log.debug(sm.getString("socketWrapper.quicCloseRejected"), t);
+                    }
                 } else {
                     // A close failure leaves native state behind; surface it
                     // unconditionally rather than hiding it behind a debug
@@ -1388,9 +1568,17 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
             } finally {
                 // Release point of the documented post-close contract: read
                 // paths guard on the null handler, write paths never touch it.
+                // Take the read lock so a read already using the handler
+                // finishes before the field is cleared; a later read observes
+                // null and reports the closed stream instead of an NPE.
                 finTail = null;
                 finTailPos = 0;
-                socketBufferHandler = null;
+                readLock.lock();
+                try {
+                    socketBufferHandler = null;
+                } finally {
+                    readLock.unlock();
+                }
             }
         } finally {
             writeLock.unlock();
@@ -1411,6 +1599,25 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
     private static boolean isInterrupted(Throwable t) {
         for (Throwable c = t; c != null; c = c.getCause()) {
             if (c instanceof InterruptedException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+
+    /**
+     * Whether the failure surface wraps a {@link RejectedExecutionException},
+     * i.e. the endpoint poll thread/mailbox has already stopped and the close
+     * hop was intentionally refused during shutdown.
+     *
+     * @param t The failure to inspect
+     *
+     * @return {@code true} if a rejection appears in the cause chain
+     */
+    private static boolean isShutdownRejection(Throwable t) {
+        for (Throwable c = t; c != null; c = c.getCause()) {
+            if (c instanceof RejectedExecutionException) {
                 return true;
             }
         }
@@ -1515,12 +1722,16 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                                 }
                                 int bytes = read(false, buffer);
                                 if (bytes < 0) {
-                                    // EOF: treating it as would-block (0) would
-                                    // re-run the operation or report no progress
-                                    // forever instead of completing at end of
-                                    // stream.
-                                    completion.failed(new EOFException(), this);
-                                    return;
+                                    // EOF: if earlier buffers already contributed
+                                    // bytes, complete the operation with that
+                                    // partial count (matching NioOperationState)
+                                    // and let the next read report EOF. Only a
+                                    // zero-byte operation fails with EOF here.
+                                    if (nBytes == 0) {
+                                        completion.failed(new EOFException(), this);
+                                        return;
+                                    }
+                                    break;
                                 }
                                 if (bytes > 0) {
                                     nBytes += bytes;
@@ -1557,7 +1768,14 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                             }
                         }
                     } catch (IOException ioe) {
-                        completion.failed(ioe, this);
+                        if (nBytes > 0) {
+                            // Keep the partial-progress contract: the caller
+                            // receives the bytes already placed in its buffers;
+                            // the next operation reports the I/O failure.
+                            completion.completed(Long.valueOf(nBytes), this);
+                        } else {
+                            completion.failed(ioe, this);
+                        }
                         return;
                     }
                 }

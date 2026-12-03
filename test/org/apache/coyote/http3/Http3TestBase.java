@@ -569,24 +569,28 @@ public abstract class Http3TestBase extends TomcatBaseTest {
 
 
     /**
-     * Send an HTTP/3 GET request to the server and cancel (reset) the
-     * request stream once at least the given number of response body bytes
-     * have been received. The client resets the stream with
-     * {@code H3_REQUEST_CANCELLED} (RFC 9114 Section 4.2), the equivalent
-     * of the HTTP/2 client cancelling a request stream with a CANCEL
-     * RST_STREAM frame.
+     * Send an HTTP/3 GET request to the server and cancel it once at least
+     * the given number of response body bytes have been received. The client
+     * sends {@code STOP_SENDING} with {@code H3_REQUEST_CANCELLED}
+     * (RFC 9114 Section 4.2), the equivalent of the HTTP/2 client cancelling
+     * a request stream with a CANCEL RST_STREAM frame.
      *
      * @param path
      *            The request path
      * @param cancelAfterBytes
      *            The number of response body bytes after which the request
-     *            stream is reset
+     *            is cancelled
      * @return The client output, which includes the partial response
      */
     protected ClientOutput getCancelled(String path, int cancelAfterBytes) {
         List<String> command = clientCommand("get", "127.0.0.1",
                 Integer.toString(port), path);
         command.add("--cancel-after");
+        command.add(Integer.toString(cancelAfterBytes));
+        // Keep the server's response writer parked at the advertised
+        // flow-control limit so the cancellation is delivered to a blocked
+        // write, rather than racing a writer that is between attempts.
+        command.add("--max-stream-data");
         command.add(Integer.toString(cancelAfterBytes));
         return runClient(command, CLIENT_TIMEOUT_SECONDS);
     }

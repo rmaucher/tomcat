@@ -203,16 +203,21 @@
       application-visible CONNECT tunnel available. RFC 9220 tunnels carry
       application data in ordinary HTTP/3 DATA frames; HTTP datagrams
       (RFC 9297) are a separate extension used by WebTransport and are not
-      required for a CONNECT tunnel. If not specified, this attribute is set
-      to <code>false</code>.</p>
+      required for a CONNECT tunnel. The setting is advertised in the
+      connection's SETTINGS frame once, so a runtime change applies to new
+      connections; existing connections keep the SETTINGS snapshot they
+      negotiated. If not specified, this attribute is set to
+      <code>false</code>.</p>
     </attribute>
 
     <attribute name="h2CompatibleIdentity" required="false">
       <p>A boolean value which controls whether Tomcat advertises the
       experimental, unregistered <code>H2_COMPATIBLE_IDENTITY</code> setting
       (identifier <code>0x22</code>). Peers that do not recognise the
-      setting ignore it. If not specified, this attribute is set to
-      <code>false</code>.</p>
+      setting ignore it. The setting is advertised in the connection's
+      SETTINGS frame once, so a runtime change applies to new connections;
+      existing connections keep the SETTINGS snapshot they negotiated. If not
+      specified, this attribute is set to <code>false</code>.</p>
     </attribute>
 
     <attribute name="idleTimeoutMs" required="false">
@@ -262,8 +267,10 @@
       values above 4473915 (the largest decoded field section that fits the
       16 MiB per-frame buffer after the QPACK wire overhead) are clamped to
       that effective limit for the local decoder, the advertisement and the
-      inbound frame preflight. If not specified, a default of
-      <code>16384</code> is used.</p>
+      inbound frame preflight. The value is advertised in the connection's
+      SETTINGS frame once, so a runtime change applies to new connections;
+      existing connections keep the field-section limit they negotiated. If
+      not specified, a default of <code>16384</code> is used.</p>
       <p>The limit is a <em>decoded</em> field-section size. The receiver's
       frame preflight and pending-payload buffer retain the corresponding
       <em>wire</em> bytes, bounded by
@@ -311,6 +318,20 @@
       connections keep the value they were created with.</p>
     </attribute>
 
+    <attribute name="maxSwallowSize" required="false">
+      <p>The maximum number of request-body bytes that this connector will
+      read and discard after the response has already been completed but
+      before the request stream is torn down. This is the HTTP/3 equivalent
+      of the HTTP/1.1 <code>maxSwallowSize</code> property and bounds the
+      after-response request-stream scan when the application answers before
+      consuming the request body. When the limit is exceeded, the connector
+      stops reading the request body and abandons the read side, requesting
+      <code>STOP_SENDING</code> with <code>H3_NO_ERROR</code> where the QUIC
+      transport supports it, instead of spending worker time on data that is
+      no longer needed. If not specified, the default of <code>2097152</code>
+      (2 MiB) is used. A value of less than zero disables the bound.</p>
+    </attribute>
+
     <attribute name="noCompressionEncodings" required="false">
       <p>A comma-separated list of content encodings that indicate
       already-compressed content. When the response already has a
@@ -340,7 +361,10 @@
       <code>SETTINGS_QPACK_BLOCKED_STREAMS</code>. A value of <code>0</code>
       disables stream blocking: field sections that reference entries not yet
       present in the dynamic table are then treated as a decompression
-      failure. If not specified, a default of <code>0</code> is used.</p>
+      failure. The value is advertised in the connection's SETTINGS frame
+      once, so a runtime change applies to new connections; existing
+      connections keep the blocked-stream limit they negotiated. If not
+      specified, a default of <code>0</code> is used.</p>
       <p>Each blocked request can wait up to
       <code>qpackBlockedStreamTimeoutMs</code> for an insert that never
       arrives. With a positive value and a large <code>maxThreads</code>
@@ -371,7 +395,10 @@
       via <code>SETTINGS_QPACK_MAX_TABLE_CAPACITY</code> and the local decoder
       is sized to match, as required for interoperability (RFC 9204
       Section 5). A value of <code>0</code> disables the dynamic table
-      entirely. If not specified, a default of <code>4096</code> is used.</p>
+      entirely. The capacity is advertised in the connection's SETTINGS frame
+      once, so a runtime change applies to new connections; existing
+      connections keep the dynamic-table capacity they negotiated. If not
+      specified, a default of <code>4096</code> is used.</p>
       <p>The dynamic table is per connection. Its ring array, entry objects
       and retained name/value strings all scale with this capacity, so the
       decoder can use several times the configured value in memory for each

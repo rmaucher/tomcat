@@ -28,10 +28,14 @@ import org.apache.tomcat.util.res.StringManager;
  * <p>
  * The decoder consumes encoder instructions from the encoder stream, decodes
  * field sections from request/response streams and maintains the dynamic
- * table. It does not write the decoder stream itself: the connection manager
- * queues and flushes the Section Acknowledgment, Stream Cancellation and
- * Insert Count Increment instructions on its behalf. Unlike HPACK, QPACK uses
- * out-of-band dynamic table management.
+ * table. It does not write the decoder stream itself. Section Acknowledgment
+ * and Stream Cancellation instructions are queued by the processor through
+ * the connection manager's {@code note*} methods when it acknowledges or
+ * abandons a field section. Insert Count Increment instructions are not
+ * requested by the decoder at all: the connection manager derives the
+ * increment from {@link #getTotalInserts()} in its decoder-stream flush. The
+ * manager writes and flushes all three instruction types. Unlike HPACK, QPACK
+ * uses out-of-band dynamic table management.
  */
 public class QpackDecoder {
 
@@ -44,6 +48,16 @@ public class QpackDecoder {
      * Receives decoded headers.
      */
     public interface HeaderEmitter {
+        /**
+         * Called once for each decoded field line, in field-section order.
+         *
+         * @param name  The decoded field name (ISO-8859-1 characters)
+         * @param value The decoded field value (ISO-8859-1 characters)
+         *
+         * @throws QpackException If the field section cannot be decoded
+         * @throws Http3Exception If the field line is outside the limits or
+         *         malformed at the HTTP message layer
+         */
         void emitHeader(String name, String value) throws QpackException, Http3Exception;
     }
 
@@ -644,6 +658,7 @@ public class QpackDecoder {
      * @param buffer The buffer containing the header block
      * @param emitter The callback invoked for each decoded header field
      * @throws QpackException If decoding fails
+     * @throws Http3Exception If a size/count limit is exceeded
      */
     public synchronized void decodeHeaderBlock(ByteBuffer buffer, HeaderEmitter emitter) throws QpackException, Http3Exception {
         decodeHeaderBlockInternal(buffer, emitter);
@@ -1007,15 +1022,38 @@ public class QpackDecoder {
     }
 
 
-    /*
-     * Synchronized: the limits are read by decodes running on other threads
+    /**
+     * Sets the instance-level maximum number of decoded field lines. This
+     * limit is used by the two-argument
+     * {@link #decodeHeaderBlock(ByteBuffer, HeaderEmitter)} overload; the
+     * four-argument overload applies its own per-call limit instead. A
+     * negative value disables the count limit.
+     * <p>
+     * Synchronized: the limit is read by decodes running on other threads
      * under this decoder's monitor.
+     *
+     * @param maxHeaderCount The maximum field-line count, or a negative value
+     *                       for no limit
      */
     public synchronized void setMaxHeaderCount(int maxHeaderCount) {
         this.maxHeaderCount = maxHeaderCount;
     }
 
 
+    /**
+     * Sets the instance-level maximum decoded field-section size in bytes,
+     * using the RFC 9114 Section 4.2.2 accounting (name and value byte
+     * lengths plus 32 bytes per field line). This limit is used by the
+     * two-argument {@link #decodeHeaderBlock(ByteBuffer, HeaderEmitter)}
+     * overload; the four-argument overload applies its own per-call limit
+     * instead. A negative value disables the size limit.
+     * <p>
+     * Synchronized: the limit is read by decodes running on other threads
+     * under this decoder's monitor.
+     *
+     * @param maxHeaderSize The maximum decoded field-section size in bytes,
+     *                      or a negative value for no limit
+     */
     public synchronized void setMaxHeaderSize(int maxHeaderSize) {
         this.maxHeaderSize = maxHeaderSize;
     }

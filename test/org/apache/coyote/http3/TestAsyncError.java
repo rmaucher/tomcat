@@ -17,8 +17,9 @@
 package org.apache.coyote.http3;
 
 import java.io.IOException;
-import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import jakarta.servlet.AsyncContext;
@@ -58,15 +59,12 @@ public class TestAsyncError extends Http3TestBase {
 
         // Cancel the request after three response lines ("OK\n" each). This
         // is the HTTP/3 equivalent of the HTTP/2 test reading three events
-        // and then resetting the stream with a CANCEL RST_STREAM frame.
+        // and then cancelling the stream with a CANCEL RST_STREAM frame.
         getCancelled("/async", 3 * "OK\n".length());
 
-        int count = 0;
-        while (count < 50 && asyncErrorServlet.getErrorCount() == 0) {
-            count++;
-            Thread.sleep(100);
-        }
-
+        Assert.assertTrue("The async listener must observe the cancelled "
+                        + "request without relying on a short polling window",
+                asyncErrorServlet.awaitError(15, TimeUnit.SECONDS));
         Assert.assertEquals(1, asyncErrorServlet.getErrorCount());
     }
 
@@ -132,6 +130,11 @@ public class TestAsyncError extends Http3TestBase {
             return testListener.getErrorCount();
         }
 
+        boolean awaitError(long timeout, TimeUnit unit)
+                throws InterruptedException {
+            return testListener.awaitError(timeout, unit);
+        }
+
         @Override
         protected void doGet(HttpServletRequest req, HttpServletResponse resp)
                 throws ServletException, IOException {
@@ -139,38 +142,23 @@ public class TestAsyncError extends Http3TestBase {
             final AsyncContext asyncContext = req.startAsync();
             asyncContext.addListener(testListener);
 
-            MessageGenerator msgGenerator = new MessageGenerator(resp);
-            asyncContext.start(msgGenerator);
-        }
-    }
+            resp.setContentType("text/plain");
+            resp.setCharacterEncoding(StandardCharsets.UTF_8);
+            ServletOutputStream output = resp.getOutputStream();
+            output.setWriteListener(new WriteListener() {
 
-
-    private static final class MessageGenerator implements Runnable {
-
-        private final HttpServletResponse resp;
-
-        MessageGenerator(HttpServletResponse resp) {
-            this.resp = resp;
-        }
-
-        @Override
-        public void run() {
-            try {
-                resp.setContentType("text/plain");
-                resp.setCharacterEncoding(StandardCharsets.UTF_8);
-                PrintWriter pw = resp.getWriter();
-
-                while (true) {
-                    pw.println("OK");
-                    pw.flush();
-                    if (pw.checkError()) {
-                        throw new IOException();
+                @Override
+                public void onWritePossible() throws IOException {
+                    while (output.isReady()) {
+                        output.write("OK\n".getBytes(StandardCharsets.UTF_8));
                     }
-                    Thread.sleep(1000);
                 }
-            } catch (IOException | InterruptedException e) {
-                // Expect async error handler to handle clean-up
-            }
+
+                @Override
+                public void onError(Throwable t) {
+                    // The async listener owns the error notification.
+                }
+            });
         }
     }
 
@@ -178,9 +166,15 @@ public class TestAsyncError extends Http3TestBase {
     private static final class TestListener implements AsyncListener {
 
         private final AtomicInteger errorCount = new AtomicInteger(0);
+        private final CountDownLatch errorLatch = new CountDownLatch(1);
 
         public int getErrorCount() {
             return errorCount.get();
+        }
+
+        public boolean awaitError(long timeout, TimeUnit unit)
+                throws InterruptedException {
+            return errorLatch.await(timeout, unit);
         }
 
         @Override
@@ -196,6 +190,7 @@ public class TestAsyncError extends Http3TestBase {
         @Override
         public void onError(AsyncEvent event) throws IOException {
             errorCount.incrementAndGet();
+            errorLatch.countDown();
             event.getAsyncContext().complete();
         }
 
