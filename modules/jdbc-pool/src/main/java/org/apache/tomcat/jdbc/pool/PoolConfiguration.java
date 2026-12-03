@@ -16,6 +16,7 @@
  */
 package org.apache.tomcat.jdbc.pool;
 
+import java.util.Collection;
 import java.util.Properties;
 
 import org.apache.tomcat.jdbc.pool.PoolProperties.InterceptorDefinition;
@@ -206,22 +207,24 @@ public interface PoolConfiguration {
     void setDefaultCatalog(String defaultCatalog);
 
     /**
-     * If non null, during connection creation the method {@link java.sql.Connection#setReadOnly(boolean)} will be
-     * called with the set value. When the {@link org.apache.tomcat.jdbc.pool.interceptor.ConnectionState} interceptor
-     * is configured, it applies this setting on every borrow rather than at connection creation, and re-applies it
-     * whenever a borrower has changed it.
+     * Returns the default read-only state configured for connections created by this pool. When the
+     * {@link org.apache.tomcat.jdbc.pool.interceptor.ConnectionState} interceptor is configured, it applies this
+     * setting on every borrow rather than at connection creation, and re-applies it whenever a borrower has changed
+     * it.
      *
-     * @return null if not set and accepting the driver default otherwise the read only value
+     * @return the configured default read-only value, or {@code null} when the pool does not configure one and the
+     *             driver default applies
      */
     Boolean isDefaultReadOnly();
 
     /**
-     * If non null, during connection creation the method {@link java.sql.Connection#setReadOnly(boolean)} will be
-     * called with the set value. When the {@link org.apache.tomcat.jdbc.pool.interceptor.ConnectionState} interceptor
-     * is configured, it applies this setting on every borrow rather than at connection creation, and re-applies it
-     * whenever a borrower has changed it.
+     * Returns the default read-only state configured for connections created by this pool. When the
+     * {@link org.apache.tomcat.jdbc.pool.interceptor.ConnectionState} interceptor is configured, it applies this
+     * setting on every borrow rather than at connection creation, and re-applies it whenever a borrower has changed
+     * it.
      *
-     * @return null if not set and accepting the driver default otherwise the read only value
+     * @return the configured default read-only value, or {@code null} when the pool does not configure one and the
+     *             driver default applies
      */
     Boolean getDefaultReadOnly();
 
@@ -534,7 +537,7 @@ public interface PoolConfiguration {
      * connection is considered abandoned and eligible for removal if it has been in use longer than the
      * {@link #getRemoveAbandonedTimeout()} and the condition for {@link #getAbandonWhenPercentageFull()} is met.
      * Setting this to true can recover db connections from applications that fail to close a connection. See also
-     * {@link #isLogAbandoned()} The default value is false.
+     * {@link #isLogAbandoned()} and {@link #setRollbackOnAbandon(boolean)}. The default value is false.
      *
      * @param removeAbandoned set to true if abandoned connections can be closed and expelled out of the pool
      */
@@ -663,7 +666,11 @@ public interface PoolConfiguration {
     String getUrl();
 
     /**
-     * Sets the URL used to connect to the database
+     * Sets the URL used to connect to the database.
+     * <p>
+     * A change on a running pool applies to connections established from then on. An existing idle or in-use pooled
+     * connection keeps the session it already holds until that connection is evicted, expires, or is re-established for
+     * another reason; changing the URL does not move those sessions to the new database.
      *
      * @param url the configured URL for this connection pool
      *
@@ -764,12 +771,13 @@ public interface PoolConfiguration {
      * per connection, and that is when a new connection is established to the database. If this value is non null, it
      * will replace the validation query during connection creation.
      * <p>
-     * The query runs while the pool is initializing the freshly established session, and the pool terminates the
-     * transaction it executes into by commit, so its effects - a data change or a session setting - persist for the
-     * lifetime of the connection even when the pool runs with auto commit off. A validation query follows the opposite
-     * rule and terminates an open transaction by rollback, so a health check never commits application work. A pool
-     * configured with a custom {@link Validator} does not run this query at all: the validator replaces the
-     * validation itself.
+     * This is the single-statement form. When {@link #getInitSQLs()} returns a non-empty collection, that collection is
+     * used instead and this value is ignored. The query runs while the pool is initializing the freshly established
+     * session, and the pool terminates the transaction it executes into by commit, so its effects - a data change or a
+     * session setting - persist for the lifetime of the connection even when the pool runs with auto commit off. A
+     * validation query follows the opposite rule and terminates an open transaction by rollback, so a health check never
+     * commits application work. A pool configured with a custom {@link Validator} does not run this query at all: the
+     * validator replaces the validation itself.
      *
      * @return the init SQL used to run against the DB or null if not set
      */
@@ -780,16 +788,50 @@ public interface PoolConfiguration {
      * per connection, and that is when a new connection is established to the database. If this value is non null, it
      * will replace the validation query during connection creation.
      * <p>
-     * The query runs while the pool is initializing the freshly established session, and the pool terminates the
-     * transaction it executes into by commit, so its effects - a data change or a session setting - persist for the
-     * lifetime of the connection even when the pool runs with auto commit off. A validation query follows the opposite
-     * rule and terminates an open transaction by rollback, so a health check never commits application work. A pool
-     * configured with a custom {@link Validator} does not run this query at all: the validator replaces the
-     * validation itself.
+     * This is the single-statement form. When {@link #getInitSQLs()} returns a non-empty collection, that collection is
+     * used instead and this value is ignored. The query runs while the pool is initializing the freshly established
+     * session, and the pool terminates the transaction it executes into by commit, so its effects - a data change or a
+     * session setting - persist for the lifetime of the connection even when the pool runs with auto commit off. A
+     * validation query follows the opposite rule and terminates an open transaction by rollback, so a health check never
+     * commits application work. A pool configured with a custom {@link Validator} does not run this query at all: the
+     * validator replaces the validation itself.
      *
      * @param initSQL the init SQL used to run against the DB or null if no query should be executed
      */
     void setInitSQL(String initSQL);
+
+    /**
+     * Returns the custom statements to run when a connection is first created, in order. A non-empty collection takes
+     * precedence over {@link #getInitSQL()}; an empty collection means no multi-statement initialization is configured
+     * and the single {@link #getInitSQL()} value, if any, is used.
+     * <p>
+     * The statements are executed in the order returned, on one session, when the pool creates or re-establishes that
+     * session. When the pool runs with auto commit off, all of the statements run in one transaction that is committed
+     * after the last one succeeds; a failure rolls the whole initialization back and takes the session out of service.
+     * Blank entries are not statements and are ignored.
+     * <p>
+     * A configured custom {@link Validator} replaces the statement-based validation, so while one is set these
+     * statements are not executed. See {@link Validator#validate(java.sql.Connection, int)} for the validation contract.
+     * <p>
+     * This is a programmatic configuration surface. A JNDI/XML attribute cannot carry a collection; the single
+     * {@link #setInitSQL(String)} attribute remains the declarative route.
+     *
+     * @return the initialization statements, possibly empty but never {@code null}
+     */
+    Collection<String> getInitSQLs();
+
+    /**
+     * Sets the custom statements to run when a connection is first created, in order. A non-empty collection takes
+     * precedence over {@link #setInitSQL(String)}; an empty collection or {@code null} clears the multi-statement
+     * configuration and leaves the single init SQL, if set, in effect.
+     * <p>
+     * The collection is copied. Blank entries are ignored, and the remaining statements run in the order supplied,
+     * under the transaction rules described by {@link #getInitSQLs()}. A configured custom {@link Validator}
+     * suppresses the statements, as {@link #getInitSQLs()} describes.
+     *
+     * @param initSQLs the initialization statements in execution order, or {@code null} to clear them
+     */
+    void setInitSQLs(Collection<String> initSQLs);
 
     /**
      * Returns true if we should run the validation query when connecting to the database for the first time on a
@@ -803,7 +845,8 @@ public interface PoolConfiguration {
      * Set to true if we should run the validation query when connecting to the database for the first time on a
      * connection. Normally this is always set to false, unless one wants to use the validationQuery as an init query.
      * Setting an {@link #setInitSQL(String)} will override this setting, as the init SQL will be used instead of the
-     * validation query
+     * validation query. A configured custom {@link Validator} replaces both the validation query and the init SQL,
+     * as {@link Validator#validate(java.sql.Connection, int)} describes.
      *
      * @param testOnConnect set to true if we should run the validation query upon connect
      */
@@ -998,6 +1041,10 @@ public interface PoolConfiguration {
      * credentials, or configure neither so the provider's no-argument method and its own defaults are used. A provider
      * that treats a null password as an empty password rather than its configured default can also authenticate
      * differently than the pool configuration suggests.
+     * <p>
+     * A change on a running pool applies to connections established from then on. An existing idle or in-use pooled
+     * connection keeps the session it already holds until that connection is evicted, expires, or is re-established for
+     * another reason; changing the data source does not move those sessions to the new provider.
      *
      * @param ds the {@link javax.sql.DataSource} to be used for creating connections to be pooled.
      */
@@ -1093,6 +1140,31 @@ public interface PoolConfiguration {
      * @return {@code true} if the pool should rollback when a connection is returned to it
      */
     boolean getRollbackOnReturn();
+
+    /**
+     * Set to true if you want the connection pool to roll back any pending transaction when a connection is
+     * abandoned. The default value is false. The rollback runs before the physical connection is closed, so a driver
+     * that commits on close - Oracle is the usual example - cannot commit work the application left uncommitted. This
+     * is independent of {@link #setRollbackOnReturn(boolean)}: that option applies only when a connection is returned
+     * to the pool, not when the pool takes an abandoned connection out of service.
+     * <p>
+     * The rollback is only performed when the abandoned connection is actually in a transaction, inferred from
+     * {@link java.sql.Connection#getAutoCommit()} returning false; a transaction a driver or raw SQL leaves open while
+     * auto-commit is true is outside this handling. A rollback failure is logged and the connection is still closed,
+     * because an abandoned session cannot be returned to the pool.
+     *
+     * @param rollbackOnAbandon set to true if the pool should call {@link java.sql.Connection#rollback()} before
+     *                              closing an abandoned connection. Default is false
+     */
+    void setRollbackOnAbandon(boolean rollbackOnAbandon);
+
+    /**
+     * Returns whether the pool rolls back any pending transaction when a connection is abandoned. See
+     * {@link PoolConfiguration#setRollbackOnAbandon(boolean)} for details.
+     *
+     * @return {@code true} if the pool should rollback before closing an abandoned connection
+     */
+    boolean getRollbackOnAbandon();
 
     /**
      * Stores the value of the deprecated {@code useDisposableConnectionFacade} property. The pool always wraps the

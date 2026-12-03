@@ -26,6 +26,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.ConcurrentModificationException;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
@@ -173,17 +174,21 @@ public class ConnectionPool {
     private volatile PoolProperties.InterceptorDefinition[] startedInterceptors;
 
     /**
-     * The interceptor definitions a connection chain of this pool was actually built from. The close pairs with
+     * The configurations a connection chain of this pool was actually built from. The close pairs with
      * {@link #startedInterceptors} and with the definitions the {@code jdbcInterceptors} property lists at close
      * time, but neither of those covers a definition the property gained after the start and lost again before the
      * close: it never saw the start to be recorded there, and by the close it is gone from the list the close reads
      * - yet a chain was built from it, and what a borrow through that chain registered under the pool's name (the
      * statistics and, for the reporting interceptors, the published MBean) is only ever taken down by a close.
-     * Recording the definitions at chain construction is what lets the close find that third set. Entries are the
-     * small configuration objects the property parses, one per definition per reconfiguration of a live pool; a
-     * restarted pool is a new instance pairing over its own generation.
+     * Recording the configurations at chain construction is what lets the close find that third set.
+     * <p>
+     * An entry is a configuration key, not one definition object per chain: the live configuration view deep-copies
+     * the parsed definitions for every chain, so storing the objects themselves would retain one copy - and its cached
+     * interceptor class - for every pooled connection ever built. The key holds only the class name and the property
+     * values, deduplicates equal configurations, and is turned back into a definition when the close needs to deliver
+     * the notification. A restarted pool is a new instance pairing over its own generation.
      */
-    private final Set<PoolProperties.InterceptorDefinition> chainDefinitions =
+    private final Set<ChainDefinitionKey> chainDefinitions =
             ConcurrentHashMap.newKeySet();
 
     /**
@@ -276,13 +281,17 @@ public class ConnectionPool {
      * @param prop PoolProperties - all the properties for this connection pool
      *
      * @throws SQLException Pool initialization error
-     * @throws IllegalArgumentException if {@code prop} is a display-only bean/JMX configuration view instead of the
-     *                                      underlying {@link PoolProperties}
+     * @throws IllegalArgumentException if {@code prop} is a display-only bean/JMX configuration view, or is not a
+     *                                      {@link PoolProperties} implementation
      */
     public ConnectionPool(PoolConfiguration prop) throws SQLException {
         if (prop instanceof DataSourceProxy || prop instanceof org.apache.tomcat.jdbc.pool.jmx.ConnectionPool) {
             throw new IllegalArgumentException(
                     MessageFactory.get("poolProperties.displayConfigurationNotAllowed"));
+        }
+        if (!(prop instanceof PoolProperties)) {
+            throw new IllegalArgumentException(MessageFactory.get(
+                    "connectionPool.unsupportedConfiguration", prop.getClass().getName()));
         }
         init(prop);
     }
@@ -601,10 +610,10 @@ public class ConnectionPool {
                 throw sx;
             }
             for (int i = proxies.length - 1; i >= 0; i--) {
-                // Record what this chain was built from: the definitions the
+                // Record what this chain was built from: the configurations the
                 // close has to pair with are the ones a chain ran, not only
-                // the ones the property lists when the pool comes down
-                chainDefinitions.add(proxies[i]);
+                // the ones the property lists when the pool comes down.
+                chainDefinitions.add(new ChainDefinitionKey(proxies[i]));
                 try {
                     JdbcInterceptor interceptor = proxies[i].getInterceptorClass().getConstructor().newInstance();
                     interceptor.setProperties(proxies[i].getProperties());
@@ -869,18 +878,21 @@ public class ConnectionPool {
         // not register state that this close has already been delivered past.
         // The same monitor serializes the start callbacks, so an external close
         // waits for a running callback and no new start can slip in afterwards.
-        boolean closingDuringInit = initializing;
-        PoolProperties.InterceptorDefinition[] started = startedInterceptors;
-        int startedLimit = started == null ? 0
-                : (closingDuringInit ? Math.min(startedInterceptorCount, started.length) : started.length);
-        // The definitions actually told during a close that interrupted the
-        // start are only the prefix of startedInterceptors, not the complete
-        // parsed array: later entries have not run and must not suppress the
-        // notification of a chain definition that happened to use the same
-        // configuration.
-        PoolProperties.InterceptorDefinition[] toldStarted = closingDuringInit && started != null
-                ? Arrays.copyOf(started, startedLimit) : started;
+        // Read the start state under the monitor as well: taking the count
+        // outside it can observe the value from before the callback the close
+        // then waits for, leaving that callback's definition unnotified.
         synchronized (interceptorStartLock) {
+            boolean closingDuringInit = initializing;
+            PoolProperties.InterceptorDefinition[] started = startedInterceptors;
+            int startedLimit = started == null ? 0
+                    : (closingDuringInit ? Math.min(startedInterceptorCount, started.length) : started.length);
+            // The definitions actually told during a close that interrupted the
+            // start are only the prefix of startedInterceptors, not the complete
+            // parsed array: later entries have not run and must not suppress the
+            // notification of a chain definition that happened to use the same
+            // configuration.
+            PoolProperties.InterceptorDefinition[] toldStarted = closingDuringInit && started != null
+                    ? Arrays.copyOf(started, startedLimit) : started;
             // No NPE. If started is null, startedLimit will be zero.
             for (int i = 0; i < startedLimit; i++) {
                 informInterceptorOfPoolClosure(started[i]);
@@ -906,9 +918,10 @@ public class ConnectionPool {
             // the start list (a chain can be built while initialization is
             // still running), so a close during initialization must release
             // them too.
-            for (PoolProperties.InterceptorDefinition chainDefinition : chainDefinitions) {
-                if (!isToldAlready(chainDefinition, toldStarted) && !isToldAlready(chainDefinition, proxies)) {
-                    informInterceptorOfPoolClosure(chainDefinition);
+            for (ChainDefinitionKey chainDefinition : chainDefinitions) {
+                PoolProperties.InterceptorDefinition definition = chainDefinition.toDefinition();
+                if (!isToldAlready(definition, toldStarted) && !isToldAlready(definition, proxies)) {
+                    informInterceptorOfPoolClosure(definition);
                 }
             }
         }
@@ -1045,6 +1058,54 @@ public class ConnectionPool {
             }
         }
         return true;
+    }
+
+
+    /**
+     * The immutable configuration identity of one interceptor definition in a chain: its class name and its property
+     * names and values. The close reconstructs a definition from this key when it delivers the notification, so the
+     * set of chain configurations does not retain the definition objects - or their cached classes - for every pooled
+     * connection that was ever built.
+     */
+    private static final class ChainDefinitionKey {
+
+        private final String className;
+        private final Map<String, String> properties;
+
+        ChainDefinitionKey(PoolProperties.InterceptorDefinition definition) {
+            className = definition.getClassName();
+            Map<String, String> copy = new HashMap<>();
+            for (Map.Entry<String, PoolProperties.InterceptorProperty> entry :
+                    definition.getProperties().entrySet()) {
+                copy.put(entry.getKey(), entry.getValue().getValue());
+            }
+            properties = Collections.unmodifiableMap(copy);
+        }
+
+        PoolProperties.InterceptorDefinition toDefinition() {
+            PoolProperties.InterceptorDefinition definition = new PoolProperties.InterceptorDefinition(className);
+            for (Map.Entry<String, String> entry : properties.entrySet()) {
+                definition.addProperty(entry.getKey(), entry.getValue());
+            }
+            return definition;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(className, properties);
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (other == this) {
+                return true;
+            }
+            if (!(other instanceof ChainDefinitionKey)) {
+                return false;
+            }
+            ChainDefinitionKey key = (ChainDefinitionKey) other;
+            return Objects.equals(className, key.className) && properties.equals(key.properties);
+        }
     }
 
 
@@ -1573,8 +1634,9 @@ public class ConnectionPool {
     }
 
     /**
-     * thread safe way to abandon a connection signals a connection to be abandoned. this will disconnect the
-     * connection, and log the stack trace if logAbandoned=true
+     * Thread safe way to abandon a connection signals a connection to be abandoned. When rollbackOnAbandon is
+     * configured, its transaction is rolled back before the connection is disconnected; the stack trace is logged if
+     * logAbandoned=true.
      *
      * @param con PooledConnection
      */
@@ -1592,11 +1654,39 @@ public class ConnectionPool {
             if (jmx != null) {
                 jmx.notify(org.apache.tomcat.jdbc.pool.jmx.ConnectionPool.NOTIFY_ABANDON, trace);
             }
+            if (poolProperties.getRollbackOnAbandon()) {
+                rollbackAbandoned(con);
+            }
             // Release the connection
             removeAbandonedCount.incrementAndGet();
             release(con);
         } finally {
             con.unlock();
+        }
+    }
+
+    /**
+     * Rolls back the transaction of an abandoned connection before it is closed. A connection that is not in a
+     * transaction, or whose session has already been disconnected, is left untouched. A rollback failure is logged and
+     * does not stop the abandonment: the session is still taken out of service, because it cannot be returned to the
+     * pool.
+     *
+     * @param con the abandoned connection
+     */
+    private void rollbackAbandoned(PooledConnection con) {
+        Connection connection = con.getConnection();
+        if (connection == null) {
+            return;
+        }
+        try {
+            if (!connection.getAutoCommit()) {
+                connection.rollback();
+                con.clearTransactionDirty();
+            }
+        } catch (Throwable x) {
+            ExceptionUtils.handleThrowable(x);
+            log.warn(MessageFactory.get("connectionPool.unableToRollbackAbandonedConnection"),
+                    PoolUtilities.maskCredentials(x));
         }
     }
 
@@ -1958,6 +2048,35 @@ public class ConnectionPool {
     }
 
     /**
+     * Stamps and publishes a connection for the hand-off to a borrower. The timestamp is taken at the hand-off, not at
+     * the borrow loop's entry, so the abandoned check does not count time a borrower spent waiting for the connection.
+     * An offer failure is only a tracing limitation and does not fail the hand-off. If the pool closed between the
+     * offer and the check, the offer is retracted and the method returns {@code false}; the caller must retire the
+     * connection.
+     *
+     * @param con the connection being handed off
+     *
+     * @return {@code true} when the connection was published, {@code false} when it was retracted because the pool
+     *             closed
+     */
+    private boolean publishBorrowedConnection(PooledConnection con) {
+        con.setTimestamp(System.currentTimeMillis());
+        if (poolProperties.isLogAbandoned()) {
+            con.setStackTraceElements(getThreadDumpElements());
+        }
+        if (!busy.offer(con)) {
+            log.debug("Connection doesn't fit into busy array, connection will not be traceable.");
+            return true;
+        }
+        if (isClosed()) {
+            busy.remove(con);
+            return false;
+        }
+        return true;
+    }
+
+
+    /**
      * Creates a JDBC connection and tries to connect to the database.
      *
      * @param notUsed  Not used; retained for API compatibility
@@ -2007,26 +2126,9 @@ public class ConnectionPool {
                 throw new SQLException(MessageFactory.get("connectionPool.poolClosed"));
             }
             if (con.validate(PooledConnection.VALIDATE_INIT)) {
-                // Stamped with the moment of the hand-off, not with the
-                // borrow loop's entry: checkAbandoned() measures the checkout
-                // age from this timestamp, and a connection created at the
-                // end of a long wait must not be born already past the
-                // abandon timeout.
-                con.setTimestamp(System.currentTimeMillis());
-                if (poolProperties.isLogAbandoned()) {
-                    con.setStackTraceElements(getThreadDumpElements());
-                }
-                if (!busy.offer(con)) {
-                    log.debug("Connection doesn't fit into busy array, connection will not be traceable.");
-                } else if (isClosed()) {
-                    // The closed check above and this publish are not one
-                    // atomic step: a forced close may already have drained
-                    // busy, and this entry would sit there unseen while the
-                    // borrower is handed a connection from a dead pool.
-                    // Retract the publish and fail the borrow the way the
-                    // check does; the error path below disconnects the
-                    // session, or finds the drain already disconnected it.
-                    busy.remove(con);
+                // Stamp and publish at the hand-off; the error path below
+                // retires a connection whose publish raced the closure.
+                if (!publishBorrowedConnection(con)) {
                     throw new SQLException(MessageFactory.get("connectionPool.poolClosed"));
                 }
                 return con;
@@ -2099,29 +2201,11 @@ public class ConnectionPool {
 
             if (!forceReconnect) {
                 if ((!con.isDiscarded()) && con.validate(PooledConnection.VALIDATE_BORROW)) {
-                    // Stamp the checkout with this hand-off moment, not the
-                    // borrow loop's entry: the abandoned check measures the
-                    // time since here, and a borrower that queued longer
-                    // than the abandon timeout must not be born abandoned.
-                    con.setTimestamp(System.currentTimeMillis());
-                    if (poolProperties.isLogAbandoned()) {
-                        con.setStackTraceElements(getThreadDumpElements());
-                    }
-                    if (!busy.offer(con)) {
-                        log.debug("Connection doesn't fit into busy array, connection will not be traceable.");
-                    } else if (isClosed()) {
-                        // The close this path races had already drained busy
-                        // once when this offer landed, and - unlike the
-                        // returning thread, which reclaims what it offered
-                        // too late - this publish would hand the session to
-                        // the borrower over a pool that has shut down: the
-                        // return that handed this connection over lets it go
-                        // precisely because it trusts the taker to see to the
-                        // connection's closure. Retract the publish and
-                        // retire the connection; the borrow loop's own closed
-                        // re-check turns this into the failure a closed pool
-                        // owes the borrower.
-                        busy.remove(con);
+                    if (!publishBorrowedConnection(con)) {
+                        // The publish raced the closure: retract and retire,
+                        // and let the borrow loop's own closed re-check turn
+                        // this into the failure a closed pool owes the
+                        // borrower.
                         release(con);
                         setToNull = true;
                         return null;
@@ -2168,22 +2252,10 @@ public class ConnectionPool {
                 int validationMode = isInitNewConnections() ? PooledConnection.VALIDATE_INIT
                         : PooledConnection.VALIDATE_BORROW;
                 if (con.validate(validationMode)) {
-                    // Same hand-off stamping as the validate-pass branch
-                    // above: the abandoned check measures the time since this
-                    // moment, not since the borrow loop's entry.
-                    con.setTimestamp(System.currentTimeMillis());
-                    if (poolProperties.isLogAbandoned()) {
-                        con.setStackTraceElements(getThreadDumpElements());
-                    }
-                    if (!busy.offer(con)) {
-                        log.debug("Connection doesn't fit into busy array, connection will not be traceable.");
-                    } else if (isClosed()) {
-                        // Same closed-versus-publish race as in the
-                        // validate-pass branch above: retract the offer and
-                        // retire the connection, and let the borrow loop's
-                        // own closed re-check turn this into the failure a
-                        // closed pool owes the borrower.
-                        busy.remove(con);
+                    if (!publishBorrowedConnection(con)) {
+                        // Same closed-versus-publish race as the validate-pass
+                        // branch: retract and retire, and let the borrow
+                        // loop's own closed re-check report the closure.
                         release(con);
                         setToNull = true;
                         return null;
@@ -2276,8 +2348,7 @@ public class ConnectionPool {
         // would send a freshly re-established session down the init-check
         // path - which an unset statement makes a check that runs nothing -
         // instead of the borrow check the configuration did ask for.
-        return poolProperties.isTestOnConnect() ||
-                PoolProperties.configuredStatement(poolProperties.getInitSQL()) != null;
+        return poolProperties.isTestOnConnect() || PoolProperties.hasInitSQL(poolProperties);
     }
 
     /**

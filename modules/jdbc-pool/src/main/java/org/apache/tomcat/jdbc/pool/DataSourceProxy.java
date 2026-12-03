@@ -21,6 +21,7 @@ import java.lang.ref.WeakReference;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.util.Collection;
 import java.util.Properties;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -96,7 +97,11 @@ public class DataSourceProxy implements PoolConfiguration {
     /**
      * Construct a DataSourceProxy with the given pool configuration.
      *
-     * @param poolProperties The pool configuration properties
+     * @param poolProperties The pool configuration properties, which must be a {@link PoolProperties} implementation
+     *
+     * @throws NullPointerException if the configuration is null
+     * @throws IllegalArgumentException if the configuration is a display-only bean/JMX view, or is not a
+     *                                      {@link PoolProperties} implementation
      */
     public DataSourceProxy(PoolConfiguration poolProperties) {
         if (poolProperties == null) {
@@ -106,6 +111,10 @@ public class DataSourceProxy implements PoolConfiguration {
                 || poolProperties instanceof org.apache.tomcat.jdbc.pool.jmx.ConnectionPool) {
             throw new IllegalArgumentException(
                     MessageFactory.get("poolProperties.displayConfigurationNotAllowed"));
+        }
+        if (!(poolProperties instanceof PoolProperties)) {
+            throw new IllegalArgumentException(MessageFactory.get(
+                    "connectionPool.unsupportedConfiguration", poolProperties.getClass().getName()));
         }
         this.poolProperties = poolProperties;
     }
@@ -643,7 +652,8 @@ public class DataSourceProxy implements PoolConfiguration {
      * @param poolProperties The new pool configuration
      *
      * @throws NullPointerException if the configuration is null
-     * @throws IllegalArgumentException if the configuration is a display-only bean/JMX view
+     * @throws IllegalArgumentException if the configuration is a display-only bean/JMX view, or is not a
+     *                                      {@link PoolProperties} implementation
      * @throws UnsupportedOperationException if the pool is being created, has already been created or this data source
      *                                          has been closed
      */
@@ -655,6 +665,10 @@ public class DataSourceProxy implements PoolConfiguration {
                 || poolProperties instanceof org.apache.tomcat.jdbc.pool.jmx.ConnectionPool) {
             throw new IllegalArgumentException(
                     MessageFactory.get("poolProperties.displayConfigurationNotAllowed"));
+        }
+        if (!(poolProperties instanceof PoolProperties)) {
+            throw new IllegalArgumentException(MessageFactory.get(
+                    "connectionPool.unsupportedConfiguration", poolProperties.getClass().getName()));
         }
         checkPoolNotStarted("poolProperties");
         this.poolProperties = poolProperties;
@@ -670,7 +684,7 @@ public class DataSourceProxy implements PoolConfiguration {
     /**
      * Sets the number of connections pre-loaded when the pool starts. The value is used when the pool is created; a
      * later write would only change the configuration without pre-loading any connection, so it is rejected like the
-     * other start-time properties.
+     * other start-time properties, including a write that lands while the pool is being constructed.
      *
      * @param initialSize the number of connections to pre-load
      *
@@ -687,6 +701,12 @@ public class DataSourceProxy implements PoolConfiguration {
     @Override
     public void setInitSQL(String initSQL) {
         this.poolProperties.setInitSQL(initSQL);
+    }
+
+
+    @Override
+    public void setInitSQLs(Collection<String> initSQLs) {
+        this.poolProperties.setInitSQLs(initSQLs);
     }
 
 
@@ -823,6 +843,13 @@ public class DataSourceProxy implements PoolConfiguration {
     }
 
 
+    /**
+     * Sets the URL used to connect to the database. Only connections established from now on use the new URL: an
+     * existing idle or in-use pooled connection keeps the session it already holds until it is evicted, expires, or is
+     * re-established for another reason. {@inheritDoc}
+     *
+     * @param url the configured URL for this connection pool
+     */
     @Override
     public void setUrl(String url) {
         this.poolProperties.setUrl(url);
@@ -901,9 +928,7 @@ public class DataSourceProxy implements PoolConfiguration {
      *
      * @param property           the property name
      * @param rejectConstructing whether a write that lands while the pool is
-     *                               being built is rejected; {@code initialSize}
-     *                               is deliberately not, as its consumption is
-     *                               bounded where the pre-load array is allocated
+     *                               being built is rejected
      *
      * @throws UnsupportedOperationException if the pool exists, the construction
      *                                          rejects start-time writes, or this
@@ -1325,7 +1350,7 @@ public class DataSourceProxy implements PoolConfiguration {
 
     /**
      * Returns a copy of the database properties with the credential entries removed. A credential entry is one whose
-     * key is {@code password}, {@code pass} or {@code pwd}, ignoring case and surrounding whitespace. This object
+     * key is {@code password}, {@code pass}, {@code pwd} or {@code passwd}, ignoring case and surrounding whitespace. This object
      * doubles as its own JMX/bean surface and {@link #setPassword(String)} puts the password into the database
      * properties, so returning them as they are would expose the plaintext password through a getter while
      * {@link #getPassword()} is explicitly masked -
@@ -1371,6 +1396,12 @@ public class DataSourceProxy implements PoolConfiguration {
     @Override
     public String getInitSQL() {
         return getPoolProperties().getInitSQL();
+    }
+
+
+    @Override
+    public Collection<String> getInitSQLs() {
+        return getPoolProperties().getInitSQLs();
     }
 
 
@@ -1674,6 +1705,13 @@ public class DataSourceProxy implements PoolConfiguration {
         getPoolProperties().setName(name);
     }
 
+    /**
+     * Sets the backing data source. Only connections established from now on use the new provider: an existing idle or
+     * in-use pooled connection keeps the session it already holds until it is evicted, expires, or is re-established
+     * for another reason. {@inheritDoc}
+     *
+     * @param ds the data source to use for creating connections to be pooled
+     */
     @Override
     public void setDataSource(Object ds) {
         getPoolProperties().setDataSource(ds);
@@ -1723,6 +1761,16 @@ public class DataSourceProxy implements PoolConfiguration {
     @Override
     public boolean getRollbackOnReturn() {
         return getPoolProperties().getRollbackOnReturn();
+    }
+
+    @Override
+    public void setRollbackOnAbandon(boolean rollbackOnAbandon) {
+        getPoolProperties().setRollbackOnAbandon(rollbackOnAbandon);
+    }
+
+    @Override
+    public boolean getRollbackOnAbandon() {
+        return getPoolProperties().getRollbackOnAbandon();
     }
 
     /**

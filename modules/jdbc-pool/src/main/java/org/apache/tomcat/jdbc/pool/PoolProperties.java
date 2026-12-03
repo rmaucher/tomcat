@@ -21,8 +21,12 @@ import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.Serializable;
 import java.io.StringReader;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -44,8 +48,9 @@ import org.apache.tomcat.jdbc.pool.util.MessageFactory;
 /**
  * Implementation of {@link PoolConfiguration} that holds the configuration properties for a connection pool.
  * <p>
- * The setters that maintain the database properties, the credentials, the validator and the interceptor list publish
- * their changes under this instance's monitor, which is also the monitor {@link #clone()} and serialization take.
+ * The setters that maintain the database properties, the credentials, the validator, the interceptor list and the
+ * initialization statement list publish their changes under this instance's monitor, which is also the monitor
+ * {@link #clone()} and serialization take.
  * Those setters are the snapshot boundary for the state they own. Setters that assign a single plain field do not take
  * the monitor, so a copy taken under it is not a consistent snapshot of those fields against a concurrent write.
  * <p>
@@ -184,6 +189,8 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
     private volatile boolean jmxEnabled = true;
     /** The SQL to execute on connection creation. */
     private volatile String initSQL;
+    /** The ordered SQL statements to execute on connection creation. */
+    private volatile String[] initSQLs;
     /** Whether to validate connections on creation. */
     private volatile boolean testOnConnect = false;
     /** The JDBC interceptors configuration. */
@@ -212,6 +219,8 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
     private volatile boolean commitOnReturn = false;
     /** Whether to rollback on connection return. */
     private volatile boolean rollbackOnReturn = false;
+    /** Whether to rollback an abandoned connection before closing it. */
+    private volatile boolean rollbackOnAbandon = false;
     /**
      * Whether to use a disposable connection facade.
      *
@@ -492,6 +501,16 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
     @Override
     public String getInitSQL() {
         return initSQL;
+    }
+
+
+    @Override
+    public Collection<String> getInitSQLs() {
+        String[] statements = initSQLs;
+        if (statements == null) {
+            return Collections.emptyList();
+        }
+        return Collections.unmodifiableList(Arrays.asList(statements.clone()));
     }
 
 
@@ -960,7 +979,7 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
         this.passwordCleared = password == null;
         if (this.dbProperties != null) {
             // A non-null password replaces every spelling of the credential, not only the canonical
-            // lower-case key: an older pass, pwd or PASSWORD entry must not keep authenticating
+            // lower-case key: an older pass, pwd, passwd or PASSWORD entry must not keep authenticating
             // connections with the superseded value.
             removeCredentialDbProperties(password == null);
             if (password != null) {
@@ -972,7 +991,7 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
 
     /**
      * Removes every database property whose key is recognized as a password alias, so clearing the password also
-     * stops a value configured as {@code pass} or {@code pwd} from still authenticating connections. When a new
+     * stops a value configured as {@code pass}, {@code pwd} or {@code passwd} from still authenticating connections. When a new
      * password replaces the old one, the canonical entry is written again after this removal; the warning for a
      * credential the string still names is only wanted when the credential is actually being cleared.
      *
@@ -1233,6 +1252,70 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
     }
 
 
+    /**
+     * {@inheritDoc}
+     * <p>
+     * The collection is copied and stored in execution order. Null entries and
+     * entries that are blank after {@link #configuredStatement(String)} treats
+     * them are discarded, so an empty result really means no multi-statement
+     * initialization was configured.
+     */
+    @Override
+    public synchronized void setInitSQLs(Collection<String> initSQLs) {
+        if (initSQLs == null) {
+            this.initSQLs = null;
+            return;
+        }
+        ArrayList<String> statements = new ArrayList<>();
+        for (String statement : initSQLs) {
+            String configured = configuredStatement(statement);
+            if (configured != null) {
+                statements.add(configured);
+            }
+        }
+        this.initSQLs = statements.isEmpty() ? null : statements.toArray(new String[0]);
+    }
+
+
+    /**
+     * Returns the statements the pool should execute for connection creation,
+     * preferring the multi-statement list when it carries one and otherwise
+     * falling back to the single {@link #getInitSQL() init SQL}.
+     *
+     * @param configuration the configuration to read
+     *
+     * @return the statements in execution order, never {@code null}
+     */
+    static String[] initStatements(PoolConfiguration configuration) {
+        Collection<String> configured = configuration.getInitSQLs();
+        if (configured != null && !configured.isEmpty()) {
+            ArrayList<String> statements = new ArrayList<>();
+            for (String statement : configured) {
+                String value = configuredStatement(statement);
+                if (value != null) {
+                    statements.add(value);
+                }
+            }
+            return statements.toArray(new String[0]);
+        }
+        String single = configuredStatement(configuration.getInitSQL());
+        return single == null ? new String[0] : new String[] { single };
+    }
+
+
+    /**
+     * Returns whether the configuration has any connection initialization
+     * statements, including the single {@link #getInitSQL() init SQL}.
+     *
+     * @param configuration the configuration to read
+     *
+     * @return {@code true} if at least one statement would be executed
+     */
+    static boolean hasInitSQL(PoolConfiguration configuration) {
+        return initStatements(configuration).length > 0;
+    }
+
+
     @Override
     public void setTestOnConnect(boolean testOnConnect) {
         this.testOnConnect = testOnConnect;
@@ -1273,8 +1356,8 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
      * and {@code jdbcInterceptors} strings pass through credential masking,
      * and a configured live {@code dataSource} object is printed as its class
      * and identity rather than through its own {@code toString()}, and the
-     * {@code initSQL} and {@code validationQuery} statements print as
-     * {@code <sql>} rather than as text SQL syntax can shape around a
+     * {@code initSQL}, {@code initSQLs} and {@code validationQuery} statements
+     * print as {@code <sql>} rather than as text SQL syntax can shape around a
      * credential, so the dump
      * can be logged without carrying a cleartext credential. The
      * masking is best effort in the way {@link #maskCredentials(String)} and
@@ -1374,6 +1457,12 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
                     break;
                 }
             }
+            // initSQLs is programmatic-only and therefore absent from
+            // ALL_PROPERTIES. Report its presence without printing the SQL, as
+            // the single initSQL field above does.
+            if (initSQLs != null && initSQLs.length > 0) {
+                buf.append("initSQLs=<sql>; ");
+            }
         } catch (Exception x) {
             // Shouldn't happen
             if (log.isDebugEnabled()) {
@@ -1445,7 +1534,7 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
      * Masks the credentials embedded in a raw configuration string so that a password typed into the JDBC URL or the
      * connection properties is not printed in cleartext. The pool applies this wherever it logs diagnostics about these
      * strings, so the log and the configuration dump agree on what a masked configuration looks like. Two shapes are
-     * scrubbed: the value of a pair whose key is {@code password}, {@code pass} or {@code pwd}, and the password of a
+     * scrubbed: the value of a pair whose key is {@code password}, {@code pass}, {@code pwd} or {@code passwd}, and the password of a
      * URL {@code user:password@host} or {@code user/password@host} userinfo section. The pass is best effort: secrets
      * carried under another key or in a driver-specific dialect are not recognised.
      *
@@ -1484,7 +1573,8 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
             while (keyEnd < segmentEnd && !isCredentialValueSeparator(scrubbed.charAt(keyEnd))) {
                 keyEnd++;
             }
-            if (keyEnd < segmentEnd && isCredentialKey(scrubbed.substring(keyStart, keyEnd))) {
+            if (keyEnd < segmentEnd
+                    && isCredentialKey(decodePropertyEscapes(scrubbed.substring(keyStart, keyEnd)))) {
                 // Keep the pair's key and the separator, hide the value.
                 int valueEnd = segmentEnd;
                 if (afterPairBoundary) {
@@ -1528,6 +1618,64 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
             }
         }
         return result.toString();
+    }
+
+
+    /**
+     * Decodes the escape sequences a {@link Properties} reader applies to a key, so a key written as
+     * {@code \u0070assword} or {@code p\assword} is recognised as the credential spelling it represents. Malformed
+     * escapes are left as they are; this is a comparison helper and must not reject a diagnostic string.
+     *
+     * @param value the raw key text
+     *
+     * @return the text with its property escape sequences decoded
+     */
+    private static String decodePropertyEscapes(String value) {
+        StringBuilder decoded = new StringBuilder(value.length());
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c != '\\' || i + 1 >= value.length()) {
+                decoded.append(c);
+                continue;
+            }
+            char escaped = value.charAt(i + 1);
+            if (escaped == 'u' && i + 5 < value.length()) {
+                int codePoint = 0;
+                boolean valid = true;
+                for (int j = i + 2; j <= i + 5; j++) {
+                    int digit = Character.digit(value.charAt(j), 16);
+                    if (digit < 0) {
+                        valid = false;
+                        break;
+                    }
+                    codePoint = codePoint * 16 + digit;
+                }
+                if (valid) {
+                    decoded.append((char) codePoint);
+                    i += 5;
+                    continue;
+                }
+            }
+            switch (escaped) {
+                case 't':
+                    decoded.append('\t');
+                    break;
+                case 'n':
+                    decoded.append('\n');
+                    break;
+                case 'r':
+                    decoded.append('\r');
+                    break;
+                case 'f':
+                    decoded.append('\f');
+                    break;
+                default:
+                    decoded.append(escaped);
+                    break;
+            }
+            i++;
+        }
+        return decoded.toString();
     }
 
 
@@ -1728,11 +1876,12 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
      * parse of a driver's dialect, covering the {@code user:password@host}
      * userinfo form of a {@code scheme://} URL and the {@code user/password@host}
      * form of the legacy Oracle driver URLs. The scan of an authority is
-     * bounded so that a {@code :} of a port or an {@code @} or {@code :}
-     * appearing later in the path or query is not mistaken for a credential
-     * separator; a name that is not followed by a credential separator inside
-     * the authority is treated as a bare host and left alone rather than
-     * guessed at.
+     * bounded at a line break and at a nested URL, and by the first
+     * path/query/fragment delimiter after a candidate {@code @}. Separators
+     * before that {@code @} are treated as part of the credential, because a
+     * driver can accept them unencoded in a password. The masking is
+     * intentionally conservative: if the text is ambiguous, masking it is
+     * preferred to leaving a possible password tail in cleartext.
      *
      * @param value the raw configuration string, not {@code null}
      *
@@ -1746,10 +1895,10 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
         List<int[]> ranges = new ArrayList<>(2);
         // Every scheme:// authority in the string: a failover or logging URL
         // carried in a value is as credential-bearing as the URL in front of
-        // it. The scan of one URL runs until the next URL, a space, or the
-        // first path/query/host delimiter that follows a candidate userinfo;
-        // a delimiter before the '@' is part of the password, not the end of
-        // the authority, because a driver can accept those characters
+        // it. The scan of one URL runs until the next URL or a line break, and
+        // then to the first path/query/host delimiter that follows a candidate
+        // userinfo. A delimiter before the '@' is part of the password, not the
+        // end of the authority, because a driver can accept those characters
         // unencoded in a credential.
         int from = 0;
         int schemeEnd;
@@ -1761,11 +1910,13 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
                 int colon = value.indexOf(':', authorityStart);
                 if (colon >= 0 && colon < at) {
                     String secret = value.substring(colon + 1, at);
-                    // A '/', '#' or white space before the '@' means the scan
-                    // crossed into a path, fragment or another value rather
-                    // than reading userinfo.
-                    if (secret.indexOf('/') < 0 && secret.indexOf('#') < 0
-                            && !containsWhitespace(secret)) {
+                    // The text between the first ':' and the last '@' can be
+                    // the userinfo password even when it carries '/', '#' or
+                    // white space, which drivers can accept unencoded in a
+                    // password. A purely numeric prefix followed by one of
+                    // those delimiters is indistinguishable from a host:port
+                    // followed by a path or fragment, so it is left alone.
+                    if (!looksLikePortAndPath(secret)) {
                         ranges.add(new int[] { colon + 1, at });
                     }
                 }
@@ -1817,12 +1968,44 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
 
 
     /**
-     * Finds the end of one scheme:// URL scan. The scan runs until white space,
-     * a line break, a nested {@code ://}, the end of the string, or a
+     * Whether a candidate credential begins with digits followed by a path, fragment or value boundary, the shape a
+     * host:port authority followed by a path or fragment also has. The numeric prefix is what lets this helper leave
+     * {@code host:5432/db?mail=admin@corp.com} and {@code host:80#frag@x} readable instead of masking their host and
+     * path. A password whose own prefix is purely numeric and followed by one of those characters remains ambiguous
+     * and is not masked; no URL-shaped scan can distinguish the two.
+     *
+     * @param candidate the text between the first colon and the last '@'
+     *
+     * @return {@code true} when the candidate looks like a host:port followed by a path or fragment
+     */
+    private static boolean looksLikePortAndPath(String candidate) {
+        int delimiter = -1;
+        for (int i = 0; i < candidate.length(); i++) {
+            char c = candidate.charAt(i);
+            if (c == '/' || c == '#' || isWhitespace(c)) {
+                delimiter = i;
+                break;
+            }
+        }
+        if (delimiter <= 0) {
+            return false;
+        }
+        for (int i = 0; i < delimiter; i++) {
+            if (!Character.isDigit(candidate.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+
+    /**
+     * Finds the end of one scheme:// URL scan. The scan runs until a line break,
+     * a nested {@code ://}, the end of the string, or a
      * path/query/fragment delimiter that follows a candidate '@'. Separators
-     * before that '@' are password characters: a URL password may carry them
-     * unencoded, and ending the authority at one would leave the password
-     * tail unmasked.
+     * before that '@' are password characters, including white space: a URL
+     * password may carry them unencoded, and ending the authority at one would
+     * leave the password tail unmasked.
      *
      * @param value the raw configuration string
      * @param start the first character after the {@code ://}
@@ -1834,7 +2017,7 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
         int i = start;
         while (i < value.length()) {
             char c = value.charAt(i);
-            if (isWhitespace(c) || (i > start && value.startsWith("://", i))) {
+            if (c == '\n' || c == '\r' || (i > start && value.startsWith("://", i))) {
                 return i;
             }
             if (c == '@') {
@@ -1920,24 +2103,6 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
      */
     private static boolean isWhitespace(char c) {
         return c == ' ' || c == '\t' || c == '\f' || c == '\n' || c == '\r';
-    }
-
-
-    /**
-     * Whether a candidate credential contains white space, which means the
-     * scan crossed into a later value rather than reading userinfo.
-     *
-     * @param value the candidate credential
-     *
-     * @return {@code true} when it contains white space
-     */
-    private static boolean containsWhitespace(String value) {
-        for (int i = 0; i < value.length(); i++) {
-            if (isWhitespace(value.charAt(i))) {
-                return true;
-            }
-        }
-        return false;
     }
 
 
@@ -2492,7 +2657,8 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
 
 
     /**
-     * Parses a property string into a Properties object.
+     * Parses a property string into a Properties object. Pairs are separated by semicolons; a semicolon that is part
+     * of a value may be escaped as {@code \;}, and the escape is preserved for the {@link Properties} reader.
      *
      * @param propText the property string with semicolon-separated key=value pairs
      * @param props    the Properties object to populate, or null to create a new one
@@ -2510,7 +2676,7 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
                 // charset, silently corrupting any non-ASCII value on a
                 // UTF-8-default JVM. A Reader carries the exact characters, so no
                 // charset conversion takes place at all.
-                props.load(new StringReader(propText.replace(';', '\n')));
+                props.load(new StringReader(separateConnectionProperties(propText)));
             } catch (IOException ioe) {
                 throw new IllegalArgumentException(MessageFactory.get(
                         "poolProperties.invalidConnectionProperties", ioe.getMessage()), ioe);
@@ -2523,6 +2689,33 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
             }
         }
         return props;
+    }
+
+
+    /**
+     * Replaces the semicolons that separate the pairs of a connection-properties string with new lines, leaving an
+     * escaped semicolon ({@code \;}) intact for the {@link Properties} reader to decode. A semicolon is escaped when
+     * an odd number of backslashes immediately precede it, so the literal backslashes of a value such as {@code \\;}
+     * still let the semicolon separate the next pair.
+     *
+     * @param propText the connection-properties string, not {@code null}
+     *
+     * @return the string with unescaped semicolons turned into line breaks
+     */
+    private static String separateConnectionProperties(String propText) {
+        StringBuilder separated = new StringBuilder(propText.length());
+        boolean escaped = false;
+        for (int i = 0; i < propText.length(); i++) {
+            char c = propText.charAt(i);
+            if (c == '\\') {
+                escaped = !escaped;
+                separated.append(c);
+            } else {
+                separated.append(c == ';' && !escaped ? '\n' : c);
+                escaped = false;
+            }
+        }
+        return separated.toString();
     }
 
     @Override
@@ -2554,6 +2747,16 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
     @Override
     public boolean getRollbackOnReturn() {
         return this.rollbackOnReturn;
+    }
+
+    @Override
+    public void setRollbackOnAbandon(boolean rollbackOnAbandon) {
+        this.rollbackOnAbandon = rollbackOnAbandon;
+    }
+
+    @Override
+    public boolean getRollbackOnAbandon() {
+        return this.rollbackOnAbandon;
     }
 
     /**
@@ -2655,68 +2858,55 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
         // of another generation.
         synchronized (from) {
             PoolProperties copy = new PoolProperties(from.name);
-            copy.dbProperties = from.dbProperties == null ? null : PoolUtilities.clone(from.dbProperties);
-            copy.url = from.url;
-            copy.driverClassName = from.driverClassName;
-            copy.defaultAutoCommit = from.defaultAutoCommit;
-            copy.defaultReadOnly = from.defaultReadOnly;
-            copy.defaultTransactionIsolation = from.defaultTransactionIsolation;
-            copy.defaultCatalog = from.defaultCatalog;
-            copy.connectionProperties = from.connectionProperties;
-            copy.connectionPropertyKeys = from.connectionPropertyKeys == null ? null
-                    : new HashSet<>(from.connectionPropertyKeys);
-            copy.initialSize = from.initialSize;
-            copy.maxActive = from.maxActive;
-            copy.maxIdle = from.maxIdle;
-            copy.minIdle = from.minIdle;
-            copy.maxWait = from.maxWait;
-            copy.validationQuery = from.validationQuery;
-            copy.validationQueryTimeout = from.validationQueryTimeout;
-            copy.validatorClassName = from.validatorClassName;
-            copy.validator = from.validator;
-            copy.testOnBorrow = from.testOnBorrow;
-            copy.testOnReturn = from.testOnReturn;
-            copy.testWhileIdle = from.testWhileIdle;
-            copy.timeBetweenEvictionRunsMillis = from.timeBetweenEvictionRunsMillis;
-            copy.numTestsPerEvictionRun = from.numTestsPerEvictionRun;
-            copy.minEvictableIdleTimeMillis = from.minEvictableIdleTimeMillis;
-            copy.accessToUnderlyingConnectionAllowed = from.accessToUnderlyingConnectionAllowed;
-            copy.removeAbandoned = from.removeAbandoned;
-            copy.removeAbandonedTimeout = from.removeAbandonedTimeout;
-            copy.logAbandoned = from.logAbandoned;
-            copy.password = from.password;
-            copy.passwordCleared = from.passwordCleared;
-            copy.username = from.username;
-            copy.usernameCleared = from.usernameCleared;
-            copy.validationInterval = from.validationInterval;
-            copy.jmxEnabled = from.jmxEnabled;
-            copy.initSQL = from.initSQL;
-            copy.testOnConnect = from.testOnConnect;
-            copy.jdbcInterceptors = from.jdbcInterceptors;
-            copy.fairQueue = from.fairQueue;
-            copy.useEquals = from.useEquals;
-            copy.abandonWhenPercentageFull = from.abandonWhenPercentageFull;
-            copy.maxAge = from.maxAge;
-            copy.useLock = from.useLock;
-            if (from.interceptors != null) {
-                InterceptorDefinition[] copies = new InterceptorDefinition[from.interceptors.length];
-                for (int i = 0; i < from.interceptors.length; i++) {
-                    copies[i] = from.interceptors[i] == null ? null : from.interceptors[i].copy();
-                }
-                copy.interceptors = copies;
-            }
-            copy.suspectTimeout = from.suspectTimeout;
-            copy.dataSource = from.dataSource;
-            copy.dataSourceJNDI = from.dataSourceJNDI;
-            copy.alternateUsernameAllowed = from.alternateUsernameAllowed;
-            copy.commitOnReturn = from.commitOnReturn;
-            copy.rollbackOnReturn = from.rollbackOnReturn;
-            copy.useDisposableConnectionFacade = from.useDisposableConnectionFacade;
-            copy.logValidationErrors = from.logValidationErrors;
-            copy.propagateInterruptState = from.propagateInterruptState;
-            copy.ignoreExceptionOnPreLoad = from.ignoreExceptionOnPreLoad;
-            copy.useStatementFacade = from.useStatementFacade;
+            copyFields(copy, from);
             return copy;
+        }
+    }
+
+
+    /**
+     * Copies every non-static field of the plain configuration into the target. Reflection keeps scalar fields in step
+     * with the class automatically; the mutable collections and arrays need explicit deep copies. The caller holds the
+     * source monitor.
+     *
+     * @param target the plain copy to populate
+     * @param source the configuration to copy
+     */
+    private static void copyFields(PoolProperties target, PoolProperties source) {
+        try {
+            for (Field field : PoolProperties.class.getDeclaredFields()) {
+                if (Modifier.isStatic(field.getModifiers())) {
+                    continue;
+                }
+                field.setAccessible(true);
+                Object value = field.get(source);
+                switch (field.getName()) {
+                    case "dbProperties":
+                        value = value == null ? null : PoolUtilities.clone((Properties) value);
+                        break;
+                    case "connectionPropertyKeys":
+                        value = value == null ? null : new HashSet<>((Set<?>) value);
+                        break;
+                    case "initSQLs":
+                        value = value == null ? null : ((String[]) value).clone();
+                        break;
+                    case "interceptors":
+                        InterceptorDefinition[] definitions = (InterceptorDefinition[]) value;
+                        if (definitions != null) {
+                            InterceptorDefinition[] copies = new InterceptorDefinition[definitions.length];
+                            for (int i = 0; i < definitions.length; i++) {
+                                copies[i] = definitions[i] == null ? null : definitions[i].copy();
+                            }
+                            value = copies;
+                        }
+                        break;
+                    default:
+                        break;
+                }
+                field.set(target, value);
+            }
+        } catch (IllegalAccessException x) {
+            throw new IllegalStateException(MessageFactory.get("poolProperties.snapshotCopyFailed"), x);
         }
     }
 
@@ -2747,6 +2937,9 @@ public class PoolProperties implements PoolConfiguration, Cloneable, Serializabl
                 copies[i] = definitions[i] == null ? null : definitions[i].copy();
             }
             clone.interceptors = copies;
+        }
+        if (clone.initSQLs != null) {
+            clone.initSQLs = clone.initSQLs.clone();
         }
         Set<String> keys = clone.connectionPropertyKeys;
         if (keys != null && !keys.isEmpty()) {

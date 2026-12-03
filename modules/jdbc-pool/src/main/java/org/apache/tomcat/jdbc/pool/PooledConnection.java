@@ -268,13 +268,27 @@ public class PooledConnection implements PooledConnectionMBean {
      *                          {@link java.sql.Connection#setReadOnly(boolean)} fails.
      */
     public void connect() throws SQLException {
+        connect(connectConfiguration());
+    }
+
+
+    /**
+     * Connects using one configuration generation. The generation decides the data source or driver route, the URL and
+     * driver properties, the default connection state, and the interceptor configuration used when no chain exists yet.
+     * Callers that must pair credentials or other decisions with the connect use this overload so a concurrent live
+     * reconfiguration cannot mix two generations in one attempt.
+     *
+     * @param configuration the configuration generation this connect reads
+     *
+     * @throws SQLException if the connection cannot be established
+     */
+    private void connect(PoolConfiguration configuration) throws SQLException {
         if (released.get()) {
             throw new SQLException(MessageFactory.get("pooledConnection.cannotReestablish"));
         }
         if (parent != null && parent.isClosed()) {
             throw new SQLException(MessageFactory.get("connectionPool.poolClosed"));
         }
-        PoolConfiguration configuration = connectConfiguration();
         if (connection != null || xaConnection != null || cpdsConnection != null) {
             try {
                 this.disconnect(false);
@@ -304,7 +318,7 @@ public class PooledConnection implements PooledConnectionMBean {
             }
 
             // Set up the default state, unless we expect the interceptor to do it
-            if (!hasConnectionStateInterceptor()) {
+            if (!hasConnectionStateInterceptor(configuration)) {
                 if (configuration.getDefaultTransactionIsolation() != DataSourceFactory.UNKNOWN_TRANSACTIONISOLATION) {
                     connection.setTransactionIsolation(configuration.getDefaultTransactionIsolation());
                 }
@@ -411,13 +425,22 @@ public class PooledConnection implements PooledConnectionMBean {
      * @return <code>true</code> if a {@link ConnectionState} interceptor is configured
      */
     private boolean hasConnectionStateInterceptor() {
-        // Once a chain has been built, the connection keeps it for its whole
-        // life; a live jdbcInterceptors change only affects chains built
-        // later. The decision must therefore be made on the chain this
-        // connection actually runs, not on the current configuration, or a
-        // connection with a cached chain that lacks ConnectionState would
-        // skip the defaults at reconnect because the configuration now lists
-        // the interceptor that the cached chain does not contain.
+        return hasConnectionStateInterceptor(configuration());
+    }
+
+
+    /**
+     * Whether the given configuration generation supplies a {@link ConnectionState} interceptor for a connection whose
+     * chain has not been built yet, or the cached chain itself contains one. The cached chain is authoritative once it
+     * exists: a live interceptor change only affects chains built later, so a connection with a cached chain that lacks
+     * ConnectionState must keep applying the defaults at reconnect even when the current configuration now lists the
+     * interceptor.
+     *
+     * @param configuration the configuration generation this decision reads
+     *
+     * @return {@code true} when a {@link ConnectionState} interceptor is configured
+     */
+    private boolean hasConnectionStateInterceptor(PoolConfiguration configuration) {
         JdbcInterceptor interceptor = handler;
         if (interceptor != null) {
             while (interceptor != null) {
@@ -428,9 +451,9 @@ public class PooledConnection implements PooledConnectionMBean {
             }
             return false;
         }
-        // A connection with no chain yet will build one from the current
-        // configuration during setup.
-        for (PoolProperties.InterceptorDefinition definition : configuration().getJdbcInterceptorsAsArray()) {
+        // A connection with no chain yet will build one from this
+        // configuration generation during setup.
+        for (PoolProperties.InterceptorDefinition definition : configuration.getJdbcInterceptorsAsArray()) {
             try {
                 if (ConnectionState.class.isAssignableFrom(definition.getInterceptorClass())) {
                     return true;
@@ -442,6 +465,26 @@ public class PooledConnection implements PooledConnectionMBean {
         }
         return false;
     }
+
+    /**
+     * Returns a credential staged in the attribute map, or stores and returns the configured value when the attribute
+     * is absent. A present entry is authoritative even when its value is null; only the absence of the key falls back
+     * to the configuration.
+     *
+     * @param key            the attribute key
+     * @param configuredValue the configuration value to stage when the attribute is absent
+     *
+     * @return the staged or configured credential
+     */
+    private String attributeOrConfiguredCredential(String key, String configuredValue) {
+        Map<Object, Object> attributes = getAttributes();
+        if (attributes.containsKey(key)) {
+            return (String) attributes.get(key);
+        }
+        attributes.put(key, configuredValue);
+        return configuredValue;
+    }
+
 
     /**
      * Connects using the configured DataSource.
@@ -468,18 +511,8 @@ public class PooledConnection implements PooledConnectionMBean {
         // snapshot is immutable, so the same block only makes the read atomic
         // for a custom configuration.
         synchronized (configuration) {
-            if (getAttributes().containsKey(PROP_USER)) {
-                usr = (String) getAttributes().get(PROP_USER);
-            } else {
-                usr = configuration.getUsername();
-                getAttributes().put(PROP_USER, usr);
-            }
-            if (getAttributes().containsKey(PROP_PASSWORD)) {
-                pwd = (String) getAttributes().get(PROP_PASSWORD);
-            } else {
-                pwd = configuration.getPassword();
-                getAttributes().put(PROP_PASSWORD, pwd);
-            }
+            usr = attributeOrConfiguredCredential(PROP_USER, configuration.getUsername());
+            pwd = attributeOrConfiguredCredential(PROP_PASSWORD, configuration.getPassword());
         }
         Object dataSource = configuration.getDataSource();
         if (dataSource instanceof javax.sql.XADataSource) {
@@ -718,22 +751,12 @@ public class PooledConnection implements PooledConnectionMBean {
             } else {
                 properties = PoolUtilities.clone(dbProperties);
             }
-            if (getAttributes().containsKey(PROP_USER)) {
-                usr = (String) getAttributes().get(PROP_USER);
-            } else {
-                usr = configuration.getUsername();
-                getAttributes().put(PROP_USER, usr);
-            }
-            if (getAttributes().containsKey(PROP_PASSWORD)) {
-                pwd = (String) getAttributes().get(PROP_PASSWORD);
-            } else {
-                pwd = configuration.getPassword();
-                getAttributes().put(PROP_PASSWORD, pwd);
-            }
+            usr = attributeOrConfiguredCredential(PROP_USER, configuration.getUsername());
+            pwd = attributeOrConfiguredCredential(PROP_PASSWORD, configuration.getPassword());
         }
         // The overlay is the credential setters' every-spelling rule at the
         // last boundary: while a credential field is set its value replaces
-        // every spelling of the key, so a superseded pass, pwd, PASSWORD or
+        // every spelling of the key, so a superseded pass, pwd, passwd, PASSWORD or
         // USER entry in the live collection cannot reach the driver next to
         // the canonical one. With the field unset nothing is removed: the
         // entry in the collection is then the one the driver gets, as
@@ -932,7 +955,7 @@ public class PooledConnection implements PooledConnectionMBean {
         }
 
         try {
-            connect();
+            connect(configuration);
         } catch (Throwable x) {
             // A connect can fail after it established the session - the
             // default state it applies to a new session can be refused, or a
@@ -1113,6 +1136,14 @@ public class PooledConnection implements PooledConnectionMBean {
         java.sql.Connection session;
         javax.sql.XAConnection xa;
         javax.sql.PooledConnection cpds;
+        if (finalize) {
+            // The terminal notification clears the cached credentials even
+            // when there is no session left to close below. A failed connect
+            // marks the connection discarded with all session fields null, so
+            // the early return in the monitor would otherwise skip this block.
+            attributes.remove(PROP_USER);
+            attributes.remove(PROP_PASSWORD);
+        }
         // Take the terminal session out of the fields under the monitor shared
         // with the release claim and the connect completion check. Only this
         // call captures it, so a concurrent release/connect/post-connect
@@ -1150,14 +1181,6 @@ public class PooledConnection implements PooledConnectionMBean {
             // Close any handle too: an XA/CPDS handle owns the physical
             // session even when obtaining its logical connection failed.
             closeSession(session, xa, cpds);
-        }
-        if (finalize) {
-            // The terminal release ends the connection's ability to renew
-            // itself, so the cached credentials have no further use and must
-            // not stay in the attribute map of an object other code may still
-            // hold.
-            attributes.remove(PROP_USER);
-            attributes.remove(PROP_PASSWORD);
         }
         // The chain's teardown reset is delivered once, by the release that
         // clears the handler after it has freed the pool slot - see
@@ -1289,8 +1312,7 @@ public class PooledConnection implements PooledConnectionMBean {
             return true;
         } else if (action == VALIDATE_INIT && configuration.isTestOnConnect()) {
             return true;
-        } else if (action == VALIDATE_INIT &&
-                PoolProperties.configuredStatement(configuration.getInitSQL()) != null) {
+        } else if (action == VALIDATE_INIT && PoolProperties.hasInitSQL(configuration)) {
             return true;
         } else {
             return false;
@@ -1317,11 +1339,12 @@ public class PooledConnection implements PooledConnectionMBean {
      * @param validateAction the action used. One of {@link #VALIDATE_BORROW}, {@link #VALIDATE_IDLE},
      *                           {@link #VALIDATE_INIT} or {@link #VALIDATE_RETURN}
      * @param sql            the SQL to be used during validation. If the {@link PoolConfiguration#setInitSQL(String)}
-     *                           has been called with a statement and the action is {@link #VALIDATE_INIT} the init SQL
-     *                           will be used for validation, and a blank argument, like a blank configured statement,
-     *                           reads as no statement. Whether anything runs at all is the action's own configuration
-     *                           that decides: for an action the pool has not enabled, this method returns true without
-     *                           executing the statement or touching the connection.
+     *                           or {@link PoolConfiguration#setInitSQLs(java.util.Collection)} has configured
+     *                           initialization work and the action is {@link #VALIDATE_INIT}, that work is used for
+     *                           validation, and a blank argument, like a blank configured statement, reads as no
+     *                           statement. Whether anything runs at all is the action's own configuration that decides:
+     *                           for an action the pool has not enabled, this method returns true without executing the
+     *                           statement or touching the connection.
      *
      * @return true if the connection was validated successfully. It returns true even if validation was not performed,
      *             such as when {@link PoolConfiguration#setValidationInterval(long)} has been called with a positive
@@ -1337,7 +1360,8 @@ public class PooledConnection implements PooledConnectionMBean {
      *             the one the check itself may have started, or one a previous borrower left open. A read-only check is
      *             ended with a rollback, never with a commit: a pool health check must not commit application work the
      *             application itself never committed. The one exception is the {@link #VALIDATE_INIT} execution of the
-     *             configured {@link PoolConfiguration#getInitSQL() init SQL}: that query is not a check but the pool's
+     *             configured {@link PoolConfiguration#getInitSQL() init SQL} or
+     *             {@link PoolConfiguration#getInitSQLs() init SQL statements}: that work is not a check but the pool's
      *             own initialization of the session it has just established, so its transaction is ended with a commit
      *             and the initialization persists for the connection's lifetime. When the transaction cannot be ended -
      *             by the commit or by the rollback - the session state is unknown, so the validation is reported as
@@ -1424,19 +1448,17 @@ public class PooledConnection implements PooledConnectionMBean {
         // connection's lifetime. The pool only ever runs the init action on a
         // session that connect() established moments ago, so the transaction
         // this execution opens is the pool's own initialization work, and
-        // nothing a borrower could have left behind on it.
-        String initSql = PoolProperties.configuredStatement(configuration.getInitSQL());
-        boolean executingInitSql = validateAction == VALIDATE_INIT && initSql != null;
+        // nothing a borrower could have left behind on it. The statements are
+        // read once, so a live configuration change cannot switch from the
+        // single init SQL to a list (or back) midway through the work.
+        String[] initSQLs = PoolProperties.initStatements(configuration);
+        boolean executingInitSql = validateAction == VALIDATE_INIT && initSQLs.length > 0;
 
-        if (executingInitSql) {
-            query = initSql;
-        }
-
-        if (query == null) {
+        if (!executingInitSql && query == null) {
             query = PoolProperties.configuredStatement(configuration.getValidationQuery());
         }
 
-        if (query == null) {
+        if (!executingInitSql && query == null) {
             boolean transactionTerminated = false;
             int validationQueryTimeout = configuration.getValidationQueryTimeout();
             if (validationQueryTimeout < 0) {
@@ -1511,6 +1533,20 @@ public class PooledConnection implements PooledConnectionMBean {
         boolean transactionTerminated = false;
         Statement stmt = null;
         try {
+            if (executingInitSql && hasConnectionStateInterceptor()) {
+                // A ConnectionState interceptor deliberately defers the
+                // configured defaults to the borrow-time reset, but the init
+                // SQL runs before the first borrow. Apply the configured
+                // auto-commit state here as well, so the statements share one
+                // transaction and the commit/rollback below has a transaction
+                // to terminate even when the interceptor owns the defaults.
+                // Without the interceptor the connect path has already applied
+                // the value, and an extra driver round trip is not wanted.
+                Boolean defaultAutoCommit = configuration.getDefaultAutoCommit();
+                if (defaultAutoCommit != null) {
+                    connection.setAutoCommit(defaultAutoCommit.booleanValue());
+                }
+            }
             stmt = connection.createStatement();
 
             int validationQueryTimeout = configuration.getValidationQueryTimeout();
@@ -1518,7 +1554,13 @@ public class PooledConnection implements PooledConnectionMBean {
                 stmt.setQueryTimeout(validationQueryTimeout);
             }
 
-            stmt.execute(query);
+            if (executingInitSql) {
+                for (String initSql : initSQLs) {
+                    stmt.execute(initSql);
+                }
+            } else {
+                stmt.execute(query);
+            }
             stmt.close();
             this.lastValidated = System.currentTimeMillis();
             if (executingInitSql) {

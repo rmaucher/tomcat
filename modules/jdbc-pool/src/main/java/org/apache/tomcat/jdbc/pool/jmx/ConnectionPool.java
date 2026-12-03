@@ -16,6 +16,7 @@
 package org.apache.tomcat.jdbc.pool.jmx;
 
 import java.lang.ref.WeakReference;
+import java.util.Collection;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -531,7 +532,7 @@ public class ConnectionPool extends NotificationBroadcasterSupport implements Co
     /**
      * Returns a copy of the database properties with the credential entries removed, so the JMX surface does not
      * expose the plaintext password while {@link #getPassword()} is explicitly masked. A credential entry is one whose
-     * key is {@code password}, {@code pass} or {@code pwd}, ignoring case and surrounding whitespace. A configuration
+     * key is {@code password}, {@code pass}, {@code pwd} or {@code passwd}, ignoring case and surrounding whitespace. A configuration
      * whose database properties are {@code null} - a state {@link PoolConfiguration#setDbProperties(Properties)}
      * accepts - has nothing to mask, so this returns {@code null}. {@inheritDoc}
      * <p>
@@ -580,6 +581,11 @@ public class ConnectionPool extends NotificationBroadcasterSupport implements Co
     @Override
     public String getInitSQL() {
         return getPoolProperties().getInitSQL();
+    }
+
+    @Override
+    public Collection<String> getInitSQLs() {
+        return getPoolProperties().getInitSQLs();
     }
 
     /**
@@ -938,6 +944,12 @@ public class ConnectionPool extends NotificationBroadcasterSupport implements Co
     }
 
 
+    @Override
+    public void setInitSQLs(Collection<String> initSQLs) {
+        getPoolProperties().setInitSQLs(initSQLs);
+    }
+
+
     /**
      * Refuses the write. A live interceptor change is accepted through the data source bean
      * ({@link org.apache.tomcat.jdbc.pool.DataSourceProxy#setJdbcInterceptors(String)}), which is the authoritative
@@ -1256,6 +1268,16 @@ public class ConnectionPool extends NotificationBroadcasterSupport implements Co
     @Override
     public boolean getRollbackOnReturn() {
         return getPoolProperties().getRollbackOnReturn();
+    }
+
+    @Override
+    public void setRollbackOnAbandon(boolean rollbackOnAbandon) {
+        getPoolProperties().setRollbackOnAbandon(rollbackOnAbandon);
+    }
+
+    @Override
+    public boolean getRollbackOnAbandon() {
+        return getPoolProperties().getRollbackOnAbandon();
     }
 
     /**
