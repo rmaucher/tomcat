@@ -202,9 +202,12 @@ public class QuicCertificateManager {
      * @param protocolSupplier Supplies the application protocol whose ALPN
      *                         identifiers are negotiated; may return
      *                         {@code null} before one is configured
-     * @param hostResolver     Maps a lower-cased SNI host name to its
-     *                         {@link SSLHostConfig}, returning {@code null}
-     *                         when no host resolves
+     * @param hostResolver     Optional alias resolver mapping a lower-cased
+     *                         SNI host name to its {@link SSLHostConfig}, or
+     *                         {@code null}. Host resolution primarily uses the
+     *                         immutable certificate snapshot; a resolver
+     *                         result is accepted only if that host also exists
+     *                         in the snapshot
      */
     public QuicCertificateManager(Supplier<String> nameSupplier,
             Supplier<QuicProtocol> protocolSupplier,
@@ -219,7 +222,10 @@ public class QuicCertificateManager {
      * @param nameSupplier     Supplies the endpoint name for logging
      * @param protocolSupplier Supplies the application protocol whose ALPN
      *                         identifiers are negotiated
-     * @param hostResolver     Maps an SNI host name to its host configuration
+     * @param hostResolver     Optional alias resolver mapping an SNI host name
+     *                         to its host configuration, or {@code null}.
+     *                         Results are validated against the certificate
+     *                         snapshot
      * @param sslMethod        The SSL method to use, or {@code null} for the
      *                         OpenSSL QUIC server method
      */
@@ -415,8 +421,9 @@ public class QuicCertificateManager {
                         QuicBindings.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER,
                 MemorySegment.NULL);
         if (ctxModeRc == 0) {
-            throw new java.io.IOException(
-                    sm.getString("quicEndpoint.contextCreateError"));
+            throw new java.io.IOException(sm.getString(
+                    "quicEndpoint.contextWriteModeSetError",
+                    Long.valueOf(ctxModeRc)));
         }
 
         applyPskOnlyOptions();
@@ -666,6 +673,10 @@ public class QuicCertificateManager {
             try {
                 openssl_h.SSL_CTX_free(sslCtx);
             } catch (Throwable t) {
+                // Bind-resource cleanup must still continue, but a generated
+                // binding failure has to mark the generation failed instead of
+                // being debug-logged and forgotten.
+                reportFatalFailure(t);
                 ExceptionUtils.handleThrowable(t);
                 if (log.isDebugEnabled()) {
                     log.debug("Error freeing QUIC SSL_CTX during bind cleanup",
@@ -1094,10 +1105,19 @@ public class QuicCertificateManager {
 
     /**
      * Resolves the host a connection is served by, the single shared form of
-     * "server name (if any) -&gt; lower-case -&gt; endpoint host resolver
+     * "server name (if any) -&gt; lower-case -&gt; snapshot host lookup
      * -&gt; default-host fallback" used by both the SNI certificate callback
      * and the pre-shared key find-session callback, so the two cannot drift
      * apart.
+     * <p>
+     * The lookup is deliberately performed against the immutable
+     * {@link QuicCertConfig} snapshot rather than the endpoint's live
+     * {@link SSLHostConfig} map. Certificate management mutates that map
+     * before the native snapshot swap; resolving from the live map during that
+     * window could return a host with no entries in the old snapshot (or the
+     * default key for a just-removed host). The optional host resolver is used
+     * only for additional alias mappings, and its result is accepted only when
+     * that host key is also present in the snapshot.
      *
      * @param ssl    The connection SSL object
      * @param config The current configuration snapshot
@@ -1132,13 +1152,52 @@ public class QuicCertificateManager {
             // of falling back to the default host's identity.
             return null;
         }
-        SSLHostConfig hostConfig = hostResolver.apply(name);
-        if (hostConfig == null) {
-            // No host resolved at all (no default configured): previous
-            // behaviour, serve the default host's material.
-            return config.defaultHostName;
+
+        String snapshotKey = resolveSnapshotHostKey(config, name);
+        if (snapshotKey != null) {
+            return snapshotKey;
         }
-        return hostConfig.getHostName().toLowerCase(Locale.ENGLISH);
+
+        // Optional alias resolver compatibility. Its result is only used when
+        // the host is present in the same snapshot, so a host added to the
+        // live management map during a reload cannot be selected before the
+        // native snapshot containing it is installed.
+        if (hostResolver != null) {
+            SSLHostConfig hostConfig = hostResolver.apply(name);
+            if (hostConfig != null) {
+                String hostKey =
+                        hostConfig.getHostName().toLowerCase(Locale.ENGLISH);
+                if (config.certsByHost.containsKey(hostKey)) {
+                    return hostKey;
+                }
+            }
+        }
+        return config.defaultHostName;
+    }
+
+
+    /**
+     * Exact/wildcard host lookup within the immutable certificate snapshot,
+     * matching the base endpoint's resolution order.
+     *
+     * @param config The configuration snapshot
+     * @param name   The lower-cased SNI host name
+     *
+     * @return The matching snapshot key, or {@code null} when no host matches
+     */
+    private static String resolveSnapshotHostKey(QuicCertConfig config,
+            String name) {
+        if (config.certsByHost.containsKey(name)) {
+            return name;
+        }
+        int indexOfDot = name.indexOf('.');
+        if (indexOfDot > -1) {
+            String wildcard = "*" + name.substring(indexOfDot);
+            if (config.certsByHost.containsKey(wildcard)) {
+                return wildcard;
+            }
+        }
+        return null;
     }
 
 
@@ -1307,43 +1366,52 @@ public class QuicCertificateManager {
      *         handshake then proceeds without pre-shared key authentication)
      */
     private OpenSSLPreSharedKeySelector resolvePskSelector(MemorySegment ssl) {
-        QuicCertConfig config = certConfig;
-        if (config == null) {
-            return null;
+        try {
+            QuicCertConfig config = certConfig;
+            if (config == null) {
+                return null;
+            }
+            // Resolve the serving host once and use it for both the certificate
+            // entries and the PSK selector instead of reading the native SNI
+            // value twice per PSK handshake.
+            String hostKey = resolveServingHostKey(ssl, config);
+            if (hostKey == null) {
+                // Invalid SNI: do not offer a PSK identity. The SNI callback then
+                // rejects the handshake fail-closed.
+                return null;
+            }
+            if (!applyCertEntries(ssl, resolveCertEntries(config, hostKey))) {
+                // Do not offer a PSK identity after the configured certificate
+                // material failed to apply: that would let a certificate host
+                // complete the handshake with pre-shared-key authentication
+                // instead. The SNI callback runs later and rejects the handshake
+                // when it cannot apply the material either. Note that a client
+                // that offered a PSK identity may be terminated by OpenSSL's PSK
+                // parser before that callback if no certificate was applied here.
+                return null;
+            }
+            if (pskOptionMisaligned) {
+                // The certificate entries were applied above, so a client that
+                // offered an unresolvable PSK identity can still fall back to the
+                // certificate handshake. Do not offer PSK identities: the endpoint
+                // cannot know whether a PSK handshake would be non-forward-secret.
+                return null;
+            }
+            OpenSSLPreSharedKeySelector selector =
+                    config.pskByHost.get(hostKey);
+            if (selector == null && hostKey.equals(config.defaultHostName)) {
+                // The name resolved to the default host itself (or fell back to
+                // it): its keys apply, which may be none.
+                return config.defaultPskSelector;
+            }
+            return selector;
+        } catch (RuntimeException | Error t) {
+            // The find-session upcall catches this and rejects the identity.
+            // Notify the endpoint's fatal-binding handler first: an SNI read
+            // failure caused by a broken generated binding must fail the
+            // generation, not just one PSK handshake.
+            reportFatalFailure(t);
+            throw t;
         }
-        // Resolve the serving host once and use it for both the certificate
-        // entries and the PSK selector instead of reading the native SNI
-        // value twice per PSK handshake.
-        String hostKey = resolveServingHostKey(ssl, config);
-        if (hostKey == null) {
-            // Invalid SNI: do not offer a PSK identity. The SNI callback then
-            // rejects the handshake fail-closed.
-            return null;
-        }
-        if (!applyCertEntries(ssl, resolveCertEntries(config, hostKey))) {
-            // Do not offer a PSK identity after the configured certificate
-            // material failed to apply: that would let a certificate host
-            // complete the handshake with pre-shared-key authentication
-            // instead. The SNI callback runs later and rejects the handshake
-            // when it cannot apply the material either. Note that a client
-            // that offered a PSK identity may be terminated by OpenSSL's PSK
-            // parser before that callback if no certificate was applied here.
-            return null;
-        }
-        if (pskOptionMisaligned) {
-            // The certificate entries were applied above, so a client that
-            // offered an unresolvable PSK identity can still fall back to the
-            // certificate handshake. Do not offer PSK identities: the endpoint
-            // cannot know whether a PSK handshake would be non-forward-secret.
-            return null;
-        }
-        OpenSSLPreSharedKeySelector selector =
-                config.pskByHost.get(hostKey);
-        if (selector == null && hostKey.equals(config.defaultHostName)) {
-            // The name resolved to the default host itself (or fell back to
-            // it): its keys apply, which may be none.
-            return config.defaultPskSelector;
-        }
-        return selector;
     }
 }

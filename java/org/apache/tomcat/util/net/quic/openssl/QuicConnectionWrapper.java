@@ -31,6 +31,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.apache.juli.logging.Log;
 import org.apache.juli.logging.LogFactory;
@@ -59,9 +60,23 @@ public class QuicConnectionWrapper implements QuicConnection {
     private static final Cleaner cleaner = Cleaner.create();
 
     /**
+     * Process-wide sequence for opaque transport connection identifiers. The
+     * public OpenSSL QUIC API does not expose the wire connection ID, so this
+     * identifier is not a QUIC wire value; it is unique for the JVM lifetime
+     * and must never be derived from a native pointer.
+     */
+    private static final AtomicLong CONNECTION_ID_SEQUENCE = new AtomicLong();
+
+    /**
      * The native SSL* pointer for this connection.
      */
     private final MemorySegment ssl;
+
+    /**
+     * Opaque, process-unique connection identifier returned by
+     * {@link #getConnectionId()}.
+     */
+    private final String connectionId;
 
     /**
      * Poll item for this connection.
@@ -462,6 +477,8 @@ public class QuicConnectionWrapper implements QuicConnection {
     public QuicConnectionWrapper(MemorySegment ssl,
             ConcurrentLinkedQueue<DeferredConnectionFree> cleanerConnectionFrees) {
         this.ssl = ssl;
+        this.connectionId = Long.toHexString(
+                CONNECTION_ID_SEQUENCE.incrementAndGet());
         this.closing = false;
         this.closed = false;
 
@@ -612,13 +629,13 @@ public class QuicConnectionWrapper implements QuicConnection {
 
     /**
      * Returns a stable identifier for this connection. The public OpenSSL
-     * QUIC API does not expose the wire QUIC connection ID, so the native
-     * connection handle address is used as the transport-specific opaque
-     * identifier. It is stable for the lifetime of the connection.
+     * QUIC API does not expose the wire QUIC connection ID, so a
+     * process-unique opaque identifier is used instead. It is stable for the
+     * lifetime of the connection and is never derived from a native address.
      */
     @Override
     public String getConnectionId() {
-        return Long.toHexString(getSslAddress());
+        return connectionId;
     }
 
 
@@ -1280,7 +1297,11 @@ public class QuicConnectionWrapper implements QuicConnection {
                 // The stream can never accept these bytes: consume them so
                 // the caller drops its pending state instead of retrying
                 // forever. The connection's terminal path is already running.
+                // OpenSSL raised SSL_R_STREAM_FINISHED/RESET/RECV_ONLY for
+                // this write; drain the handled error before returning so it
+                // cannot fill the per-thread ERR ring.
                 data.position(startPos + len);
+                QuicDiagnostics.clearErrorQueue();
                 return len;
             }
             if (!wouldBlock) {
@@ -1441,7 +1462,7 @@ public class QuicConnectionWrapper implements QuicConnection {
                 }
                 ExceptionUtils.handleThrowable(t);
                 log.warn(sm.getString("quicEndpoint.streamTeardownError",
-                        Long.toHexString(stream.getSslAddress())), t);
+                        Long.toHexString(stream.getStreamId())), t);
             }
         }
         if (!failed && !hasStreamFreeFailure()) {
@@ -1454,7 +1475,7 @@ public class QuicConnectionWrapper implements QuicConnection {
 
     @Override
     public String toString() {
-        return "QuicConnection[ssl=0x" + Long.toHexString(ssl.address()) +
+        return "QuicConnection[id=" + connectionId +
                 ",streams=" + streams.size() +
                 ",protocol=" + negotiatedProtocol + "]";
     }

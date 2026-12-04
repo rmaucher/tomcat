@@ -19,6 +19,7 @@ package org.apache.tomcat.util.net.quic.openssl;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
@@ -249,8 +250,15 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      *               drains
      */
     void queueStreamDrain(QuicStreamWrapper stream) {
-        stream.setStreamDrainDeadlineIfUnset(
-                System.currentTimeMillis() + STREAM_DRAIN_TIMEOUT_MS);
+        long timeoutNanos =
+                TimeUnit.MILLISECONDS.toNanos(STREAM_DRAIN_TIMEOUT_MS);
+        long deadline;
+        try {
+            deadline = Math.addExact(System.nanoTime(), timeoutNanos);
+        } catch (ArithmeticException e) {
+            deadline = Long.MAX_VALUE;
+        }
+        stream.setStreamDrainDeadlineIfUnsetNanos(deadline);
         pendingStreamDrains.add(stream);
     }
 
@@ -303,12 +311,20 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
                         (forceFreeConn != null && forceFreeConn == conn) ||
                         conn == null || conn.isClosing() || conn.isClosed() ||
                         conn.isFreed();
-                long used = force ? 0L
+                // A receive-only stream has no send buffer. Querying the write
+                // buffer statistic for it is rejected by OpenSSL with
+                // SSL_R_STREAM_RECV_ONLY (the binding returns -1), which must
+                // not be treated as "bytes may still be unacknowledged": a
+                // finite FIN/reset on a client unidirectional stream would
+                // otherwise be retained until the drain deadline and fail the
+                // whole connection. Such a stream therefore has nothing to
+                // drain and can be freed immediately.
+                long used = force || !stream.isWritable() ? 0L
                         : QuicBindings.SSL_get_stream_write_buf_used(stream.getSsl());
                 if (used != 0L) {
-                    long deadline = stream.getStreamDrainDeadlineMs();
+                    long deadline = stream.getStreamDrainDeadlineNanos();
                     if (!force && deadline != 0L &&
-                            System.currentTimeMillis() >= deadline) {
+                            System.nanoTime() >= deadline) {
                         // The peer did not acknowledge the stream's send
                         // buffer within the bounded wait. Keeping the SSL any
                         // longer lets a peer that withholds ACKs while sending

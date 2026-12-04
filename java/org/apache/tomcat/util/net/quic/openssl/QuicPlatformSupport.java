@@ -111,6 +111,18 @@ abstract class QuicPlatformSupport {
                     sm.getString("quicPlatform.disabled"));
         }
         if ("linux".equalsIgnoreCase(value)) {
+            // The explicit override cannot override the operating system: the
+            // Linux implementation owns Linux ABI layouts and libc symbols.
+            // Fail closed on another OS instead of selecting an implementation
+            // whose native calls could corrupt memory even if the symbol probe
+            // happened to succeed.
+            String osName = System.getProperty("os.name", "")
+                    .toLowerCase(Locale.ENGLISH);
+            if (!osName.startsWith("linux")) {
+                return new QuicPlatformUnavailable(value,
+                        System.getProperty("os.arch", ""),
+                        sm.getString("quicPlatform.unsupportedOs", value));
+            }
             return selectLinux();
         }
         // macOS/BSD/Windows implementations are future work. Keep the names

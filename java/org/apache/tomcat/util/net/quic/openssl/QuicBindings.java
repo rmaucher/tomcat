@@ -54,7 +54,8 @@ import org.apache.tomcat.util.res.StringManager;
  * <ul>
  * <li>{@code OSSL_QUIC_server_method()}</li>
  * <li>{@code SSL_new_listener()}, {@code SSL_listen()}, {@code SSL_accept_connection()}</li>
- * <li>{@code SSL_new_stream()}, {@code SSL_accept_stream()}</li>
+ * <li>{@code SSL_new_stream()}, {@code SSL_accept_stream()},
+ *     {@code SSL_get_accept_stream_queue_len()}</li>
  * <li>{@code SSL_read_ex()}, {@code SSL_write_ex2()} (the endpoint's write
  *     path), {@code SSL_get_error()}</li>
  * <li>{@code SSL_poll()}, {@code SSL_handle_events()},
@@ -298,6 +299,30 @@ public class QuicBindings {
     public static MemorySegment SSL_accept_stream(MemorySegment conn, long flags) {
         try {
             return (MemorySegment) SSL_accept_stream$handle.invokeExact(conn, flags);
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
+    /**
+     * {@code size_t SSL_get_accept_stream_queue_len(SSL *s)}
+     * Returns the number of peer-initiated streams currently waiting in the
+     * connection's accept queue. Used by the transport stream-limit
+     * reconciliation so it only defers when the queue is actually non-empty.
+     */
+    public static final MethodHandle SSL_get_accept_stream_queue_len$handle =
+            createHandle("SSL_get_accept_stream_queue_len",
+                    FunctionDescriptor.of(ABI.sizeT(), openssl_h.C_POINTER));
+
+    /**
+     * {@code size_t SSL_get_accept_stream_queue_len(SSL *s)}
+     *
+     * @param ssl The QUIC connection SSL object
+     * @return The number of streams queued for acceptance
+     */
+    public static long SSL_get_accept_stream_queue_len(MemorySegment ssl) {
+        try {
+            return (long) SSL_get_accept_stream_queue_len$handle.invokeExact(ssl);
         } catch (Throwable t) {
             throw new AssertionError("should not reach here", t);
         }

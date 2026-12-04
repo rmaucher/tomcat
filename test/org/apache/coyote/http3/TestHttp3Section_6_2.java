@@ -237,6 +237,25 @@ public class TestHttp3Section_6_2 extends Http3TestBase {
 
 
     @Test
+    public void testClientUnknownUniStreamFinIgnored() throws Exception {
+        startHttp3Server();
+
+        // Stream type 0x40 is not defined by HTTP/3. RFC 9114 Section 6.2
+        // requires an unknown unidirectional stream type to be ignored. The
+        // client sends one byte and FIN, opens no request, and keeps the
+        // connection open past the endpoint's deferred-free deadline: the
+        // server must not fail the connection just because the receive-only
+        // stream has no write buffer to drain.
+        ClientOutput output = runClient(rawCommandWith(
+                "--uni", "64,AA==,1",
+                "--no-request", "--timeout", "8"),
+                CLIENT_TIMEOUT_SECONDS);
+
+        assertNoResponseOrError(output);
+    }
+
+
+    @Test
     public void testClientSettingsUnknownSettingIgnored() throws Exception {
         startHttp3Server();
 

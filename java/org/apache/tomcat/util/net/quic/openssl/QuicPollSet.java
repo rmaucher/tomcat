@@ -21,6 +21,7 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import org.apache.juli.logging.Log;
 import org.apache.juli.logging.LogFactory;
@@ -125,6 +126,15 @@ public class QuicPollSet {
     private volatile Consumer<QuicPollItem> evictedItemListener;
 
     /**
+     * Optional predicate that reports whether an existing item still belongs
+     * to a live object. When a different item is added for the same SSL
+     * address, a live existing item is retained and the new item is rejected
+     * instead of evicting the healthy registration. Poll-thread only; may be
+     * {@code null} for standalone/test sets.
+     */
+    private volatile Predicate<QuicPollItem> liveItemTest;
+
+    /**
      * Active items by slot. While the set has count members,
      * slots[0..count-1] are the current members; the remaining slots are
      * unused.
@@ -196,6 +206,36 @@ public class QuicPollSet {
     }
 
 
+    void setLiveItemTest(Predicate<QuicPollItem> liveItemTest) {
+        this.liveItemTest = liveItemTest;
+    }
+
+
+    /**
+     * Returns a stable, non-native-address identifier for a poll item for
+     * diagnostics. Connection items use the opaque connection identifier,
+     * stream items use the stream ID, and other items fall back to a Java
+     * object identity value.
+     *
+     * @param item The poll item
+     *
+     * @return The opaque item identifier
+     */
+    private static String pollItemId(QuicPollItem item) {
+        Object data = item.getAppData();
+        if (data instanceof QuicConnectionWrapper conn) {
+            return conn.getConnectionId();
+        }
+        if (data instanceof QuicStreamWrapper stream) {
+            return Long.toHexString(stream.getStreamId());
+        }
+        if (data == null) {
+            return "listener";
+        }
+        return Integer.toHexString(System.identityHashCode(item.getSsl()));
+    }
+
+
     /**
      * Closes an arena while constructing or resizing, ignoring a close
      * failure: the original allocation error is the one that must propagate.
@@ -218,11 +258,16 @@ public class QuicPollSet {
      * Adds a poll item to the set.
      * <p>
      * A different item already registered for the same {@code SSL*} address
-     * is treated as stale: it is evicted and the new item is disposed. Callers
-     * must not continue registering wrappers/streams around an item that was
-     * not accepted: such objects would exist in the Java bookkeeping but never
-     * be polled. The eviction of the stale item prevents a reused native
-     * address from being polled with stale application state.
+     * is handled by {@link #handleDuplicateAdd(QuicPollItem, QuicPollItem)}.
+     * If the existing item belongs to a live object, the existing registration
+     * is retained and the new item is disposed: two live SSL objects cannot
+     * share an address, so the duplicate is an erroneous registration and
+     * evicting the healthy item would stop polling a live object. If the
+     * existing item is stale (its SSL was released or its wrapper is gone),
+     * the stale item is evicted and the new item is disposed. Callers must not
+     * continue registering wrappers/streams around an item that was not
+     * accepted: such objects would exist in the Java bookkeeping but never be
+     * polled.
      *
      * @param item The poll item to add
      *
@@ -278,9 +323,22 @@ public class QuicPollSet {
      *         new one
      */
     private boolean handleDuplicateAdd(QuicPollItem item, QuicPollItem previous) {
-        log.warn(sm.getString("quicPollSet.duplicateAdd",
-                Long.toHexString(item.getSsl().address())));
         if (previous != item) {
+            Predicate<QuicPollItem> liveTest = liveItemTest;
+            if (liveTest != null && liveTest.test(previous)) {
+                // The address is already owned by a live item. Two live SSL
+                // objects cannot share an address, so this is a duplicate
+                // registration for the same object (or an endpoint bug), not
+                // address reuse. Keep the healthy existing registration and
+                // reject the new item; evicting the previous item here would
+                // silently stop polling a live connection or stream.
+                log.warn(sm.getString("quicPollSet.duplicateAddLive",
+                        pollItemId(item)));
+                item.dispose();
+                return false;
+            }
+            log.warn(sm.getString("quicPollSet.duplicateAdd",
+                    pollItemId(item)));
             item.dispose();
             Consumer<QuicPollItem> listener = evictedItemListener;
             if (listener != null) {

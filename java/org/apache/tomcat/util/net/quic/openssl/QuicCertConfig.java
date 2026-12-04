@@ -434,9 +434,11 @@ public class QuicCertConfig {
 
 
     /**
-     * Releases the partially built material and either fails the build with a
-     * specific message or logs it and returns {@code null}, depending on
-     * {@code throwOnFailure}.
+     * Records a build failure. When {@code throwOnFailure} is {@code false},
+     * this method releases the partially built entries and closes the arena
+     * before returning {@code null}. When it is {@code true}, the method throws
+     * before releasing; {@code build()}'s outer catch owns the release and
+     * rethrows, so the material is released exactly once.
      *
      * @param message        The specific failure message
      * @param throwOnFailure Whether to throw or return {@code null}

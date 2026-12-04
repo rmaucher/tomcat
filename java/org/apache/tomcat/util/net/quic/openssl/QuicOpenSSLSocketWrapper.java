@@ -261,6 +261,15 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
         try {
             return endpoint.callOnPollThread(task);
         } catch (IOException | Error e) {
+            if (e instanceof Error) {
+                Throwable fatal = QuicOpenSSLEndpoint.findFatalBindingFailure(e);
+                if (fatal != null) {
+                    log.error(sm.getString(
+                            "quicEndpoint.bindingAssertionFailure",
+                            "native hop"), fatal);
+                    endpoint.markPollLoopFailed();
+                }
+            }
             throw e;
         } catch (RejectedExecutionException e) {
             // The mailbox was closed or the poll thread has stopped. A
@@ -571,7 +580,23 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
             if (handler == null) {
                 return false;
             }
-            return !handler.isReadBufferEmpty();
+            if (!handler.isReadBufferEmpty()) {
+                return true;
+            }
+            // The stream's pre-read buffer is a second, wrapper-owned read
+            // buffer: the endpoint fills it on accept, and a read hop can
+            // leave bytes there when the caller's destination is smaller than
+            // the staged window. Those bytes are served by the next read from
+            // this wrapper, so they count as buffered data for the probe's
+            // contract. The buffer is mutated by the endpoint's prefetch and
+            // by fillReadBufferDirect() under readLock, so inspecting it here
+            // is serialized with both.
+            QuicStreamWrapper stream = getSocket();
+            if (stream != null && !stream.isFreed() && !stream.isDeregistered()) {
+                ByteBuffer staged = stream.getReadBuffer();
+                return staged != null && staged.position() > 0;
+            }
+            return false;
         } finally {
             readLock.unlock();
         }
@@ -672,12 +697,14 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
                 if (nRead == 0) {
                     int limit = handler.getReadBufferSize();
                     if (to.remaining() >= limit) {
-                        // Direct path: read straight from the QUIC stream into
-                        // the caller's buffer, up to its full remaining space.
-                        // Unlike the TCP path there is no socket read buffer
-                        // that bounds the read, so clamping to its size would
-                        // force one poll-thread hop per 8 KiB and throttle
-                        // throughput.
+                        // Direct path: drain a full stream read-buffer window
+                        // in one poll-thread hop. Unlike the TCP path there is
+                        // no socket read buffer that bounds the read, so
+                        // clamping the caller buffer to its size would force
+                        // one hop per 8 KiB and throttle throughput. The native
+                        // read fills the stream-owned read buffer (see
+                        // fillReadBufferDirect()) so a hop that outlives the
+                        // caller's timeout never touches the caller buffer.
                         nRead = fillReadBufferDirect(to);
                     } else {
                         nRead = fillReadBuffer(handler);
@@ -737,40 +764,48 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
 
 
     private int fillReadBufferDirect(ByteBuffer buffer) throws IOException {
-        return onPollThread(() -> fillReadBufferDirect0(buffer));
-    }
-
-
-    private int fillReadBufferDirect0(ByteBuffer buffer) throws IOException {
+        // The task may outlive the caller's hop timeout or interruption. A
+        // task that has already started cannot be stopped by cancelling the
+        // future, so it must never hold the caller's buffer. Fill the stream's
+        // own (poll-thread-owned) read buffer instead; bytes that arrive after
+        // an abandoned wait stay buffered for the next read rather than being
+        // copied into a discarded staging buffer.
         QuicStreamWrapper stream = liveStream();
         if (stream == null) {
             throw new EOFException(sm.getString("socketWrapper.quicStreamClosed"));
         }
-
-        MemorySegment ssl = stream.getSsl();
-
-        // Serve pre-read data from the stream's buffer first.
-        // The endpoint may have pre-read stream data immediately after SSL_accept_stream
-        // to prevent SSL_handle_events from processing the FIN before we read.
-        // Read buffer protocol (put mode): buffered bytes occupy [0..position),
-        // limit == capacity. Every path that touches the buffer maintains this
-        // state; the hand-over itself is the shared transferPutMode, bound to
-        // what the destination can still hold.
-        ByteBuffer preReadBuf = stream.getReadBuffer();
-        if (preReadBuf != null && preReadBuf.position() > 0) {
-            return QuicStreamWrapper.transferPutMode(preReadBuf, buffer);
+        int read = onPollThread(() -> fillStreamReadBuffer(stream));
+        // Serve buffered bytes even when the hop did not read anything fresh
+        // (for example the endpoint pre-read this stream right after
+        // SSL_accept_stream), and before reporting EOF from a FIN that
+        // arrived together with the buffered data.
+        ByteBuffer staged = stream.getReadBuffer();
+        if (staged != null && staged.position() > 0) {
+            return QuicStreamWrapper.transferPutMode(staged, buffer);
         }
+        return read;
+    }
 
-        int remaining = buffer.remaining();
-        if (remaining == 0) {
+
+    private int fillStreamReadBuffer(QuicStreamWrapper stream) throws IOException {
+        if (stream.isFreed() || stream.isDeregistered()) {
+            throw new EOFException(sm.getString("socketWrapper.quicStreamClosed"));
+        }
+        ByteBuffer readBuf = stream.getReadBuffer();
+        if (readBuf == null) {
+            throw new EOFException(sm.getString("socketWrapper.quicStreamClosed"));
+        }
+        if (readBuf.position() > 0 || readBuf.remaining() == 0) {
+            // Existing buffered bytes (including endpoint pre-read data) are
+            // handed to the caller first.
             return 0;
         }
-
         // Share the endpoint's native read/error kernel. It sets the stream's
         // read state (including FINISHED for SSL_ERROR_ZERO_RETURN), throws
         // IOException for hard native read failures and returns 0 only for a
         // retryable would-block or a terminal stream state.
-        int read = QuicOpenSSLEndpoint.drainStreamInto(stream, ssl, buffer);
+        int read = QuicOpenSSLEndpoint.drainStreamInto(stream, stream.getSsl(),
+                readBuf);
         if (read > 0) {
             return read;
         }
@@ -962,9 +997,20 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
      * @throws IOException If the flush fails
      */
     boolean flushNonBlockingWithProgress() throws IOException {
-        long before = acceptedBytes;
-        flushNonBlocking();
-        return acceptedBytes != before;
+        if (!writeLock.tryLock()) {
+            // An application writer owns the staging buffers and increments
+            // acceptedBytes itself while it drains them. Do not compare the
+            // counter across a tryLock failure: the concurrent increment would
+            // look like progress made by this flush even though it did no work.
+            return false;
+        }
+        try {
+            long before = acceptedBytes;
+            flushNonBlockingLocked();
+            return acceptedBytes != before;
+        } finally {
+            writeLock.unlock();
+        }
     }
 
 
@@ -1139,17 +1185,21 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
      * @throws IOException if the native write fails
      */
     private int writeChunk(QuicStreamWrapper stream, ByteBuffer buffer) throws IOException {
-        // Hand the live buffer to the kernel instead of snapshotting it into
-        // an array: the kernel leaves its position untouched (the caller
-        // anchors progress itself) and this worker stays blocked in the hop
-        // while the native call reads it, so neither position nor content can
-        // change underneath the call. Re-fetch and re-check the SSL on the
-        // poll thread: the stream may have been torn down between the
-        // caller's liveStream() check and this hop.
+        // The task may outlive the caller's hop timeout. Give it an owned
+        // snapshot rather than the caller-owned buffer: after a timeout the
+        // caller is free to reuse or mutate its buffer, and a task that is
+        // already running must not read that buffer after the caller has
+        // returned. The caller publishes progress from the returned byte count
+        // only when the hop succeeds.
+        ByteBuffer snapshot = ByteBuffer.allocate(buffer.remaining());
+        snapshot.put(buffer.duplicate());
+        snapshot.flip();
+        // Re-fetch and re-check the SSL on the poll thread: the stream may have
+        // been torn down between the caller's liveStream() check and this hop.
         return onPollThread(() -> {
             MemorySegment ssl = requireLiveSsl(stream);
             try (Arena localArena = Arena.ofConfined()) {
-                int written = QuicOpenSSLEndpoint.writeStreamData(ssl, buffer, localArena);
+                int written = QuicOpenSSLEndpoint.writeStreamData(ssl, snapshot, localArena);
                 if (written < 0) {
                     throwIfHardWriteError(ssl);
                 }
@@ -1211,6 +1261,10 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
                 QuicBindings.SSL_get_stream_write_state(ssl))) {
             // The caller detects the terminal state and reports the closed
             // stream; a reset/closed stream is not a hard write failure.
+            // OpenSSL raised SSL_R_STREAM_FINISHED/RESET/RECV_ONLY for this
+            // write, so drain the handled error before returning; otherwise it
+            // can fill the per-thread ERR ring and obscure a later failure.
+            QuicDiagnostics.clearErrorQueue();
             return;
         }
         throw new IOException(sm.getString("socketWrapper.quicWriteNativeError",
@@ -1687,6 +1741,25 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
         }
 
 
+        /**
+         * Returns the connection SSL only while the connection is live. Used by
+         * the connection-level metadata getters so they all apply the same
+         * closed/freed/sticky-failure policy.
+         *
+         * @param c The connection (may be {@code null})
+         *
+         * @return The live SSL, or {@code null}
+         */
+        private static MemorySegment liveConnectionSsl(QuicConnectionWrapper c) {
+            if (c == null || c.isClosed() || c.isFreed() ||
+                    c.hasConnectionFreeFailure()) {
+                return null;
+            }
+            MemorySegment ssl = c.getSsl();
+            return ssl.equals(MemorySegment.NULL) ? null : ssl;
+        }
+
+
         @Override
         public String getCipherSuite() throws IOException {
             QuicConnectionWrapper conn = connection();
@@ -1704,12 +1777,8 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
                     // or session, so the connection-level handle must be
                     // used here.
                     QuicConnectionWrapper c = connection();
-                    if (c == null || c.isClosed() || c.isFreed() ||
-                            c.hasConnectionFreeFailure()) {
-                        return null;
-                    }
-                    MemorySegment ssl = c.getSsl();
-                    if (ssl.equals(MemorySegment.NULL)) {
+                    MemorySegment ssl = liveConnectionSsl(c);
+                    if (ssl == null) {
                         return null;
                     }
                     MemorySegment cipher = openssl_h.SSL_get_current_cipher(ssl);
@@ -1745,12 +1814,8 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
                         // connection's SSL, not the per-stream SSL
                         // (see getCipherSuite()).
                         QuicConnectionWrapper c = connection();
-                        if (c == null || c.isClosed() || c.isFreed() ||
-                                c.hasConnectionFreeFailure()) {
-                            return null;
-                        }
-                        MemorySegment ssl = c.getSsl();
-                        if (ssl.equals(MemorySegment.NULL)) {
+                        MemorySegment ssl = liveConnectionSsl(c);
+                        if (ssl == null) {
                             return null;
                         }
                         MemorySegment chain = openssl_h.SSL_get_peer_cert_chain(ssl);
@@ -1894,12 +1959,8 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
                     // The session is held by the connection's SSL, not the
                     // per-stream SSL (see getCipherSuite()).
                     QuicConnectionWrapper c = connection();
-                    if (c == null || c.isClosed() || c.isFreed() ||
-                            c.hasConnectionFreeFailure()) {
-                        return null;
-                    }
-                    MemorySegment ssl = c.getSsl();
-                    if (ssl.equals(MemorySegment.NULL)) {
+                    MemorySegment ssl = liveConnectionSsl(c);
+                    if (ssl == null) {
                         return null;
                     }
                     MemorySegment session = openssl_h.SSL_get_session(ssl);

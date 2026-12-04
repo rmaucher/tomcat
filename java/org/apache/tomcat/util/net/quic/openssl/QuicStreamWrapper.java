@@ -86,13 +86,13 @@ public class QuicStreamWrapper implements QuicStream {
     private ByteBuffer writeBuffer;
 
     /**
-     * Absolute time (System.currentTimeMillis()) after which the deferred
+     * Absolute monotonic time (System.nanoTime()) after which the deferred
      * stream SSL free must not be postponed for unacknowledged send bytes.
      * Zero until the stream is first queued for a deferred drain. Atomic so
      * concurrent first enqueues cannot extend the deadline: the first CAS
      * wins and later enqueues leave the original bound in place.
      */
-    private final AtomicLong streamDrainDeadlineMs = new AtomicLong();
+    private final AtomicLong streamDrainDeadlineNanos = new AtomicLong();
 
     /**
      * Current read state of the stream.
@@ -311,10 +311,10 @@ public class QuicStreamWrapper implements QuicStream {
      * buffer, or {@code 0} while the stream has not been queued for a
      * deferred drain.
      *
-     * @return The drain deadline in {@link System#currentTimeMillis()} terms
+     * @return The drain deadline in {@link System#nanoTime()} terms
      */
-    long getStreamDrainDeadlineMs() {
-        return streamDrainDeadlineMs.get();
+    long getStreamDrainDeadlineNanos() {
+        return streamDrainDeadlineNanos.get();
     }
 
 
@@ -325,10 +325,10 @@ public class QuicStreamWrapper implements QuicStream {
      * compare-and-set makes concurrent first enqueues keep the earliest
      * deadline rather than overwriting it.
      *
-     * @param deadline The absolute deadline
+     * @param deadline The absolute {@link System#nanoTime()} deadline
      */
-    void setStreamDrainDeadlineIfUnset(long deadline) {
-        streamDrainDeadlineMs.compareAndSet(0L, deadline);
+    void setStreamDrainDeadlineIfUnsetNanos(long deadline) {
+        streamDrainDeadlineNanos.compareAndSet(0L, deadline);
     }
 
 
@@ -547,6 +547,17 @@ public class QuicStreamWrapper implements QuicStream {
      */
     public boolean isReadable() {
         return (streamType & QuicPoll.SSL_STREAM_TYPE_READ) != 0;
+    }
+
+
+    /**
+     * Checks whether the stream type permits writing (a capability check based
+     * on the stream direction, not current event readiness).
+     *
+     * @return {@code true} if the stream supports writing
+     */
+    public boolean isWritable() {
+        return (streamType & QuicPoll.SSL_STREAM_TYPE_WRITE) != 0;
     }
 
 
