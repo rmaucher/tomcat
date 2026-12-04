@@ -102,20 +102,17 @@ import org.apache.tomcat.util.threads.LimitLatch;
  * a particular client connected to. The remote address is read from
  * {@code SSL_get_peer_addr()} at accept.
  * <p>
- * This endpoint is server-authentication TLS 1.3 only: it never requests a
- * client certificate. A host configured with an optional verification level
- * ({@code certificateVerification="OPTIONAL"} or {@code "OPTIONAL_NO_CA"}) is
- * served as a plain server-auth connection and warned about
- * ({@code quicEndpoint.clientAuthUnsupported});
- * {@code certificateVerification="REQUIRED"} fails the bind, because silently
- * dropping a mandatory client-authentication setting would serve that host
- * unauthenticated. This matches the quiche transport's warning for the
- * optional case.
- * <p>
- * OCSP stapling and CRL/revocation configuration are not implemented: the
- * per-host {@code ocspEnabled}, {@code revocationEnabled} and
- * {@code certificateRevocationListFile} settings are warned about and ignored
- * rather than silently dropped. All hosts share one native {@code SSL_CTX}, so
+ * Client-certificate authentication supports all four
+ * {@code SSLHostConfig.CertificateVerification} modes. The SNI callback
+ * applies each host's verification mode, verification depth, native trust
+ * store or Java trust manager and client CA names to the connection before
+ * the handshake. Native CA files/directories and Java truststores/custom
+ * {@code X509TrustManager}s are supported, and CRLs configured through
+ * {@code certificateRevocationListFile}/{@code certificateRevocationListPath}
+ * are checked with fail-closed CRL-only semantics. OCSP is not supported for
+ * QUIC: {@code ocspEnabled} is rejected at bind/reload time because a
+ * synchronous OCSP HTTP request must not be made during the handshake.
+ * All hosts share one native {@code SSL_CTX}, so
  * the default host's {@code cipherSuites} are applied; per-host differences
  * are warned about. The following settings cannot be represented and are
  * warned about/ignored rather than silently fail-open:

@@ -35,10 +35,15 @@ import org.apache.tomcat.util.openssl.openssl_h;
  * TLS configuration adapter for the ngtcp2 transport.
  * <p>
  * ngtcp2 uses a normal OpenSSL TLS context ({@code TLS_server_method}) through
- * {@code ngtcp2_crypto_ossl}. The common certificate loading, ALPN and SNI
- * machinery lives in {@link QuicCertificateManager}; this adapter gives it the
- * ngtcp2-specific SSL method and exposes the small configuration-generation
- * API the ported endpoint control flow expects.
+ * {@code ngtcp2_crypto_ossl}. The common certificate loading, ALPN, SNI and
+ * client-certificate authentication machinery lives in
+ * {@link QuicCertificateManager}; this adapter gives it the ngtcp2-specific
+ * SSL method and exposes the small configuration-generation API the ported
+ * endpoint control flow expects. Client-certificate verification modes, trust
+ * material and CRL-only revocation are therefore identical to the OpenSSL QUIC
+ * endpoint; ngtcp2 does not maintain a second verify policy. Deployments must
+ * keep the Java OpenSSL bindings and the {@code libssl} linked by
+ * {@code libngtcp2_crypto_ossl} on the same native image.
  */
 final class Ngtcp2CertificateManager {
 

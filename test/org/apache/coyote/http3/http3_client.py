@@ -213,7 +213,8 @@ def b64d(text):
     return base64.b64decode(text) if text else b""
 
 
-def make_configuration(host, port, authority, sni, ca, max_stream_data=None):
+def make_configuration(host, port, authority, sni, ca, max_stream_data=None,
+                       cert=None, key=None):
     configuration = QuicConfiguration(is_client=True)
     configuration.alpn_protocols = ["h3"]
     if max_stream_data is not None:
@@ -224,6 +225,10 @@ def make_configuration(host, port, authority, sni, ca, max_stream_data=None):
         # around interim (103) HEADERS frames.
         configuration.max_stream_data = max_stream_data
     configuration.server_name = sni if sni is not None else None
+    if cert is not None:
+        # Client certificate for mutual TLS. The key defaults to the
+        # certificate file when --key is omitted.
+        configuration.load_cert_chain(cert, key)
     if ca is not None:
         configuration.verify_mode = ssl.CERT_REQUIRED
         configuration.load_verify_locations(ca)
@@ -373,17 +378,20 @@ def _make_client_protocol(authority):
 
 async def h3_requests(host, port, path, method, extra_headers, body,
                       extra_trailers, count, timeout, sni, ca,
-                      cancel_after=None, max_stream_data=None):
+                      cancel_after=None, max_stream_data=None,
+                      cert=None, key=None, authority=None):
     """
     Connect to host:port (QUIC/UDP), send HTTP/3 requests and return a
     list of (headers, trailers, body) plus protocol level error markers.
     """
     configuration = make_configuration(host, port, None, sni, ca,
-                                       max_stream_data)
+                                       max_stream_data, cert, key)
 
+    authority_bytes = (authority if authority is not None
+                       else f"{host}:{port}").encode("ascii")
     async with connect(host, port, configuration=configuration,
                        create_protocol=_make_client_protocol(
-                           f"{host}:{port}".encode("ascii"))) as client:
+                           authority_bytes)) as client:
         futures = [client.request(method, path, extra_headers, body,
                                   extra_trailers, cancel_after)
                    for _ in range(count)]
@@ -444,7 +452,8 @@ def cmd_get(args):
                   args.host, args.port, args.path, args.method, extra,
                   body, trailers or None, args.requests, args.timeout,
                   args.sni, args.ca, args.cancel_after,
-                  args.max_stream_data),
+                  args.max_stream_data, args.cert, args.key,
+                  args.authority),
               timeout=2 * args.timeout))
     except TimeoutError as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
@@ -620,7 +629,8 @@ def _print_request_stream(stream_id, data, decoder):
 
 async def raw_connection(args):
     configuration = make_configuration(args.host, args.port, None, args.sni,
-                                       args.ca, args.max_stream_data)
+                                       args.ca, args.max_stream_data,
+                                       args.cert, args.key)
     host = args.host
     port = args.port
 
@@ -1018,6 +1028,10 @@ def main():
                             "sends no SNI)")
         p.add_argument("--ca", default=None, metavar="FILE",
                        help="CA file; when set the certificate is verified")
+        p.add_argument("--cert", default=None, metavar="FILE",
+                       help="client certificate file for mutual TLS")
+        p.add_argument("--key", default=None, metavar="FILE",
+                       help="client private key file (default: --cert)")
         p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
                        metavar="SECS", help="operation timeout in seconds")
 

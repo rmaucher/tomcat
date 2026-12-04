@@ -1447,8 +1447,41 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
         }
 
         @Override
-        public java.security.cert.X509Certificate[] getPeerCertificateChain() throws IOException {
-            return null;
+        public java.security.cert.X509Certificate[] getPeerCertificateChain()
+                throws IOException {
+            return wrapper.onPollThread(() -> {
+                QuicheConnectionWrapper conn = wrapper.getConnection();
+                if (conn == null || conn.isClosed() || conn.isFreed()) {
+                    return null;
+                }
+                try (Arena localArena = Arena.ofConfined()) {
+                    MemorySegment out = localArena.allocate(ValueLayout.ADDRESS);
+                    MemorySegment outLen = localArena.allocate(ValueLayout.JAVA_LONG);
+                    out.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
+                    outLen.set(ValueLayout.JAVA_LONG, 0, 0L);
+                    QuicheBindings.quiche_conn_peer_cert(conn.getConn(), out,
+                            outLen);
+                    MemorySegment der = out.get(ValueLayout.ADDRESS, 0);
+                    long length = outLen.get(ValueLayout.JAVA_LONG, 0);
+                    if (der.equals(MemorySegment.NULL) || length <= 0) {
+                        return null;
+                    }
+                    byte[] bytes = der.reinterpret(length, localArena, null)
+                            .toArray(ValueLayout.JAVA_BYTE);
+                    // quiche 0.30.1 exposes only the peer leaf certificate,
+                    // not the full chain.
+                    java.security.cert.CertificateFactory cf =
+                            java.security.cert.CertificateFactory
+                                    .getInstance("X.509");
+                    java.security.cert.X509Certificate certificate =
+                            (java.security.cert.X509Certificate) cf
+                                    .generateCertificate(
+                                            new java.io.ByteArrayInputStream(
+                                                    bytes));
+                    return new java.security.cert.X509Certificate[] {
+                            certificate };
+                }
+            });
         }
 
         @Override

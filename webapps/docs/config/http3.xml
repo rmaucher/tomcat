@@ -645,16 +645,82 @@
   unknown identity or with no identity at all get the normal certificate
   handshake. An <strong>SSLHostConfig</strong> configured with pre-shared keys
   only presents no certificate; a connection that does not offer a usable
-  identity then fails the handshake.</p>
+  identity then fails the handshake. A host that configures pre-shared keys
+  cannot also use a non-<code>none</code> client-certificate verification mode,
+  because a pre-shared-key handshake would bypass client authentication; such a
+  configuration fails the bind.</p>
 
-  <p>Client certificates (mutual TLS) are not supported: no client
-  certificate is requested during the TLS handshake. The
+  <p>Client certificates (mutual TLS) are supported with the following
+  per-transport support matrix. The
   <strong>certificateVerification</strong> attribute of
-  <strong>SSLHostConfig</strong> is ignored for <code>none</code> and
-  <code>optional</code>; the quiche endpoint logs a warning when
-  <code>optional</code> is configured. A <code>required</code> verification
-  cannot be honoured by the quiche endpoint, so its connector fails at
-  bind/start time instead of silently accepting unauthenticated clients.</p>
+  <strong>SSLHostConfig</strong> selects the mode; the trust material is
+  configured through the same <strong>SSLHostConfig</strong> attributes used by
+  the HTTP connector.</p>
+
+  <table>
+    <thead>
+      <tr><th>Transport</th><th><code>none</code></th><th><code>optional</code></th><th><code>optional_no_ca</code></th><th><code>required</code></th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>OpenSSL QUIC</td>
+        <td>Supported</td>
+        <td>Supported with native CA file/path, Java truststore or custom trust manager</td>
+        <td>Supported</td>
+        <td>Supported with an explicit trust source</td>
+      </tr>
+      <tr>
+        <td>ngtcp2</td>
+        <td>Supported</td>
+        <td>Supported with native CA file/path, Java truststore or custom trust manager</td>
+        <td>Supported</td>
+        <td>Supported with an explicit trust source</td>
+      </tr>
+      <tr>
+        <td>quiche</td>
+        <td>Supported</td>
+        <td>Supported with <strong>caCertificateFile</strong> or <strong>caCertificatePath</strong> only</td>
+        <td>Not supported; configuration fails closed</td>
+        <td>Not supported; configuration fails closed</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <p>For the OpenSSL QUIC and ngtcp2 transports,
+  <strong>caCertificateFile</strong>, <strong>caCertificatePath</strong>,
+  <strong>truststoreFile</strong> (with the truststore type, provider,
+  password and algorithm attributes) and <strong>trustManagerClassName</strong>
+  are supported trust sources. An <code>optional</code> host without an
+  explicit trust source uses the OpenSSL default verify paths and logs a
+  warning; if those are not usable the connector fails to start.
+  A <code>required</code> host without an explicit trust source, or a
+  <code>required</code> host that also configures pre-shared keys, is rejected
+  at bind time. <strong>certificateVerificationDepth</strong> is applied to the
+  native verification depth.</p>
+
+  <p>Revocation checking is CRL-only. The OpenSSL QUIC and ngtcp2 transports
+  load <strong>certificateRevocationListFile</strong> and/or
+  <strong>certificateRevocationListPath</strong> (a hash-named OpenSSL CRL
+  directory), enable the native CRL-check flags, and fail the handshake when a
+  CRL is missing, cannot be parsed or has expired. A Java truststore path uses
+  a PKIX trust manager with the configured CRL and CRL-only revocation options
+  (<code>PREFER_CRLS</code> and <code>NO_FALLBACK</code>); the
+  <strong>certificateRevocationListPath</strong> attribute is OpenSSL-native
+  only and is rejected with a Java truststore or custom trust manager. A
+  custom trust manager must enforce CRL checking itself; combining it with
+  <strong>certificateRevocationListFile</strong> is rejected.
+  <strong>revocationEnabled</strong> without a CRL source is rejected, except
+  in <code>optional_no_ca</code> mode where revocation settings are ignored
+  because there is no verified issuer chain.</p>
+
+  <p><strong>ocspEnabled</strong> is not supported for QUIC: a synchronous
+  OCSP HTTP request must not be made during the QUIC handshake. Configuring it
+  fails the bind/reload with a diagnostic that points at the CRL configuration.
+  The quiche transport supports <code>optional</code> only with
+  <strong>caCertificateFile</strong>/<strong>caCertificatePath</strong>; Java
+  truststores, custom trust managers, CRL configuration and
+  <code>optional_no_ca</code>/<code>required</code> modes are rejected at bind
+  time instead of being silently ignored.</p>
 
   <p>TLS session resumption is supported by all QUIC endpoints through
   TLS 1.3 session tickets: the server issues a ticket after each handshake

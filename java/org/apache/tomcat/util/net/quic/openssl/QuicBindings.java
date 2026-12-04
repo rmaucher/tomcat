@@ -1098,6 +1098,361 @@ public class QuicBindings {
      */
     public static final int SSL_AD_INTERNAL_ERROR = 80;
 
+    /**
+     * {@code SSL_VERIFY_NONE}: do not request (or verify) a peer certificate.
+     */
+    public static final int SSL_VERIFY_NONE = 0x00;
+
+    /**
+     * {@code SSL_VERIFY_PEER}: request a peer certificate and verify it.
+     */
+    public static final int SSL_VERIFY_PEER = 0x01;
+
+    /**
+     * {@code SSL_VERIFY_FAIL_IF_NO_PEER_CERT}: require a peer certificate;
+     * the handshake fails when the peer sends none.
+     */
+    public static final int SSL_VERIFY_FAIL_IF_NO_PEER_CERT = 0x02;
+
+    /**
+     * {@code SSL_CTRL_SET_VERIFY_CERT_STORE}: the {@code SSL_ctrl()} command
+     * used by the {@code SSL_set0_verify_cert_store()} /
+     * {@code SSL_set1_verify_cert_store()} macros. With {@code larg = 1} the
+     * store reference count is incremented for the SSL object.
+     */
+    public static final int SSL_CTRL_SET_VERIFY_CERT_STORE = 106;
+
+    /** {@code X509_FILETYPE_PEM} from OpenSSL's {@code x509_vfy.h}. */
+    public static final int X509_FILETYPE_PEM = 1;
+
+    /** {@code X509_L_FILE_LOAD} from OpenSSL's {@code x509_vfy.h}. */
+    public static final int X509_L_FILE_LOAD = 1;
+
+    /** {@code X509_L_ADD_DIR} from OpenSSL's {@code x509_vfy.h}. */
+    public static final int X509_L_ADD_DIR = 2;
+
+    /**
+     * {@code void SSL_set_verify_depth(SSL *s, int depth)}
+     */
+    public static final MethodHandle SSL_set_verify_depth$handle =
+            createHandle("SSL_set_verify_depth",
+                    FunctionDescriptor.ofVoid(openssl_h.C_POINTER, openssl_h.C_INT));
+
+    /**
+     * {@code void SSL_set_verify_depth(SSL *s, int depth)}
+     *
+     * @param ssl   The SSL object
+     * @param depth The maximum verification chain depth
+     */
+    public static void SSL_set_verify_depth(MemorySegment ssl, int depth) {
+        try {
+            SSL_set_verify_depth$handle.invokeExact(ssl, depth);
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
+    /**
+     * {@code X509_STORE *X509_STORE_new(void)}
+     */
+    public static final MethodHandle X509_STORE_new$handle =
+            createHandle("X509_STORE_new", FunctionDescriptor.of(openssl_h.C_POINTER));
+
+    /**
+     * {@code X509_STORE *X509_STORE_new(void)}
+     *
+     * @return The new X509_STORE, or {@code NULL} on failure
+     */
+    public static MemorySegment X509_STORE_new() {
+        try {
+            return (MemorySegment) X509_STORE_new$handle.invokeExact();
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
+    /**
+     * {@code void X509_STORE_free(X509_STORE *xs)}
+     */
+    public static final MethodHandle X509_STORE_free$handle =
+            createHandle("X509_STORE_free",
+                    FunctionDescriptor.ofVoid(openssl_h.C_POINTER));
+
+    /**
+     * {@code void X509_STORE_free(X509_STORE *xs)}
+     *
+     * @param store The X509_STORE to free
+     */
+    public static void X509_STORE_free(MemorySegment store) {
+        try {
+            X509_STORE_free$handle.invokeExact(store);
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
+    /**
+     * {@code int X509_STORE_load_locations(X509_STORE *xs, const char *file,
+     *                                     const char *path)}
+     */
+    public static final MethodHandle X509_STORE_load_locations$handle =
+            createHandle("X509_STORE_load_locations",
+                    FunctionDescriptor.of(openssl_h.C_INT, openssl_h.C_POINTER,
+                            openssl_h.C_POINTER, openssl_h.C_POINTER));
+
+    /**
+     * {@code int X509_STORE_load_locations(X509_STORE *xs, const char *file,
+     *                                     const char *path)}
+     *
+     * @param store The X509_STORE receiving the trust anchors
+     * @param file  The CA file, or {@code NULL}
+     * @param path  The CA directory, or {@code NULL}
+     * @return One on success or zero on failure
+     */
+    public static int X509_STORE_load_locations(MemorySegment store,
+            MemorySegment file, MemorySegment path) {
+        try {
+            return (int) X509_STORE_load_locations$handle.invokeExact(store,
+                    file, path);
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
+    /**
+     * {@code int X509_STORE_set_default_paths(X509_STORE *xs)}
+     */
+    public static final MethodHandle X509_STORE_set_default_paths$handle =
+            createHandle("X509_STORE_set_default_paths",
+                    FunctionDescriptor.of(openssl_h.C_INT, openssl_h.C_POINTER));
+
+    /**
+     * {@code int X509_STORE_set_default_paths(X509_STORE *xs)}
+     *
+     * @param store The X509_STORE receiving the default trust anchors
+     * @return One on success or zero when no usable default store exists
+     */
+    public static int X509_STORE_set_default_paths(MemorySegment store) {
+        try {
+            return (int) X509_STORE_set_default_paths$handle.invokeExact(store);
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
+    /**
+     * {@code int X509_LOOKUP_ctrl(X509_LOOKUP *ctx, int cmd, const char *argc,
+     *                            long argl, char **ret)}
+     * Implements the OpenSSL 4.0 macros {@code X509_LOOKUP_load_file()} and
+     * {@code X509_LOOKUP_add_dir()}.
+     */
+    public static final MethodHandle X509_LOOKUP_ctrl$handle =
+            createHandle("X509_LOOKUP_ctrl",
+                    FunctionDescriptor.of(openssl_h.C_INT, openssl_h.C_POINTER,
+                            openssl_h.C_INT, openssl_h.C_POINTER, ABI.cLong(),
+                            openssl_h.C_POINTER));
+
+    /**
+     * {@code int X509_LOOKUP_ctrl(X509_LOOKUP *ctx, int cmd, const char *argc,
+     *                            long argl, char **ret)}
+     *
+     * @param lookup The X509_LOOKUP to control
+     * @param cmd    The control command ({@link #X509_L_FILE_LOAD} or
+     *               {@link #X509_L_ADD_DIR})
+     * @param argc   The file or directory name
+     * @param argl   The file type ({@link #X509_FILETYPE_PEM})
+     * @param ret    The optional return pointer
+     * @return One on success or zero on failure
+     */
+    public static int X509_LOOKUP_ctrl(MemorySegment lookup, int cmd,
+            MemorySegment argc, long argl, MemorySegment ret) {
+        try {
+            return (int) X509_LOOKUP_ctrl$handle.invokeExact(lookup, cmd,
+                    argc, argl, ret);
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
+    /**
+     * {@code void SSL_set_client_CA_list(SSL *s,
+     *                                   STACK_OF(X509_NAME) *name_list)}
+     * Takes ownership of the supplied stack.
+     */
+    public static final MethodHandle SSL_set_client_CA_list$handle =
+            createHandle("SSL_set_client_CA_list",
+                    FunctionDescriptor.ofVoid(openssl_h.C_POINTER,
+                            openssl_h.C_POINTER));
+
+    /**
+     * {@code void SSL_set_client_CA_list(SSL *s,
+     *                                   STACK_OF(X509_NAME) *name_list)}
+     *
+     * @param ssl   The SSL object
+     * @param names The CA name stack, which the SSL object takes ownership of
+     */
+    public static void SSL_set_client_CA_list(MemorySegment ssl,
+            MemorySegment names) {
+        try {
+            SSL_set_client_CA_list$handle.invokeExact(ssl, names);
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
+    /**
+     * {@code int SSL_add_dir_cert_subjects_to_stack(STACK_OF(X509_NAME) *stack,
+     *                                              const char *dir)}
+     */
+    public static final MethodHandle SSL_add_dir_cert_subjects_to_stack$handle =
+            createHandle("SSL_add_dir_cert_subjects_to_stack",
+                    FunctionDescriptor.of(openssl_h.C_INT, openssl_h.C_POINTER,
+                            openssl_h.C_POINTER));
+
+    /**
+     * {@code int SSL_add_dir_cert_subjects_to_stack(STACK_OF(X509_NAME) *stack,
+     *                                              const char *dir)}
+     *
+     * @param stack The CA name stack to extend
+     * @param dir   The directory of CA certificates
+     * @return One on success or zero on failure
+     */
+    public static int SSL_add_dir_cert_subjects_to_stack(MemorySegment stack,
+            MemorySegment dir) {
+        try {
+            return (int) SSL_add_dir_cert_subjects_to_stack$handle.invokeExact(
+                    stack, dir);
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
+    /**
+     * {@code const X509_NAME *X509_get_subject_name(const X509 *a)}
+     */
+    public static final MethodHandle X509_get_subject_name$handle =
+            createHandle("X509_get_subject_name",
+                    FunctionDescriptor.of(openssl_h.C_POINTER, openssl_h.C_POINTER));
+
+    /**
+     * {@code const X509_NAME *X509_get_subject_name(const X509 *a)}
+     *
+     * @param certificate The X509 certificate
+     * @return The borrowed subject name
+     */
+    public static MemorySegment X509_get_subject_name(MemorySegment certificate) {
+        try {
+            return (MemorySegment) X509_get_subject_name$handle.invokeExact(
+                    certificate);
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
+    /**
+     * {@code X509_NAME *X509_NAME_dup(const X509_NAME *x)}
+     */
+    public static final MethodHandle X509_NAME_dup$handle =
+            createHandle("X509_NAME_dup",
+                    FunctionDescriptor.of(openssl_h.C_POINTER, openssl_h.C_POINTER));
+
+    /**
+     * {@code X509_NAME *X509_NAME_dup(const X509_NAME *x)}
+     *
+     * @param name The name to duplicate
+     * @return The duplicate, or {@code NULL} on failure
+     */
+    public static MemorySegment X509_NAME_dup(MemorySegment name) {
+        try {
+            return (MemorySegment) X509_NAME_dup$handle.invokeExact(name);
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
+    /**
+     * {@code void X509_NAME_free(X509_NAME *a)}
+     */
+    public static final MethodHandle X509_NAME_free$handle =
+            createHandle("X509_NAME_free",
+                    FunctionDescriptor.ofVoid(openssl_h.C_POINTER));
+
+    /**
+     * {@code void X509_NAME_free(X509_NAME *a)}
+     *
+     * @param name The name to free
+     */
+    public static void X509_NAME_free(MemorySegment name) {
+        try {
+            X509_NAME_free$handle.invokeExact(name);
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
+    /**
+     * {@code OPENSSL_STACK *OPENSSL_sk_new_null(void)}
+     */
+    public static final MethodHandle OPENSSL_sk_new_null$handle =
+            createHandle("OPENSSL_sk_new_null",
+                    FunctionDescriptor.of(openssl_h.C_POINTER));
+
+    /**
+     * {@code OPENSSL_STACK *OPENSSL_sk_new_null(void)}
+     *
+     * @return The new empty stack, or {@code NULL} on failure
+     */
+    public static MemorySegment OPENSSL_sk_new_null() {
+        try {
+            return (MemorySegment) OPENSSL_sk_new_null$handle.invokeExact();
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
+    /**
+     * {@code int OPENSSL_sk_push(OPENSSL_STACK *sk, const void *ptr)}
+     */
+    public static final MethodHandle OPENSSL_sk_push$handle =
+            createHandle("OPENSSL_sk_push",
+                    FunctionDescriptor.of(openssl_h.C_INT, openssl_h.C_POINTER,
+                            openssl_h.C_POINTER));
+
+    /**
+     * {@code int OPENSSL_sk_push(OPENSSL_STACK *sk, const void *ptr)}
+     *
+     * @param stack The stack
+     * @param value The value to push
+     * @return The number of elements after the push, or zero on failure
+     */
+    public static int OPENSSL_sk_push(MemorySegment stack, MemorySegment value) {
+        try {
+            return (int) OPENSSL_sk_push$handle.invokeExact(stack, value);
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
+    /**
+     * {@code void OPENSSL_sk_free(OPENSSL_STACK *sk)}
+     */
+    public static final MethodHandle OPENSSL_sk_free$handle =
+            createHandle("OPENSSL_sk_free",
+                    FunctionDescriptor.ofVoid(openssl_h.C_POINTER));
+
+    /**
+     * {@code void OPENSSL_sk_free(OPENSSL_STACK *sk)}
+     *
+     * @param stack The stack to free (its elements are not freed)
+     */
+    public static void OPENSSL_sk_free(MemorySegment stack) {
+        try {
+            OPENSSL_sk_free$handle.invokeExact(stack);
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
     // SSL_CTRL command codes for SSL_CTX_ctrl()/SSL_ctrl(). Values per
     // OpenSSL 4.0 ssl.h. In OpenSSL 4.0 the
     // SSL_CTX_set_tlsext_servername_callback()/SSL_CTX_add1_chain_cert()/

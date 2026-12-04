@@ -424,6 +424,72 @@ public final class QuicheBindings {
     }
 
     /**
+     * {@code int quiche_config_load_verify_locations_from_file(quiche_config
+     * *config, const char *path)}
+     */
+    static final MethodHandle quiche_config_load_verify_locations_from_file$handle =
+            createHandle("quiche_config_load_verify_locations_from_file",
+                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+
+    /**
+     * {@code int quiche_config_load_verify_locations_from_file(quiche_config
+     * *config, const char *path)}
+     */
+    static int quiche_config_load_verify_locations_from_file(
+            MemorySegment config, MemorySegment path) {
+        try {
+            return (int) quiche_config_load_verify_locations_from_file$handle
+                    .invokeExact(config, path);
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
+    /**
+     * {@code int quiche_config_load_verify_locations_from_directory(
+     * quiche_config *config, const char *path)}
+     */
+    static final MethodHandle quiche_config_load_verify_locations_from_directory$handle =
+            createHandle("quiche_config_load_verify_locations_from_directory",
+                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+
+    /**
+     * {@code int quiche_config_load_verify_locations_from_directory(
+     * quiche_config *config, const char *path)}
+     */
+    static int quiche_config_load_verify_locations_from_directory(
+            MemorySegment config, MemorySegment path) {
+        try {
+            return (int) quiche_config_load_verify_locations_from_directory$handle
+                    .invokeExact(config, path);
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
+    /**
+     * {@code void quiche_config_verify_peer(quiche_config *config, bool v)}
+     */
+    static final MethodHandle quiche_config_verify_peer$handle =
+            createHandle("quiche_config_verify_peer",
+                    FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_BOOLEAN));
+
+    /**
+     * {@code void quiche_config_verify_peer(quiche_config *config, bool v)}
+     * On a server config, {@code true} requests a client certificate and
+     * verifies it when one is presented; a client that presents no
+     * certificate is still allowed (the quiche/BoringSSL
+     * {@code SSL_VERIFY_PEER} semantics).
+     */
+    static void quiche_config_verify_peer(MemorySegment config, boolean verify) {
+        try {
+            quiche_config_verify_peer$handle.invokeExact(config, verify);
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
+    /**
      * {@code int quiche_config_set_application_protos(quiche_config *config,
      * const uint8_t *protos, size_t protos_len)}
      */
@@ -1014,6 +1080,29 @@ public final class QuicheBindings {
             MemorySegment outLen) {
         try {
             quiche_conn_server_name$handle.invokeExact(conn, out, outLen);
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
+    /**
+     * {@code void quiche_conn_peer_cert(const quiche_conn *conn, const
+     * uint8_t **out, size_t *out_len)}
+     * Returns the peer's leaf certificate (if any) as a borrowed DER buffer.
+     * The quiche 0.30.1 API exposes only the leaf, not the full chain.
+     */
+    static final MethodHandle quiche_conn_peer_cert$handle =
+            createHandle("quiche_conn_peer_cert",
+                    FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+
+    /**
+     * {@code void quiche_conn_peer_cert(const quiche_conn *conn, const
+     * uint8_t **out, size_t *out_len)}
+     */
+    static void quiche_conn_peer_cert(MemorySegment conn, MemorySegment out,
+            MemorySegment outLen) {
+        try {
+            quiche_conn_peer_cert$handle.invokeExact(conn, out, outLen);
         } catch (Throwable t) {
             throw new AssertionError("should not reach here", t);
         }

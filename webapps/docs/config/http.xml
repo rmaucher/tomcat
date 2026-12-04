@@ -1301,6 +1301,12 @@
       <strong>certificateRevocationListPath</strong> is defined). Relative paths
       will be resolved against <code>$CATALINA_BASE</code>. JSSE based
       connectors may also specify a URL for this attribute.</p>
+      <p>For the HTTP/3 connectors, this attribute enables CRL-only revocation
+      checking for the OpenSSL QUIC and ngtcp2 transports. The CRL is loaded
+      into the native trust store (or the Java PKIX parameters) and missing,
+      unparsable or expired CRLs fail the handshake. The quiche transport has no
+      CRL-check API and rejects this attribute for <code>optional</code> client
+      authentication.</p>
     </attribute>
 
     <attribute name="certificateRevocationListPath" required="false">
@@ -1308,6 +1314,11 @@
       <p>Name of the directory that contains the certificate revocation lists
       for the certificate authorities. The format is PEM-encoded. Relative paths
       will be resolved against <code>$CATALINA_BASE</code>.</p>
+      <p>For the HTTP/3 connectors, this hash-named CRL directory is supported
+      by the OpenSSL QUIC and ngtcp2 transports. It is rejected when a Java
+      truststore or custom trust manager is configured (use
+      <strong>certificateRevocationListFile</strong> there), and rejected by the
+      quiche transport.</p>
     </attribute>
 
     <attribute name="certificateVerification" required="false">
@@ -1323,6 +1334,14 @@
       <code>none</code> value (which is the default) will not require a
       certificate chain unless the client requests a resource protected by a
       security constraint that uses <code>CLIENT-CERT</code> authentication.</p>
+      <p>The HTTP/3 OpenSSL QUIC and ngtcp2 transports support all four modes.
+      The quiche transport supports <code>none</code> and <code>optional</code>
+      only (with <strong>caCertificateFile</strong> or
+      <strong>caCertificatePath</strong>); its <code>optional_no_ca</code> and
+      <code>required</code> configurations fail at bind time rather than being
+      silently downgraded. For QUIC, <code>required</code> needs an explicit
+      trust source, and a host that also configures pre-shared keys cannot use
+      a client-certificate mode because a PSK handshake would bypass it.</p>
     </attribute>
 
     <attribute name="certificateVerificationDepth" required="false">
@@ -1335,12 +1354,21 @@
       <p>OpenSSL only.</p>
       <p>Name of the file that contains the concatenated certificates for the
       trusted certificate authorities. The format is PEM-encoded.</p>
+      <p>This is the native client-certificate trust source for the HTTP/3
+      OpenSSL QUIC and ngtcp2 transports, and the only trust source supported by
+      the quiche transport for <code>optional</code> client authentication. For
+      QUIC it cannot be combined with a Java truststore or custom trust
+      manager.</p>
     </attribute>
 
     <attribute name="caCertificatePath" required="false">
       <p>OpenSSL only.</p>
       <p>Name of the directory that contains the certificates for the trusted
       certificate authorities. The format is PEM-encoded.</p>
+      <p>The HTTP/3 OpenSSL QUIC, ngtcp2 and quiche transports can use this
+      hash-named CA directory as the native client-certificate trust source.
+      For QUIC it cannot be combined with a Java truststore or custom trust
+      manager.</p>
     </attribute>
 
     <attribute name="ciphers" required="false">
@@ -1453,6 +1481,10 @@
       responder.</p>
       <p>If not specified, the default value of <code>false</code> will be
       used.</p>
+      <p>OCSP is not supported for HTTP/3: a synchronous OCSP HTTP request must
+      not be made during the QUIC handshake. Configuring this attribute on an
+      HTTP/3 connector fails the bind/reload with a diagnostic pointing at the
+      CRL configuration.</p>
     </attribute>
 
     <attribute name="ocspSoftFail" required="false">
@@ -1509,6 +1541,11 @@
       intended to enable revocation checks that have been configured for the
       current JSSE provider via other means. If not specified, a default of
       <code>false</code> is used.</p>
+      <p>HTTP/3 uses CRL-only revocation checking. For the OpenSSL QUIC and
+      ngtcp2 transports this attribute without a CRL file/path is a
+      configuration error; in <code>optional_no_ca</code> mode it is ignored
+      because there is no verified issuer chain. The quiche transport rejects
+      it for <code>optional</code> client authentication.</p>
     </attribute>
 
     <attribute name="sessionCacheSize" required="false">
@@ -1545,6 +1582,11 @@
       certificates. The class must have a zero argument constructor and must
       also implement <code>javax.net.ssl.X509TrustManager</code>. If this
       attribute is set, the trust store attributes may be ignored.</p>
+      <p>The HTTP/3 OpenSSL QUIC and ngtcp2 transports support this attribute
+      and fail the bind when the class cannot be loaded or does not implement
+      <code>X509TrustManager</code>. The custom manager must enforce its own
+      revocation policy; combining it with a CRL file is rejected. The quiche
+      transport does not support custom trust managers.</p>
     </attribute>
 
     <attribute name="truststoreAlgorithm" required="false">
@@ -1563,6 +1605,10 @@
       set, no trust store will be configured. Relative paths
       will be resolved against <code>$CATALINA_BASE</code>. A URL may also be
       used for this attribute.</p>
+      <p>The HTTP/3 OpenSSL QUIC and ngtcp2 transports support a Java truststore
+      as the client-certificate trust source and use a CRL-only PKIX revocation
+      checker when a CRL file is configured. The quiche transport does not
+      support Java truststores.</p>
     </attribute>
 
     <attribute name="truststorePassword" required="false">

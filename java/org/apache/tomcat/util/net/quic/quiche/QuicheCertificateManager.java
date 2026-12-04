@@ -61,6 +61,17 @@ import org.apache.tomcat.util.res.StringManager;
  * intermediates) for quiche to load. If the certificate file already contains
  * multiple certificates, the configured chain file is ignored with a warning.
  * <p>
+ * Client-certificate authentication supports {@code NONE} and
+ * {@code OPTIONAL} only. For {@code OPTIONAL} the config loads the supported
+ * native CA file/directory and enables {@code quiche_config_verify_peer(true)}:
+ * a client certificate is requested, a presented certificate must verify, and
+ * a client that presents none is still accepted (the quiche/BoringSSL server
+ * {@code SSL_VERIFY_PEER} semantics). {@code OPTIONAL_NO_CA}, {@code REQUIRED},
+ * Java truststores/custom trust managers and CRL/revocation configuration are
+ * rejected at bind/reload time instead of being silently downgraded; OCSP is
+ * rejected for QUIC because no synchronous OCSP request may be made during the
+ * handshake.
+ * <p>
  * The config swap/free is serialized by this manager's monitor (like the
  * OpenSSL transport's {@code QuicCertificateManager.swapConfig}); when the
  * poll thread is running, the swap is additionally serialized on that thread
@@ -136,6 +147,17 @@ class QuicheCertificateManager {
         private final MemorySegment ptr;
         private final File materializedPem;
         private final File materializedKey;
+        private final File materializedCa;
+        /**
+         * The effective client-certificate verification mode ({@code NONE}
+         * or {@code OPTIONAL}) and the native CA locations loaded for it.
+         * Kept on the immutable generation so the supported TLS surface is
+         * explicit; no per-connection verify policy is needed because quiche
+         * has one config and one host.
+         */
+        private final SSLHostConfig.CertificateVerification verification;
+        private final String caCertificateFile;
+        private final String caCertificatePath;
         private final long generation;
         // The reload trigger that built this generation; part of the object
         // so the install-time log line names the trigger of the generation
@@ -145,10 +167,17 @@ class QuicheCertificateManager {
         private final String reason;
 
         Config(MemorySegment ptr, File materializedPem, File materializedKey,
+                File materializedCa,
+                SSLHostConfig.CertificateVerification verification,
+                String caCertificateFile, String caCertificatePath,
                 long generation, String reason) {
             this.ptr = ptr;
             this.materializedPem = materializedPem;
             this.materializedKey = materializedKey;
+            this.materializedCa = materializedCa;
+            this.verification = verification;
+            this.caCertificateFile = caCertificateFile;
+            this.caCertificatePath = caCertificatePath;
             this.generation = generation;
             this.reason = reason;
         }
@@ -298,6 +327,7 @@ class QuicheCertificateManager {
         }
         deleteQuietly(c.materializedPem);
         deleteQuietly(c.materializedKey);
+        deleteQuietly(c.materializedCa);
         if (fatalError != null) {
             throw fatalError;
         }
@@ -313,23 +343,95 @@ class QuicheCertificateManager {
      */
     private Config buildConfig(SSLHostConfig sslHostConfig, String reason)
             throws IOException {
-        if (sslHostConfig.getCertificateVerification() !=
-                SSLHostConfig.CertificateVerification.NONE) {
-            // quiche's server config exposes no client-auth hook. Make the
-            // ignored setting visible rather than silently dropping it, and
-            // fail closed when the administrator required client auth: a
-            // "required" policy that is silently downgraded would leave the
-            // endpoint accepting unauthenticated clients.
-            SSLHostConfig.CertificateVerification verification =
-                    sslHostConfig.getCertificateVerification();
-            log.warn(sm.getString("quicheEndpoint.clientAuthUnsupported",
-                    sslHostConfig.getHostName(), verification.name()));
-            if (verification == SSLHostConfig.CertificateVerification.REQUIRED) {
-                throw new IllegalStateException(sm.getString(
-                        "quicheEndpoint.clientAuthRequiredUnsupported",
-                        sslHostConfig.getHostName(), verification.name()));
-            }
+        String hostName = sslHostConfig.getHostName();
+        SSLHostConfig.CertificateVerification verification =
+                sslHostConfig.getCertificateVerification();
+        String caFile = trimToNull(sslHostConfig.getCaCertificateFile());
+        String caPath = trimToNull(sslHostConfig.getCaCertificatePath());
+        String truststoreFile = trimToNull(sslHostConfig.getTruststoreFile());
+        String trustManagerClassName =
+                trimToNull(sslHostConfig.getTrustManagerClassName());
+        String crlFile =
+                trimToNull(sslHostConfig.getCertificateRevocationListFile());
+        String crlPath =
+                trimToNull(sslHostConfig.getCertificateRevocationListPath());
+        boolean revocationEnabled = sslHostConfig.getRevocationEnabled();
+
+        if (sslHostConfig.getOcspEnabled()) {
+            // QUIC must not perform a synchronous OCSP HTTP request during
+            // the handshake.
+            throw new IOException(sm.getString(
+                    "quicheEndpoint.ocspUnsupported", hostName));
         }
+
+        switch (verification) {
+            case NONE:
+                if (caFile != null || caPath != null ||
+                        truststoreFile != null || trustManagerClassName != null ||
+                        crlFile != null || crlPath != null ||
+                        revocationEnabled) {
+                    log.warn(sm.getString("quicheEndpoint.ignoredNone", hostName));
+                }
+                break;
+            case OPTIONAL:
+                if (caFile == null && caPath == null) {
+                    // A presented certificate must be verifiable; without a
+                    // native CA location quiche would accept any certificate.
+                    throw new IOException(sm.getString(
+                            "quicheEndpoint.optionalRequiresCa", hostName));
+                }
+                if (truststoreFile != null || trustManagerClassName != null) {
+                    // quiche's server C API exposes only native CA locations;
+                    // silently ignoring a Java trust source would be a
+                    // fail-open downgrade.
+                    throw new IOException(sm.getString(
+                            "quicheEndpoint.javaTrustUnsupported", hostName,
+                            trustManagerClassName != null ?
+                                    "trustManagerClassName" : "truststoreFile"));
+                }
+                if (crlFile != null || crlPath != null || revocationEnabled) {
+                    // quiche 0.30.1 exposes no CRL-check control, so a CRL
+                    // configuration cannot be honoured.
+                    throw new IOException(sm.getString(
+                            "quicheEndpoint.crlUnsupported", hostName));
+                }
+                break;
+            case OPTIONAL_NO_CA:
+                throw new IOException(sm.getString(
+                        "quicheEndpoint.clientAuthModeUnsupported", hostName,
+                        verification.name()));
+            case REQUIRED:
+                throw new IOException(sm.getString(
+                        "quicheEndpoint.clientAuthModeUnsupported", hostName,
+                        verification.name()));
+            default:
+                throw new IOException(sm.getString(
+                        "quicheEndpoint.clientAuthModeUnsupported", hostName,
+                        verification.name()));
+        }
+
+        File materializedCa = null;
+        String caFilePath = null;
+        String caDirPath = null;
+        try {
+            if (caFile != null) {
+                URI caUri = configFileUri(caFile);
+                if ("file".equalsIgnoreCase(caUri.getScheme())) {
+                    caFilePath = Paths.get(caUri).toString();
+                } else {
+                    materializedCa = materializePem(
+                            readConfigFileBytes(caFile), "quiche-ca-", false);
+                    caFilePath = materializedCa.getAbsolutePath();
+                }
+            }
+            if (caPath != null) {
+                caDirPath = SSLHostConfig.adjustRelativePath(caPath);
+            }
+        } catch (IOException e) {
+            deleteQuietly(materializedCa);
+            throw e;
+        }
+
         SSLHostConfigCertificate certificate = resolveCertificate(sslHostConfig);
 
         String certFile = certificate.getCertificateFile();
@@ -390,6 +492,7 @@ class QuicheCertificateManager {
         } catch (IOException e) {
             deleteQuietly(materializedPem);
             deleteQuietly(materializedKey);
+            deleteQuietly(materializedCa);
             throw e;
         }
 
@@ -402,6 +505,7 @@ class QuicheCertificateManager {
             // them here, or they leak on the restart-per-reload failure path.
             deleteQuietly(materializedPem);
             deleteQuietly(materializedKey);
+            deleteQuietly(materializedCa);
             throw ioe;
         }
         long gen = generation.incrementAndGet();
@@ -421,6 +525,32 @@ class QuicheCertificateManager {
                         sslHostConfig.getHostName(),
                         "quiche_config_load_priv_key_from_pem_file(" + keyPath +
                         ") failed: " + quicheErrorName(rc)));
+            }
+
+            if (verification == SSLHostConfig.CertificateVerification.OPTIONAL) {
+                if (caFilePath != null) {
+                    rc = QuicheBindings.quiche_config_load_verify_locations_from_file(
+                            cfg, localArena.allocateFrom(caFilePath));
+                    if (rc < 0) {
+                        throw new IOException(sm.getString(
+                                "quicheEndpoint.caLoadFailed", hostName,
+                                caFilePath + ": " + quicheErrorName(rc)));
+                    }
+                }
+                if (caDirPath != null) {
+                    rc = QuicheBindings
+                            .quiche_config_load_verify_locations_from_directory(
+                                    cfg, localArena.allocateFrom(caDirPath));
+                    if (rc < 0) {
+                        throw new IOException(sm.getString(
+                                "quicheEndpoint.caLoadFailed", hostName,
+                                caDirPath + ": " + quicheErrorName(rc)));
+                    }
+                }
+                // Server-side SSL_VERIFY_PEER: request a client certificate
+                // and fail when one is presented but does not verify; a
+                // client that presents none is still allowed (OPTIONAL).
+                QuicheBindings.quiche_config_verify_peer(cfg, true);
             }
 
             QuicProtocol protocol = protocolSupplier.get();
@@ -490,9 +620,11 @@ class QuicheCertificateManager {
             QuicheBindings.quiche_config_free(cfg);
             deleteQuietly(materializedPem);
             deleteQuietly(materializedKey);
+            deleteQuietly(materializedCa);
             throw e;
         }
-        return new Config(cfg, materializedPem, materializedKey, gen, reason);
+        return new Config(cfg, materializedPem, materializedKey, materializedCa,
+                verification, caFilePath, caDirPath, gen, reason);
     }
 
 
@@ -775,6 +907,15 @@ class QuicheCertificateManager {
             return null;
         }
         return chain.toArray(new X509Certificate[0]);
+    }
+
+
+    private static String trimToNull(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
     }
 
 

@@ -43,8 +43,9 @@ import org.apache.tomcat.util.net.SSLContext;
  * so there is no real SSLContext behind it. This context therefore only reports the
  * configured certificate data: {@link #getCertificateChain(String)} returns
  * the chain the endpoint presents for the certificate and
- * {@link #getAcceptedIssuers()} returns an empty array since QUIC connections
- * do not request client certificates (no trust material is used). Any other
+ * {@link #getAcceptedIssuers()} returns an empty array: client-certificate
+ * trust material is per host and is applied natively at handshake time, not
+ * exposed through this reporting-only context. Any other
  * method (everything that would create engines or sockets, or that would
  * initialize native TLS state) throws
  * {@link UnsupportedOperationException}, mirroring how
@@ -102,8 +103,9 @@ public class QuicSSLContext implements SSLContext {
     /**
      * {@inheritDoc}
      * <p>
-     * QUIC connections do not request a client certificate, so no trust
-     * material is used and there are no accepted issuers.
+     * Client-certificate trust material is per host and applied natively at
+     * handshake time, so this reporting-only context does not expose accepted
+     * issuers.
      *
      * @return An empty array
      */

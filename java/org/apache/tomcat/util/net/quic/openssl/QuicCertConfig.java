@@ -56,8 +56,11 @@ import org.apache.tomcat.util.res.StringManager;
  * <p>
  * A host that configures both certificates and pre-shared keys is rejected if
  * none of its certificates can be loaded, so its authentication mode cannot
- * silently change to pre-shared-key-only. Client certificate verification,
- * OCSP stapling and CRL/revocation data are not part of this snapshot; see
+ * silently change to pre-shared-key-only. Each host also carries its
+ * {@link QuicClientAuthConfig} client-certificate verification snapshot
+ * (mode, verification depth, trust material and CRL configuration), which is
+ * validated when the snapshot is built. OCSP is rejected for QUIC and is not
+ * part of the snapshot; CRL-only revocation is supported. See
  * {@link QuicCertificateManager} for the supported TLS surface.
  */
 public class QuicCertConfig {
@@ -97,6 +100,22 @@ public class QuicCertConfig {
      * itself.
      */
     public final OpenSSLPreSharedKeySelector defaultPskSelector;
+
+    /**
+     * Client-certificate authentication snapshots of all hosts (including the
+     * default one) keyed by lower case host name. A host always has an entry;
+     * hosts that do not request a client certificate carry a
+     * {@code NONE}-mode snapshot.
+     */
+    public final Map<String, QuicClientAuthConfig> clientAuthByHost;
+
+    /**
+     * Client-certificate authentication snapshot of the default host. Used
+     * when no SNI is sent, when the SNI matches no configured host and as
+     * the fallback for the default host itself. Never {@code null} for a
+     * successfully built snapshot.
+     */
+    public final QuicClientAuthConfig defaultClientAuth;
 
     /**
      * Whether the endpoint has pre-shared keys configured and no host
@@ -140,6 +159,11 @@ public class QuicCertConfig {
      * @param defaultPskSelector    Selector for the default host's
      *                              pre-shared keys, or {@code null} if the
      *                              default host has none
+     * @param clientAuthByHost      Client-certificate authentication
+     *                              snapshots of all hosts keyed by lower case
+     *                              host name
+     * @param defaultClientAuth     Client-certificate authentication snapshot
+     *                              of the default host
      * @param pskOnly               Whether the endpoint has pre-shared keys
      *                              configured and no host offers a
      *                              certificate
@@ -150,7 +174,9 @@ public class QuicCertConfig {
     public QuicCertConfig(String defaultHostName, List<CertificateEntry> defaultCerts,
             Map<String, List<CertificateEntry>> certsByHost,
             Map<String, OpenSSLPreSharedKeySelector> pskByHost,
-            OpenSSLPreSharedKeySelector defaultPskSelector, boolean pskOnly,
+            OpenSSLPreSharedKeySelector defaultPskSelector,
+            Map<String, QuicClientAuthConfig> clientAuthByHost,
+            QuicClientAuthConfig defaultClientAuth, boolean pskOnly,
             String cipherSuites, Arena arena) {
         // The snapshot is handed to the native SNI/PSK callbacks and read
         // while a later reload swaps in a new instance; copy and wrap the
@@ -167,6 +193,9 @@ public class QuicCertConfig {
         this.certsByHost = Collections.unmodifiableMap(certsCopy);
         this.pskByHost = Collections.unmodifiableMap(new HashMap<>(pskByHost));
         this.defaultPskSelector = defaultPskSelector;
+        this.clientAuthByHost = Collections.unmodifiableMap(
+                new HashMap<>(clientAuthByHost));
+        this.defaultClientAuth = defaultClientAuth;
         this.pskOnly = pskOnly;
         this.cipherSuites = cipherSuites;
         this.arena = arena;
@@ -234,11 +263,15 @@ public class QuicCertConfig {
         // EVP_PKEY objects live on the OpenSSL heap, so closing the arena
         // alone does not free them.
         List<CertificateEntry> loaded = new ArrayList<>();
+        // Client-auth snapshots own native stores and CA name stacks; they are
+        // released alongside the certificate entries on every failure path.
+        List<QuicClientAuthConfig> loadedClientAuth = new ArrayList<>();
         try {
             String defaultHostName = defaultHostConfig.getHostName().toLowerCase(Locale.ENGLISH);
 
             Map<String, List<CertificateEntry>> certsByHost = new HashMap<>();
             Map<String, OpenSSLPreSharedKeySelector> pskByHost = new HashMap<>();
+            Map<String, QuicClientAuthConfig> clientAuthByHost = new HashMap<>();
             for (SSLHostConfig hostConfig : hostConfigs) {
                 String hostName = hostConfig.getHostName().toLowerCase(Locale.ENGLISH);
                 if (hostConfig != defaultHostConfig &&
@@ -275,33 +308,26 @@ public class QuicCertConfig {
                     log.warn(sm.getString("quicEndpoint.tls12CiphersUnsupported",
                             hostConfig.getHostName(), ciphers));
                 }
-                if (hostConfig.getOcspEnabled() ||
-                        hostConfig.getRevocationEnabled() ||
-                        hostConfig.getCertificateRevocationListFile() != null) {
-                    // The OpenSSL QUIC transport does not load OCSP responses
-                    // or CRLs, so these settings would otherwise be silently
-                    // ignored by an operator expecting revocation checking.
-                    log.warn(sm.getString("quicEndpoint.ocspCrlUnsupported",
-                            hostConfig.getHostName()));
+                // Build and validate the client-certificate authentication
+                // snapshot before loading the server certificates. Unsupported
+                // combinations (OCSP, revocation without a CRL source, an
+                // unusable trust store, a CRL that does not parse) fail the
+                // whole build instead of being silently ignored.
+                QuicClientAuthConfig clientAuth =
+                        QuicClientAuthConfig.build(hostConfig);
+                QuicClientAuthConfig displacedClientAuth =
+                        clientAuthByHost.put(hostName, clientAuth);
+                if (displacedClientAuth != null &&
+                        displacedClientAuth != clientAuth) {
+                    // Two configurations share one lower-cased host name; the
+                    // later one replaces the earlier, as everywhere else. The
+                    // displaced snapshot is unreachable afterwards, so release
+                    // its native trust material now.
+                    loadedClientAuth.remove(displacedClientAuth);
+                    displacedClientAuth.free();
                 }
-                SSLHostConfig.CertificateVerification verification =
-                        hostConfig.getCertificateVerification();
-                if (verification != SSLHostConfig.CertificateVerification.NONE) {
-                    // This transport installs no client-certificate verify
-                    // hook (no SSL_set_verify/trust-store wiring): make the
-                    // ignored setting visible rather than silently dropping
-                    // it, matching the quiche transport's warning. A required
-                    // verification is a security setting that cannot be
-                    // honoured, so fail the build instead of serving the host
-                    // without client authentication.
-                    log.warn(sm.getString("quicEndpoint.clientAuthUnsupported",
-                            hostConfig.getHostName(), verification.name()));
-                    if (verification == SSLHostConfig.CertificateVerification.REQUIRED) {
-                        throw new IllegalStateException(sm.getString(
-                                "quicEndpoint.clientAuthRequiredUnsupported",
-                                hostConfig.getHostName(), verification.name()));
-                    }
-                }
+                loadedClientAuth.add(clientAuth);
+
                 List<CertificateEntry> entries = new ArrayList<>();
                 for (SSLHostConfigCertificate certificate : hostConfig.getCertificates()) {
                     CertificateEntry entry = CertificateLoader.loadCertEntry(certificate, arena);
@@ -323,6 +349,18 @@ public class QuicCertConfig {
                     // error: the selector rejects them and the build fails.
                     pskSelector = new OpenSSLPreSharedKeySelector(psks);
                     pskByHost.put(hostName, pskSelector);
+                    if (clientAuth.verification !=
+                            SSLHostConfig.CertificateVerification.NONE) {
+                        // A TLS 1.3 pre-shared-key handshake does not request a
+                        // client certificate. Serving both on one host would
+                        // let any client holding a PSK bypass the configured
+                        // client-certificate policy, including REQUIRED.
+                        return failBuild(sm.getString(
+                                "quicClientAuth.pskWithClientAuth",
+                                hostConfig.getHostName(),
+                                clientAuth.verification.name()),
+                                throwOnFailure, loaded, loadedClientAuth, arena);
+                    }
                 }
 
                 List<CertificateEntry> displaced;
@@ -340,7 +378,7 @@ public class QuicCertConfig {
                         return failBuild(sm.getString(
                                 "certificateLoader.mixedAuthCertificateLoadFailed",
                                 hostConfig.getHostName()), throwOnFailure, loaded,
-                                arena);
+                                loadedClientAuth, arena);
                     } else if (pskSelector != null) {
                         // Host intentionally has no certificate: connections
                         // are authenticated with its pre-shared keys. Map it
@@ -362,7 +400,7 @@ public class QuicCertConfig {
                                 "certificateLoader.certificateLoadFailed",
                                 hostConfig.getHostName(),
                                 sm.getString("certificateLoader.noCertificate")),
-                                throwOnFailure, loaded, arena);
+                                throwOnFailure, loaded, loadedClientAuth, arena);
                     }
                 } else {
                     displaced = certsByHost.put(hostName, entries);
@@ -399,19 +437,29 @@ public class QuicCertConfig {
                 defaultCerts = List.of();
             }
             OpenSSLPreSharedKeySelector defaultPskSelector = pskByHost.get(defaultHostName);
+            QuicClientAuthConfig defaultClientAuth =
+                    clientAuthByHost.get(defaultHostName);
+            if (defaultClientAuth == null) {
+                return failBuild(sm.getString(
+                        "certificateLoader.certificateLoadFailed",
+                        defaultHostConfig.getHostName(),
+                        sm.getString("certificateLoader.noCertificateOrPsk")),
+                        throwOnFailure, loaded, loadedClientAuth, arena);
+            }
             if (defaultCerts.isEmpty() && defaultPskSelector == null) {
                 return failBuild(sm.getString(
                         "certificateLoader.certificateLoadFailed",
                         defaultHostConfig.getHostName(),
                         sm.getString("certificateLoader.noCertificateOrPsk")),
-                        throwOnFailure, loaded, arena);
+                        throwOnFailure, loaded, loadedClientAuth, arena);
             }
             boolean pskOnly = !pskByHost.isEmpty() && !certsByHost.values().stream()
                     .anyMatch(entries -> !entries.isEmpty());
             return new QuicCertConfig(defaultHostName, defaultCerts, certsByHost, pskByHost,
-                    defaultPskSelector, pskOnly,
+                    defaultPskSelector, clientAuthByHost, defaultClientAuth, pskOnly,
                     defaultHostConfig.getCipherSuites(), arena);
         } catch (IllegalStateException e) {
+            freeLoadedClientAuths(loadedClientAuth);
             freeLoadedEntries(loaded);
             CertificateLoader.closeQuietly(arena);
             if (throwOnFailure) {
@@ -421,6 +469,7 @@ public class QuicCertConfig {
             return null;
         } catch (Throwable t) {
             ExceptionUtils.handleThrowable(t);
+            freeLoadedClientAuths(loadedClientAuth);
             freeLoadedEntries(loaded);
             CertificateLoader.closeQuietly(arena);
             if (throwOnFailure) {
@@ -443,16 +492,19 @@ public class QuicCertConfig {
      * @param message        The specific failure message
      * @param throwOnFailure Whether to throw or return {@code null}
      * @param loaded         Entries loaded before the failure
+     * @param loadedClientAuth Client-auth snapshots built before the failure
      * @param arena          The snapshot arena
      *
      * @return {@code null} when not throwing
      */
     private static QuicCertConfig failBuild(String message, boolean throwOnFailure,
-            List<CertificateEntry> loaded, Arena arena) {
+            List<CertificateEntry> loaded,
+            List<QuicClientAuthConfig> loadedClientAuth, Arena arena) {
         log.error(message);
         if (throwOnFailure) {
             throw new IllegalStateException(message);
         }
+        freeLoadedClientAuths(loadedClientAuth);
         freeLoadedEntries(loaded);
         CertificateLoader.closeQuietly(arena);
         return null;
@@ -476,6 +528,10 @@ public class QuicCertConfig {
                 freeEntry(entry);
             }
         }
+        for (QuicClientAuthConfig clientAuth : clientAuthByHost.values()) {
+            freeClientAuth(clientAuth);
+        }
+        freeClientAuth(defaultClientAuth);
     }
 
 
@@ -496,6 +552,40 @@ public class QuicCertConfig {
         } catch (Throwable t) {
             ExceptionUtils.handleThrowable(t);
             log.warn(sm.getString("certificateLoader.freeError"), t);
+        }
+    }
+
+
+    /**
+     * Releases the native trust material of one client-auth snapshot. The
+     * snapshot's own {@link QuicClientAuthConfig#free()} is idempotent, so a
+     * host shared with {@link #defaultClientAuth} is safe to release twice.
+     *
+     * @param clientAuth The snapshot to release; may be {@code null}
+     */
+    private static void freeClientAuth(QuicClientAuthConfig clientAuth) {
+        if (clientAuth == null) {
+            return;
+        }
+        try {
+            clientAuth.free();
+        } catch (Throwable t) {
+            ExceptionUtils.handleThrowable(t);
+            log.warn(sm.getString("certificateLoader.freeError"), t);
+        }
+    }
+
+
+    /**
+     * Releases the native trust material of the client-auth snapshots built
+     * before a failed build.
+     *
+     * @param clientAuths The snapshots to release
+     */
+    private static void freeLoadedClientAuths(
+            List<QuicClientAuthConfig> clientAuths) {
+        for (QuicClientAuthConfig clientAuth : clientAuths) {
+            freeClientAuth(clientAuth);
         }
     }
 

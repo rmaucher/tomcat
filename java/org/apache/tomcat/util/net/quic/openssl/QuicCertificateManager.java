@@ -66,11 +66,14 @@ import org.apache.tomcat.util.res.StringManager;
  * forward-secret PSK-DHE key exchange, because OpenSSL masks
  * {@code SSL_OP_ALLOW_NO_DHE_KEX} for QUIC connection TLS objects; the
  * regular TLS stack used by ngtcp2 can enable the no-DHE mode for a
- * pre-shared-key-only endpoint. Client certificate verification is not
- * implemented (optional verification is warned about; required verification
- * fails the build). OCSP stapling and CRL/revocation configuration are not
- * loaded; configuring them produces a warning because the settings would
- * otherwise be silently ignored.
+ * pre-shared-key-only endpoint. Client certificate verification supports all
+ * four {@link SSLHostConfig.CertificateVerification} modes through the
+ * per-host {@link QuicClientAuthConfig} snapshot: the SNI callback applies the
+ * host's verify mode, verification depth, native trust store and client CA
+ * names to each connection. Native CA files/directories and Java truststores
+ * or custom trust managers are supported; CRLs are loaded into the native
+ * store (or the Java PKIX parameters) with CRL-only fail-closed semantics.
+ * OCSP is rejected for QUIC and no OCSP request is made during the handshake.
  */
 public class QuicCertificateManager {
 
@@ -113,6 +116,24 @@ public class QuicCertificateManager {
      * Tracked to prevent GC and freed during {@code release()}.
      */
     private Arena pskCallbackArena;
+
+    /**
+     * Arena for the client-certificate verification upcall stubs. Tracked to
+     * prevent GC and freed during {@code release()}.
+     */
+    private Arena verifyCallbackArena;
+
+    /**
+     * Upcall stub for the {@code OPTIONAL_NO_CA} verify callback, or
+     * {@link MemorySegment#NULL} before {@code initialize()}.
+     */
+    private MemorySegment optionalNoCaCallback = MemorySegment.NULL;
+
+    /**
+     * Upcall stub for the Java trust-manager verify callback, or
+     * {@link MemorySegment#NULL} before {@code initialize()}.
+     */
+    private MemorySegment javaTrustCallback = MemorySegment.NULL;
 
     private final Supplier<String> nameSupplier;
     private final Supplier<QuicProtocol> protocolSupplier;
@@ -184,6 +205,14 @@ public class QuicCertificateManager {
      */
     private long lastSniCertApplyFailureLogMs;
     private long sniCertApplyFailureCount;
+
+    /**
+     * Last time a client-auth application failure was logged and the number
+     * of failures seen so far (same rate limit as the certificate-application
+     * failure above).
+     */
+    private long lastSniClientAuthApplyFailureLogMs;
+    private long sniClientAuthApplyFailureCount;
 
     /**
      * Last time an invalid SNI host name was rejected and the number seen so
@@ -444,6 +473,11 @@ public class QuicCertificateManager {
         // every connection's certificate is applied by the callback from the
         // current QuicCertConfig.
         setupSniCallback();
+
+        // Set up the verification callbacks used by OPTIONAL_NO_CA and by the
+        // Java trust-manager path. The native CA path uses OpenSSL's built-in
+        // verification and needs no callback.
+        setupVerifyCallbacks();
 
         // Set up the TLS 1.3 pre-shared key find-session callback. OpenSSL
         // copies the context's callback to every connection SSL it creates,
@@ -727,6 +761,20 @@ public class QuicCertificateManager {
             }
             pskCallbackArena = null;
         }
+        optionalNoCaCallback = MemorySegment.NULL;
+        javaTrustCallback = MemorySegment.NULL;
+        if (verifyCallbackArena != null) {
+            try {
+                verifyCallbackArena.close();
+            } catch (Throwable t) {
+                ExceptionUtils.handleThrowable(t);
+                if (log.isDebugEnabled()) {
+                    log.debug("Error closing verify callback arena during bind cleanup",
+                            t);
+                }
+            }
+            verifyCallbackArena = null;
+        }
     }
 
 
@@ -948,6 +996,47 @@ public class QuicCertificateManager {
 
 
     /**
+     * Creates the FFM upcall stubs for the two verification paths that are not
+     * implemented by OpenSSL's built-in store verification:
+     * {@code OPTIONAL_NO_CA} (the Tomcat optional-error rules) and a Java
+     * {@link javax.net.ssl.X509TrustManager}. Both callbacks reject the
+     * certificate on any Java failure and never throw across the native
+     * boundary.
+     *
+     * @throws java.io.IOException If a callback stub could not be created
+     */
+    private void setupVerifyCallbacks() throws java.io.IOException {
+        try {
+            verifyCallbackArena = Arena.ofShared();
+
+            MethodHandle optionalCb = MethodHandles.lookup()
+                    .findVirtual(QuicCertificateManager.class,
+                            "optionalNoCaVerifyCallback",
+                            MethodType.methodType(int.class, int.class,
+                                    MemorySegment.class))
+                    .bindTo(this);
+            FunctionDescriptor upcallDesc = FunctionDescriptor.of(
+                    openssl_h.C_INT, openssl_h.C_INT, openssl_h.C_POINTER);
+            optionalNoCaCallback = Linker.nativeLinker().upcallStub(
+                    optionalCb, upcallDesc, verifyCallbackArena);
+
+            MethodHandle javaTrustCb = MethodHandles.lookup()
+                    .findVirtual(QuicCertificateManager.class,
+                            "javaTrustVerifyCallback",
+                            MethodType.methodType(int.class, int.class,
+                                    MemorySegment.class))
+                    .bindTo(this);
+            javaTrustCallback = Linker.nativeLinker().upcallStub(
+                    javaTrustCb, upcallDesc, verifyCallbackArena);
+        } catch (Throwable t) {
+            ExceptionUtils.handleThrowable(t);
+            throw new java.io.IOException(
+                    sm.getString("quicEndpoint.verifyCallbackSetError"), t);
+        }
+    }
+
+
+    /**
      * SNI (server name) callback. Resolves the requested host name against
      * the configured {@link SSLHostConfig} entries using the same algorithm
      * as the endpoint's host resolution (exact match, then wildcard, then
@@ -1014,6 +1103,19 @@ public class QuicCertificateManager {
                         CERT_APPLY_FAILURE_LOG_INTERVAL_MS) {
                     lastSniCertApplyFailureLogMs = now;
                     log.error(sm.getString("quicEndpoint.sniCertApplyFailed") +
+                            " (occurrence [" + count + "])");
+                }
+                setSniAlert(al, QuicBindings.SSL_AD_INTERNAL_ERROR);
+                return QuicBindings.SSL_TLSEXT_ERR_ALERT_FATAL;
+            }
+            if (!applyClientAuth(ssl, config, hostKey)) {
+                long count = ++sniClientAuthApplyFailureCount;
+                long now = System.currentTimeMillis();
+                if (now - lastSniClientAuthApplyFailureLogMs >=
+                        CERT_APPLY_FAILURE_LOG_INTERVAL_MS) {
+                    lastSniClientAuthApplyFailureLogMs = now;
+                    log.error(sm.getString(
+                            "quicEndpoint.sniClientAuthApplyFailed") +
                             " (occurrence [" + count + "])");
                 }
                 setSniAlert(al, QuicBindings.SSL_AD_INTERNAL_ERROR);
@@ -1100,6 +1202,359 @@ public class QuicCertificateManager {
                     hostKey));
         }
         return List.of();
+    }
+
+
+    /**
+     * Resolves the client-auth snapshot for an already resolved serving host
+     * key, falling back to the default host's snapshot exactly like the
+     * certificate lookup in {@link #resolveCertEntries}.
+     *
+     * @param config  The current configuration snapshot
+     * @param hostKey The lower-cased serving host key
+     *
+     * @return The host's client-auth snapshot, or the default host's snapshot
+     *         when the host has no dedicated entry
+     */
+    private static QuicClientAuthConfig resolveClientAuth(QuicCertConfig config,
+            String hostKey) {
+        QuicClientAuthConfig auth = config.clientAuthByHost.get(hostKey);
+        return auth != null ? auth : config.defaultClientAuth;
+    }
+
+
+    /**
+     * Applies one host's client-certificate verification policy to a
+     * connection. The mode is always set explicitly, including {@code NONE},
+     * so a context or connection default cannot leak into another host.
+     * <p>
+     * The native CA path attaches the per-host {@code X509_STORE} (with its
+     * CRL flags) and leaves the verify callback {@code NULL}; the Java
+     * trust-manager path installs the generic Java callback; the
+     * {@code OPTIONAL_NO_CA} mode installs the optional-error callback and
+     * attaches no store (CRL checking is disabled because there is no verified
+     * issuer chain).
+     *
+     * @param ssl     The connection SSL object
+     * @param config  The current configuration snapshot
+     * @param hostKey The lower-cased serving host key
+     *
+     * @return {@code true} if the policy was applied
+     */
+    private boolean applyClientAuth(MemorySegment ssl, QuicCertConfig config,
+            String hostKey) {
+        QuicClientAuthConfig auth = resolveClientAuth(config, hostKey);
+        if (auth == null) {
+            // A successfully built snapshot always carries a default entry;
+            // fail closed rather than serving without authentication.
+            throw new IllegalStateException(
+                    sm.getString("quicEndpoint.clientAuthMissing", hostKey));
+        }
+        switch (auth.verification) {
+            case NONE:
+                openssl_h.SSL_set_verify(ssl, QuicBindings.SSL_VERIFY_NONE,
+                        MemorySegment.NULL);
+                break;
+            case OPTIONAL_NO_CA:
+                openssl_h.SSL_set_verify(ssl, QuicBindings.SSL_VERIFY_PEER,
+                        optionalNoCaCallback);
+                break;
+            case OPTIONAL:
+                applyPeerVerification(ssl, auth, false);
+                break;
+            case REQUIRED:
+                applyPeerVerification(ssl, auth, true);
+                break;
+            default:
+                throw new IllegalStateException(
+                        sm.getString("quicEndpoint.clientAuthMissing", hostKey));
+        }
+        QuicBindings.SSL_set_verify_depth(ssl, auth.verificationDepth);
+        applyClientCaNames(ssl, auth);
+        return true;
+    }
+
+
+    private void applyPeerVerification(MemorySegment ssl, QuicClientAuthConfig auth,
+            boolean required) {
+        int mode = QuicBindings.SSL_VERIFY_PEER;
+        if (required) {
+            mode |= QuicBindings.SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+        }
+        if (auth.javaTrust) {
+            // The Java trust manager replaces native chain validation; no
+            // native store is attached (its accepted issuers are advertised
+            // as the client CA names instead).
+            openssl_h.SSL_set_verify(ssl, mode, javaTrustCallback);
+        } else {
+            if (!auth.verifyStore.equals(MemorySegment.NULL)) {
+                // larg = 1 increments the store reference count for this SSL
+                // object; existing connections keep their store when the
+                // snapshot is freed on reload.
+                long rc = QuicBindings.SSL_ctrl(ssl,
+                        QuicBindings.SSL_CTRL_SET_VERIFY_CERT_STORE, 1L,
+                        auth.verifyStore);
+                if (rc != 1) {
+                    throw new IllegalStateException(sm.getString(
+                            "quicEndpoint.verifyStoreAttachFailed",
+                            Long.valueOf(rc)));
+                }
+            }
+            openssl_h.SSL_set_verify(ssl, mode, MemorySegment.NULL);
+        }
+    }
+
+
+    /**
+     * Duplicates the host's prebuilt client CA name stack for one connection.
+     * OpenSSL takes ownership of the stack supplied to
+     * {@code SSL_set_client_CA_list()}, so a fresh copy is required for each
+     * SSL object. A failure to build the copy is reported but does not abort
+     * the handshake: the CA advertisement is an optional certificate-selection
+     * hint, not part of verification.
+     *
+     * @param ssl  The connection SSL object
+     * @param auth The host's client-auth snapshot
+     */
+    private void applyClientCaNames(MemorySegment ssl, QuicClientAuthConfig auth) {
+        MemorySegment source = auth.clientCaNames;
+        if (source.equals(MemorySegment.NULL)) {
+            return;
+        }
+        int count = openssl_h_Compatibility.OPENSSL_sk_num(source);
+        if (count <= 0) {
+            return;
+        }
+        MemorySegment copy = QuicBindings.OPENSSL_sk_new_null();
+        if (copy.equals(MemorySegment.NULL)) {
+            log.warn(sm.getString("quicEndpoint.clientCaNamesCopyFailed"));
+            return;
+        }
+        boolean success = false;
+        try {
+            for (int i = 0; i < count; i++) {
+                MemorySegment name = openssl_h.OPENSSL_sk_value(source, i);
+                if (name.equals(MemorySegment.NULL)) {
+                    continue;
+                }
+                MemorySegment duplicate = QuicBindings.X509_NAME_dup(name);
+                if (duplicate.equals(MemorySegment.NULL) ||
+                        QuicBindings.OPENSSL_sk_push(copy, duplicate) == 0) {
+                    if (!duplicate.equals(MemorySegment.NULL)) {
+                        QuicBindings.X509_NAME_free(duplicate);
+                    }
+                    log.warn(sm.getString(
+                            "quicEndpoint.clientCaNamesCopyFailed"));
+                    return;
+                }
+            }
+            QuicBindings.SSL_set_client_CA_list(ssl, copy);
+            success = true;
+        } finally {
+            if (!success) {
+                freeClientCaNames(copy);
+            }
+        }
+    }
+
+
+    private static void freeClientCaNames(MemorySegment names) {
+        if (names.equals(MemorySegment.NULL)) {
+            return;
+        }
+        int count = openssl_h_Compatibility.OPENSSL_sk_num(names);
+        for (int i = 0; i < count; i++) {
+            MemorySegment name = openssl_h.OPENSSL_sk_value(names, i);
+            if (!name.equals(MemorySegment.NULL)) {
+                QuicBindings.X509_NAME_free(name);
+            }
+        }
+        QuicBindings.OPENSSL_sk_free(names);
+    }
+
+
+    /**
+     * Verify callback for {@code OPTIONAL_NO_CA}. Matches the existing Tomcat
+     * OpenSSL semantics: the optional/self-signed/untrusted errors are
+     * accepted, while expiry, not-yet-valid and the other serious errors are
+     * rejected. The callback resolves the serving host so a per-host mode or
+     * verification depth cannot be applied to another host.
+     * <p>
+     * Never called from Java code; the FFM upcall stub looks it up by name in
+     * {@link #setupVerifyCallbacks()}.
+     */
+    @SuppressWarnings("unused")
+    private int optionalNoCaVerifyCallback(int preverifyOk,
+            MemorySegment /* X509_STORE_CTX */ x509ctx) {
+        try {
+            QuicCertConfig config = certConfig;
+            if (config == null) {
+                return 0;
+            }
+            MemorySegment ssl = openssl_h.X509_STORE_CTX_get_ex_data(x509ctx,
+                    openssl_h.SSL_get_ex_data_X509_STORE_CTX_idx());
+            if (ssl.equals(MemorySegment.NULL)) {
+                return 0;
+            }
+            String hostKey = resolveServingHostKey(ssl, config);
+            if (hostKey == null) {
+                return 0;
+            }
+            QuicClientAuthConfig auth = resolveClientAuth(config, hostKey);
+            if (auth == null || !auth.optionalNoCa) {
+                // The callback should only be installed for OPTIONAL_NO_CA
+                // hosts; reject rather than accidentally accepting an
+                // untrusted certificate for a CA-verifying host.
+                return 0;
+            }
+            int ok = preverifyOk;
+            int errnum = openssl_h.X509_STORE_CTX_get_error(x509ctx);
+            boolean verifyErrorIsOptional =
+                    errnum == openssl_h.X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT() ||
+                    errnum == openssl_h.X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN() ||
+                    errnum == openssl_h.X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY() ||
+                    errnum == openssl_h.X509_V_ERR_CERT_UNTRUSTED() ||
+                    errnum == openssl_h.X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE();
+            if (verifyErrorIsOptional || errnum == openssl_h.X509_V_OK()) {
+                ok = 1;
+                openssl_h_Compatibility.SSL_set_verify_result(ssl,
+                        openssl_h.X509_V_OK());
+            }
+            if (ok == 0 && errnum == openssl_h.X509_V_ERR_UNABLE_TO_GET_CRL()) {
+                ok = 1;
+            }
+            if (ok == 0 && errnum == openssl_h.X509_V_ERR_CRL_HAS_EXPIRED()) {
+                // Map an expired CRL to the certificate_unknown alert rather
+                // than the misleading certificate_expired alert; the error
+                // itself remains fail-closed.
+                openssl_h.X509_STORE_CTX_set_error(x509ctx, -1);
+            }
+            return ok;
+        } catch (Throwable t) {
+            // Never throw across the native boundary. Only a binding failure
+            // (an Error from the FFM downcall/upcall machinery) is fatal for
+            // the endpoint generation; an ordinary data/configuration failure
+            // simply rejects the certificate.
+            if (t instanceof Error) {
+                reportFatalFailure(t);
+            }
+            if (log.isDebugEnabled()) {
+                log.debug("Error in QUIC OPTIONAL_NO_CA verify callback", t);
+            }
+            return 0;
+        }
+    }
+
+
+    /**
+     * Verify callback for the Java {@code X509TrustManager} path. The
+     * untrusted chain supplied by the peer is converted to Java certificates
+     * and passed to {@link javax.net.ssl.X509TrustManager#checkClientTrusted}.
+     * On success the native error is cleared and the certificate accepted; on
+     * any failure (including a trust-manager rejection) the certificate is
+     * rejected and the handshake fails.
+     * <p>
+     * Never called from Java code; the FFM upcall stub looks it up by name in
+     * {@link #setupVerifyCallbacks()}.
+     */
+    @SuppressWarnings("unused")
+    private int javaTrustVerifyCallback(int preverifyOk,
+            MemorySegment /* X509_STORE_CTX */ x509ctx) {
+        try {
+            QuicCertConfig config = certConfig;
+            if (config == null) {
+                return 0;
+            }
+            MemorySegment ssl = openssl_h.X509_STORE_CTX_get_ex_data(x509ctx,
+                    openssl_h.SSL_get_ex_data_X509_STORE_CTX_idx());
+            if (ssl.equals(MemorySegment.NULL)) {
+                return 0;
+            }
+            String hostKey = resolveServingHostKey(ssl, config);
+            if (hostKey == null) {
+                return 0;
+            }
+            QuicClientAuthConfig auth = resolveClientAuth(config, hostKey);
+            if (auth == null || auth.trustManager == null) {
+                return 0;
+            }
+            MemorySegment chain = openssl_h.X509_STORE_CTX_get0_untrusted(
+                    x509ctx);
+            if (chain.equals(MemorySegment.NULL)) {
+                return 0;
+            }
+            int length = openssl_h_Compatibility.OPENSSL_sk_num(chain);
+            if (length <= 0) {
+                return 0;
+            }
+            byte[][] encodedChain = new byte[length][];
+            try (Arena localArena = Arena.ofConfined()) {
+                if (!populateCertificateChain(localArena, chain, encodedChain)) {
+                    return 0;
+                }
+            }
+            java.security.cert.X509Certificate[] peerCerts =
+                    certificates(encodedChain);
+            auth.trustManager.checkClientTrusted(peerCerts, "UNKNOWN");
+            openssl_h.X509_STORE_CTX_set_error(x509ctx,
+                    openssl_h.X509_V_OK());
+            return 1;
+        } catch (Throwable t) {
+            // Never throw across the native boundary. A trust-manager
+            // rejection (CertificateException) or any other ordinary failure
+            // only fails this certificate verification; only an Error from
+            // the FFM binding machinery fails the endpoint generation.
+            if (t instanceof Error) {
+                reportFatalFailure(t);
+            }
+            if (log.isDebugEnabled()) {
+                log.debug("Error in QUIC Java trust-manager verify callback", t);
+            }
+            return 0;
+        }
+    }
+
+
+    private static boolean populateCertificateChain(Arena localArena,
+            MemorySegment /* STACK_OF(X509) */ chain, byte[][] encodedChain) {
+        for (int i = 0; i < encodedChain.length; i++) {
+            MemorySegment x509 = openssl_h.OPENSSL_sk_value(chain, i);
+            if (x509.equals(MemorySegment.NULL)) {
+                return false;
+            }
+            MemorySegment outPointer = localArena.allocateFrom(
+                    ValueLayout.ADDRESS, MemorySegment.NULL);
+            int length = openssl_h.i2d_X509(x509, outPointer);
+            MemorySegment buffer = outPointer.get(ValueLayout.ADDRESS, 0);
+            if (length <= 0) {
+                if (!buffer.equals(MemorySegment.NULL)) {
+                    openssl_h.CRYPTO_free(buffer, MemorySegment.NULL, 0);
+                }
+                return false;
+            }
+            try {
+                encodedChain[i] = buffer.reinterpret(length, localArena, null)
+                        .toArray(ValueLayout.JAVA_BYTE);
+            } finally {
+                openssl_h.CRYPTO_free(buffer, MemorySegment.NULL, 0);
+            }
+        }
+        return true;
+    }
+
+
+    private static java.security.cert.X509Certificate[] certificates(
+            byte[][] encodedChain) throws java.security.cert.CertificateException {
+        java.security.cert.CertificateFactory factory =
+                java.security.cert.CertificateFactory.getInstance("X.509");
+        java.security.cert.X509Certificate[] result =
+                new java.security.cert.X509Certificate[encodedChain.length];
+        for (int i = 0; i < encodedChain.length; i++) {
+            result[i] = (java.security.cert.X509Certificate) factory
+                    .generateCertificate(new java.io.ByteArrayInputStream(
+                            encodedChain[i]));
+        }
+        return result;
     }
 
 

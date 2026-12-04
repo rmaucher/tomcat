@@ -1860,9 +1860,100 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
         }
 
         @Override
-        public java.security.cert.X509Certificate[] getPeerCertificateChain() throws IOException {
-            // The endpoint never requests a client certificate.
-            return new java.security.cert.X509Certificate[0];
+        public java.security.cert.X509Certificate[] getPeerCertificateChain()
+                throws IOException {
+            // The peer certificate chain belongs to the connection's SSL, not
+            // the per-stream SSL, and all native SSL access must run on the
+            // poll thread (see getCipherSuite()).
+            return wrapper.onPollThread(() -> {
+                MemorySegment ssl = ssl();
+                if (ssl.equals(MemorySegment.NULL)) {
+                    return null;
+                }
+                MemorySegment chain = openssl_h.SSL_get_peer_cert_chain(ssl);
+                int count = chain.equals(MemorySegment.NULL)
+                        ? 0 : openssl_h.OPENSSL_sk_num(chain);
+                java.security.cert.CertificateFactory cf =
+                        java.security.cert.CertificateFactory.getInstance("X.509");
+                java.util.List<java.security.cert.X509Certificate> certs =
+                        new java.util.ArrayList<>(count + 1);
+                try (Arena localArena = Arena.ofConfined()) {
+                    if (!chain.equals(MemorySegment.NULL)) {
+                        for (int i = 0; i < count; i++) {
+                            MemorySegment x509 = openssl_h.OPENSSL_sk_value(chain, i);
+                            if (x509.equals(MemorySegment.NULL)) {
+                                continue;
+                            }
+                            appendCertificate(cf, localArena, x509, certs);
+                        }
+                    }
+                    // As for the OpenSSL wrapper: on the server side
+                    // SSL_get_peer_cert_chain() may not carry the peer's
+                    // leaf, so add SSL_get0_peer_certificate() when it is
+                    // not already present.
+                    MemorySegment leaf = openssl_h.SSL_get0_peer_certificate(ssl);
+                    if (!leaf.equals(MemorySegment.NULL)) {
+                        java.security.cert.X509Certificate leafCert =
+                                certificate(cf, localArena, leaf);
+                        if (leafCert != null) {
+                            byte[] leafEncoding = leafCert.getEncoded();
+                            boolean present = false;
+                            for (java.security.cert.X509Certificate cert : certs) {
+                                if (java.util.Arrays.equals(leafEncoding,
+                                        cert.getEncoded())) {
+                                    present = true;
+                                    break;
+                                }
+                            }
+                            if (!present) {
+                                certs.add(0, leafCert);
+                            }
+                        }
+                    }
+                }
+                return certs.toArray(
+                        new java.security.cert.X509Certificate[0]);
+            });
+        }
+
+
+        private static void appendCertificate(
+                java.security.cert.CertificateFactory cf, Arena localArena,
+                MemorySegment x509,
+                java.util.List<java.security.cert.X509Certificate> certs)
+                throws java.security.cert.CertificateException {
+            java.security.cert.X509Certificate certificate =
+                    certificate(cf, localArena, x509);
+            if (certificate != null) {
+                certs.add(certificate);
+            }
+        }
+
+
+        private static java.security.cert.X509Certificate certificate(
+                java.security.cert.CertificateFactory cf, Arena localArena,
+                MemorySegment x509)
+                throws java.security.cert.CertificateException {
+            MemorySegment outPointer = localArena.allocate(ValueLayout.ADDRESS);
+            outPointer.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
+            int length = openssl_h.i2d_X509(x509, outPointer);
+            if (length <= 0) {
+                MemorySegment buffer = outPointer.get(ValueLayout.ADDRESS, 0);
+                if (!buffer.equals(MemorySegment.NULL)) {
+                    openssl_h.CRYPTO_free(buffer, MemorySegment.NULL, 0);
+                }
+                return null;
+            }
+            MemorySegment buffer = outPointer.get(ValueLayout.ADDRESS, 0);
+            try {
+                byte[] der = buffer.reinterpret(length, localArena, null)
+                        .toArray(ValueLayout.JAVA_BYTE);
+                return (java.security.cert.X509Certificate) cf
+                        .generateCertificate(
+                                new java.io.ByteArrayInputStream(der));
+            } finally {
+                openssl_h.CRYPTO_free(buffer, MemorySegment.NULL, 0);
+            }
         }
 
         @Override
