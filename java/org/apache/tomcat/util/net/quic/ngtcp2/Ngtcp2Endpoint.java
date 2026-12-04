@@ -6420,6 +6420,10 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
         long addr = conn.getConnAddress();
         connections.remove(addr, conn);
         pendingConns.remove(addr, conn);
+        MemorySegment connSsl = conn.getSsl();
+        if (connSsl != null && !connSsl.equals(MemorySegment.NULL)) {
+            certManager.forgetConnection(connSsl.address());
+        }
         for (CidKey key : conn.getCids()) {
             cidMap.remove(key, conn);
         }

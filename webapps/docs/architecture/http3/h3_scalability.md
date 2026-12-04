@@ -1110,3 +1110,47 @@ poller and JVM CPU levels match the parent variants.
 The benchmark base's original `tomcat-coyote.jar`, `tomcat-coyote-ffm.jar` and
 `conf/server.xml` were restored afterwards. Raw shards are
 `/home/opencode/h3bench/out.ab-cur-*.json` and `out.ab-par-*.json`.
+
+## 27. OpenSSL security/documentation-fix performance check (2026-12-04)
+
+A quick regression check covered the OpenSSL QUIC security and documentation
+fixes applied after parent `2f260dae6a` (`Drop test that uses FFM`). The
+benchmark base was `/home/opencode/tomcat-http3`; both `tomcat-coyote.jar` and
+`tomcat-coyote-ffm.jar` were swapped, and the server was restarted between
+variants. The documented `8x25` load case (`connections=8`, `streams=25`,
+`procs=8`, 3 s warm-up, 12 s window) was run after a `1x32` JVM-warming run;
+`32x32` context runs were also taken. Host load average was about 9.6-17.0
+during the runs, with an unrelated local model server using roughly 1,200 % of
+a 24-core host, and all runs had zero errors.
+
+| shape | variant | runs (rps) | mean rps | us/req | poller % | JVM % |
+|---|---|---:|---:|---:|---:|---:|
+| 8x25 | current `a9d7cdb19a` | 101,089.8 / 103,786.7 / 103,715.4 / 100,209.4 / 102,809.2 / 98,170.2 / 100,058.1 / 102,504.8 | 101,543.0 | 9.66 | 99.2 | 408 |
+| 8x25 | parent `2f260dae6a` | 88,733.7 / 93,141.0 / 91,080.3 | 90,985.0 | 10.43 | 94.9 | 477 |
+| 8x25 | Section 26 report | — | 91,718.1 | 10.5 | 95.1-95.5 | — |
+| 8x25 | Section 19 report | — | 99,308.3 | 10.0 | 98.6-99.0 | — |
+| 32x32 | current `a9d7cdb19a` | 84,115.3 / 89,677.1 | 86,896.2 | 11.35 | 98.7 | 397 |
+| 32x32 | parent `2f260dae6a` | 77,949.9 / 79,400.8 | 78,675.4 | 12.60 | 99.0 | 418 |
+
+The current `8x25` mean is 11.6 % above its parent on the same host window and
+10.7 % above the Section 26 report; it also exceeds the Section 19 report by
+2.3 %, while its `32x32` mean is above the previously reported 74.3-82.3k
+range. There is no measurable regression.
+
+Because the current tree is faster rather than slower, a diagnostic A/B was
+run against the immediate pre-security-fix tree `60db925a4d` with only the
+FFM jar swapped. That tree predates the lazy BIDI read-buffer change; it
+measured 92,169.2 / 93,214.5 / 93,794.0 rps (mean 93,059.2, 10.0 us/req,
+JVM 502 %) and 93,279.2 rps in a later adjacent run. The current tree
+measured 100,058.1 / 102,504.8 rps and 101,479.8 rps in the adjacent windows
+after it. The improvement tracks the lazy-allocation change: accepted BIDI
+streams no longer allocate a full read buffer or dispatch their worker before
+request data arrives, so the steady-state request path performs less Java work
+per stream. The pre-fix baseline's JVM CPU was about 500 % versus about 408 %
+on the current tree at the same request rate; poller CPU was unchanged at
+about 93-99 %.
+
+No regression attributable to the unpushed fixes was measurable, so no source
+bisection for a regression was required. The benchmark base's original jars
+were restored afterwards. Raw shards are `/home/opencode/h3bench/out.cur*.json`,
+`out.par*.json`, `out.pre*.json`, `out.cur32-*.json` and `out.par32-*.json`.

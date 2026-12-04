@@ -77,11 +77,13 @@ import org.apache.tomcat.util.threads.LimitLatch;
  * can bind; on such a backport the code still degrades where the directional
  * filters and stream values are unavailable and does not claim full 3.5
  * compatibility. If the stream write-buffer statistic is unavailable, the
- * deferred stream SSL is retained only until its bounded drain deadline; if
- * the peer has still not acknowledged the buffered bytes by then, the data is
- * discarded, the stream SSL is freed and the connection is failed. This
- * preserves buffered response bytes for the bounded acknowledgement wait
- * without letting a peer retain them indefinitely. The native socket, wake-up and
+ * endpoint cannot observe whether the peer has acknowledged the buffered bytes.
+ * It retains the deferred stream SSL only until its bounded drain deadline; at
+ * that deadline it discards any remaining data, frees the stream SSL and fails
+ * the connection unconditionally, even if the peer had already acknowledged all
+ * buffered bytes. This preserves buffered response bytes for the bounded
+ * acknowledgement wait without letting a peer retain them indefinitely. The
+ * native socket, wake-up and
  * ABI layer is currently implemented for Linux LP64; other platforms are
  * reported unavailable by {@link QuicPlatformSupport} instead of binding with
  * a mismatched ABI.
@@ -3311,9 +3313,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             // shared freed CAS (freeSslOnce) makes this safe against a Cleaner
             // that already ran for the same object, so shutdown does not rely on
             // the wrappers still being reachable via the connections map. A
-            // stream a worker still owns (processing flag claimed, mirroring
-            // closeAllStreams()) is skipped rather than freed under the running
-            // handler, and its connection is retained below.
+            // stream a worker still owns (processing flag claimed, following
+            // the protocol close path's ownership rule) is skipped rather than
+            // freed under the running handler, and its connection is retained
+            // below.
             java.util.Set<QuicConnectionWrapper> busyConnections =
                     new java.util.HashSet<>();
             for (QuicConnectionWrapper conn : connections.values()) {
@@ -3325,14 +3328,14 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                         // the claim is lost and the connection is retained below.
                         // A throw from the free is logged and the loop continues
                         // (the primitive has already released the claim); unlike
-                        // closeAllStreams(), stop proceeds to tear every connection
-                        // down regardless.
+                        // the protocol close path, stop proceeds to tear every
+                        // connection down regardless.
                         if (!stream.freeSslIfIdle()) {
-                            // Same ownership hand-off as closeAllStreams():
-                            // marking the stream deregistered lets the owning
-                            // worker's finishStreamDispatch() queue the deferred
-                            // stream free instead of leaking it with the
-                            // connection.
+                            // Same ownership hand-off as the protocol close
+                            // path: marking the stream deregistered lets the
+                            // owning worker's finishStreamDispatch() queue the
+                            // deferred stream free instead of leaking it with
+                            // the connection.
                             stream.setDeregistered();
                             busyConnections.add(conn);
                         }
@@ -3480,6 +3483,9 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             // pending-free claim and its own retention), so no Cleaner can free
             // an in-use connection SSL from the GC thread (see the connections
             // field javadoc).
+            for (Long sslAddress : connections.keySet()) {
+                certManager.forgetConnection(sslAddress.longValue());
+            }
             connections.clear();
             handshakeValidationPending.clear();
 
@@ -4798,6 +4804,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         if (!freed) {
             return false;
         }
+        certManager.forgetConnection(conn.getSslAddress());
         synchronized (retainedCleanupLock) {
             stoppedBusyConnections.remove(conn);
             closeDeferredSocketsIfSafe();
@@ -4935,6 +4942,23 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 streamPollItems.isEmpty() &&
                 lingeringStreamItems.isEmpty() &&
                 !mailbox.hasDeferredStreamFrees();
+    }
+
+
+    /**
+     * Reports whether a work set that is serviced by the post-tick sweeps is
+     * non-empty. These sets make {@link #isIdle()} false, so the poll loop
+     * must also force a tick when one is pending; otherwise a wait timeout can
+     * skip the sweep that would drain, age or validate the entry and leave the
+     * endpoint in a short-timeout loop without making progress.
+     *
+     * @return {@code true} if a post-tick sweep has pending work
+     */
+    private boolean hasPendingSweepWork() {
+        return !handshakeValidationPending.isEmpty() ||
+                !lingeringStreamItems.isEmpty() ||
+                !writeInterestedWrappers.isEmpty() ||
+                !protocolDataConns.isEmpty();
     }
 
 
@@ -5077,6 +5101,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             // bookkeeping if the wrapper is no longer live; a live wrapper is
             // never evicted (see isPollItemLive()).
             connections.remove(conn.getSslAddress(), conn);
+            certManager.forgetConnection(conn.getSslAddress());
             if (conn.getPollItem() == item) {
                 conn.setPollItem(null);
             }
@@ -5480,7 +5505,8 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                         }
                         continue;
                     }
-                    boolean tickNeeded = reactiveWake || deadlineDue;
+                    boolean tickNeeded = reactiveWake || deadlineDue ||
+                            hasPendingSweepWork();
                     if (!tickNeeded) {
                         continue;
                     }
@@ -7079,6 +7105,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         if (connSsl == null || connSsl.equals(MemorySegment.NULL)) {
             return;
         }
+        certManager.forgetConnection(connSsl.address());
         try {
             openssl_h.SSL_free(connSsl);
         } catch (Throwable t) {
@@ -7353,6 +7380,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             // Cleaner was registered). Without a wrapper there is no teardown
             // path that knows the native SSL, so free it here.
             if (conn == null) {
+                certManager.forgetConnection(connSsl.address());
                 try {
                     openssl_h.SSL_free(connSsl);
                 } catch (Throwable freeFailure) {
@@ -9462,7 +9490,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
     private QuicStreamWrapper locateImmediatelyReadableStream(long streamId,
             QuicConnectionWrapper conn) {
         QuicStreamWrapper stream = conn.getStreams().get(streamId);
-        if (stream == null || stream.getReadBuffer() == null) {
+        if (stream == null || stream.peekReadBuffer() == null) {
             return null;
         }
         return stream;
@@ -10088,13 +10116,17 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             // unknown stream discards its payload, so retaining a full
             // re-assembly buffer per stream would be pure amplification. An
             // identified control/QPACK stream grows on demand (see
-            // processUniStreamData()).
+            // processUniStreamData()). BIDI request streams allocate their
+            // configured buffer lazily on the first actual read, so opening a
+            // request stream without sending data allocates no read buffer.
             int initialReadBufferSize = streamType == QuicPoll.SSL_STREAM_TYPE_READ
                     ? Math.min(readBufferSize, UNI_INITIAL_READ_BUFFER_SIZE)
                     : readBufferSize;
+            ByteBuffer initialReadBuffer = streamType == QuicPoll.SSL_STREAM_TYPE_READ
+                    ? ByteBuffer.allocate(initialReadBufferSize) : null;
             stream = new QuicStreamWrapper(
                     streamSsl, streamId, streamType, conn,
-                    ByteBuffer.allocate(initialReadBufferSize));
+                    initialReadBuffer, initialReadBufferSize);
 
             // Reference: stream monitors ER | EW base events only.
             // R and W are managed separately by the socket wrapper's
@@ -10250,7 +10282,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         try {
             stream = new QuicStreamWrapper(
                     streamSsl, streamId, QuicPoll.SSL_STREAM_TYPE_BIDI, conn,
-                    ByteBuffer.allocate(0));
+                    ByteBuffer.allocate(0), 0);
             try {
                 long now = System.currentTimeMillis();
                 long count = ++streamLimitWarnCount;
@@ -10785,7 +10817,8 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                             ? ByteBuffer.allocate(readBufferSize)
                             : ByteBuffer.allocate(0);
             stream = new QuicStreamWrapper(
-                    streamSsl, streamId, streamType, conn, readBuffer);
+                    streamSsl, streamId, streamType, conn, readBuffer,
+                    readBuffer.capacity());
             if (serverUniIndex >= 0) {
                 // Keep the protocol index on the wrapper: QUIC stream IDs are
                 // assigned in creation order and are not guaranteed to match
@@ -10914,30 +10947,17 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             log.debug("Adding BIDI stream " + stream.getStreamId() + " to poll set");
         }
 
-        // Dispatch any buffered request data immediately if either
-        // pre-read data is present or the client's SETTINGS have
-        // already been received. Pre-read BIDI stream data sits in
-        // the wrapper's read buffer, not in OpenSSL, so SSL_poll
-        // will never report a read event for it: without an
-        // immediate dispatch the data would sit unread until the
-        // client sends more data or ends the stream. When the read
-        // buffer is empty the R event fires when data becomes
-        // readable (or the stream ends) and dispatchStreamEvent()
-        // handles it. RFC 9114 does not require waiting for the
-        // client's SETTINGS before processing request streams; that
-        // check is only an optimisation to avoid one extra poll
-        // round.
-        boolean canDispatch = hasBufferedReadData(stream.getReadBuffer());
-        QuicConnectionWrapper conn = stream.getConnection();
-        if (conn != null) {
-            QuicConnectionManager connManager = conn.getQuicConnectionManager();
-            if (connManager != null) {
-                QuicConnectionManager.ConnectionState state = connManager.getState(conn);
-                if (state != null && state.isClientSettingsReceived()) {
-                    canDispatch = true;
-                }
-            }
-        }
+        // Dispatch only when the stream already holds buffered request data.
+        // Pre-read BIDI stream data (if any) sits in the wrapper's read
+        // buffer, not in OpenSSL, so SSL_poll will never report a read event
+        // for it: without an immediate dispatch that data would sit unread
+        // until the client sends more data or ends the stream. Otherwise the
+        // R event fires when data becomes readable (or the stream ends) and
+        // dispatchStreamEvent() handles it. Empty request streams deliberately
+        // stay undispatched: their read buffer is allocated lazily on the
+        // first real read, so a client cannot force one full buffer per empty
+        // stream merely by opening streams after SETTINGS.
+        boolean canDispatch = hasBufferedReadData(stream.peekReadBuffer());
         if (canDispatch) {
             if (stream.compareAndSetProcessing(false, true)) {
                 dispatchToExecutor(wrapper, stream, SocketEvent.OPEN_READ, true);

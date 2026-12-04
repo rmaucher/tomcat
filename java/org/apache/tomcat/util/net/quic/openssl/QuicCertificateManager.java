@@ -26,6 +26,8 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -71,9 +73,12 @@ import org.apache.tomcat.util.res.StringManager;
  * per-host {@link QuicClientAuthConfig} snapshot: the SNI callback applies the
  * host's verify mode, verification depth, native trust store and client CA
  * names to each connection. Native CA files/directories and Java truststores
- * or custom trust managers are supported; CRLs are loaded into the native
- * store (or the Java PKIX parameters) with CRL-only fail-closed semantics.
- * OCSP is rejected for QUIC and no OCSP request is made during the handshake.
+ * or custom trust managers are supported. CRLs are loaded into the native
+ * store (or the Java PKIX parameters) with CRL-only fail-closed semantics;
+ * a custom trust manager replaces the PKIX parameters and therefore rejects
+ * CRL configuration, and {@code OPTIONAL_NO_CA} ignores CRL settings because
+ * it has no verified issuer chain. OCSP is rejected for QUIC and no OCSP
+ * request is made during the handshake.
  */
 public class QuicCertificateManager {
 
@@ -93,6 +98,19 @@ public class QuicCertificateManager {
      * first successful build.
      */
     private volatile QuicCertConfig certConfig;
+
+    /**
+     * Client-auth policy captured for each in-flight connection at SNI time,
+     * keyed by the native {@code SSL*} address. OpenSSL's per-SSL verify
+     * callback is invoked later, during the client-certificate flight, which
+     * can be a different engine tick from the SNI callback. A certificate
+     * reload may replace {@link #certConfig} in that window, so the verify
+     * callbacks must use the policy that was actually applied to the
+     * connection instead of re-reading the current snapshot. Entries are
+     * removed when the connection SSL is freed.
+     */
+    private final Map<Long, QuicClientAuthConfig> connectionClientAuth =
+            new ConcurrentHashMap<>();
 
     /**
      * The {@code SSL_CTX*} for QUIC, created by {@link #initialize}.
@@ -134,6 +152,15 @@ public class QuicCertificateManager {
      * {@link MemorySegment#NULL} before {@code initialize()}.
      */
     private MemorySegment javaTrustCallback = MemorySegment.NULL;
+
+    /**
+     * Upcall stub for the native-store verify pass-through callback, or
+     * {@link MemorySegment#NULL} before {@code initialize()}. Installing a
+     * callback for this path is required to replace any per-SSL callback left
+     * by an earlier SNI invocation: {@code SSL_set_verify(ssl, mode, NULL)}
+     * does not clear an existing callback in OpenSSL.
+     */
+    private MemorySegment nativeVerifyCallback = MemorySegment.NULL;
 
     private final Supplier<String> nameSupplier;
     private final Supplier<QuicProtocol> protocolSupplier;
@@ -703,6 +730,7 @@ public class QuicCertificateManager {
      * no handshake can be applying certificates concurrently.
      */
     public synchronized void release() {
+        connectionClientAuth.clear();
         if (sslCtx != null && !sslCtx.equals(MemorySegment.NULL)) {
             try {
                 openssl_h.SSL_CTX_free(sslCtx);
@@ -996,12 +1024,12 @@ public class QuicCertificateManager {
 
 
     /**
-     * Creates the FFM upcall stubs for the two verification paths that are not
-     * implemented by OpenSSL's built-in store verification:
-     * {@code OPTIONAL_NO_CA} (the Tomcat optional-error rules) and a Java
-     * {@link javax.net.ssl.X509TrustManager}. Both callbacks reject the
-     * certificate on any Java failure and never throw across the native
-     * boundary.
+     * Creates the FFM upcall stubs for the three verification paths:
+     * {@code OPTIONAL_NO_CA} (the Tomcat optional-error rules), a Java
+     * {@link javax.net.ssl.X509TrustManager}, and a native-store pass-through
+     * that preserves OpenSSL's built-in verification result. All callbacks
+     * reject the certificate on any Java failure and never throw across the
+     * native boundary.
      *
      * @throws java.io.IOException If a callback stub could not be created
      */
@@ -1028,6 +1056,15 @@ public class QuicCertificateManager {
                     .bindTo(this);
             javaTrustCallback = Linker.nativeLinker().upcallStub(
                     javaTrustCb, upcallDesc, verifyCallbackArena);
+
+            MethodHandle nativeCb = MethodHandles.lookup()
+                    .findVirtual(QuicCertificateManager.class,
+                            "nativeVerifyCallback",
+                            MethodType.methodType(int.class, int.class,
+                                    MemorySegment.class))
+                    .bindTo(this);
+            nativeVerifyCallback = Linker.nativeLinker().upcallStub(
+                    nativeCb, upcallDesc, verifyCallbackArena);
         } catch (Throwable t) {
             ExceptionUtils.handleThrowable(t);
             throw new java.io.IOException(
@@ -1229,11 +1266,18 @@ public class QuicCertificateManager {
      * so a context or connection default cannot leak into another host.
      * <p>
      * The native CA path attaches the per-host {@code X509_STORE} (with its
-     * CRL flags) and leaves the verify callback {@code NULL}; the Java
-     * trust-manager path installs the generic Java callback; the
-     * {@code OPTIONAL_NO_CA} mode installs the optional-error callback and
-     * attaches no store (CRL checking is disabled because there is no verified
-     * issuer chain).
+     * CRL flags) and installs a pass-through callback that preserves OpenSSL's
+     * verification verdict; the Java trust-manager path installs the generic
+     * Java callback; the {@code OPTIONAL_NO_CA} mode installs the optional-error
+     * callback and attaches no store (CRL checking is disabled because there is
+     * no verified issuer chain). A callback is installed for every verifying
+     * mode because {@code SSL_set_verify(ssl, mode, NULL)} does not clear a
+     * callback left by an earlier SNI invocation (for example across a
+     * HelloRetryRequest/reload).
+     * <p>
+     * The selected {@link QuicClientAuthConfig} is also captured per connection
+     * so the later verify callback uses the policy that was applied here rather
+     * than a snapshot installed by a concurrent certificate reload.
      *
      * @param ssl     The connection SSL object
      * @param config  The current configuration snapshot
@@ -1271,6 +1315,11 @@ public class QuicCertificateManager {
         }
         QuicBindings.SSL_set_verify_depth(ssl, auth.verificationDepth);
         applyClientCaNames(ssl, auth);
+        // Capture the policy now. The later Certificate/CertificateVerify
+        // flights may run in another engine tick, after a certificate reload
+        // has replaced certConfig; the verify callbacks must continue with the
+        // policy and trust source that were applied to this connection.
+        connectionClientAuth.put(Long.valueOf(ssl.address()), auth);
         return true;
     }
 
@@ -1300,7 +1349,12 @@ public class QuicCertificateManager {
                             Long.valueOf(rc)));
                 }
             }
-            openssl_h.SSL_set_verify(ssl, mode, MemorySegment.NULL);
+            // Use a pass-through callback rather than NULL: OpenSSL's
+            // SSL_set_verify() ignores a NULL callback and leaves any callback
+            // installed by a previous SNI invocation in place. That could make
+            // a HelloRetryRequest/reload run the previous mode's callback
+            // against this native-store connection.
+            openssl_h.SSL_set_verify(ssl, mode, nativeVerifyCallback);
         }
     }
 
@@ -1374,6 +1428,66 @@ public class QuicCertificateManager {
 
 
     /**
+     * Looks up the client-auth policy captured for a connection at SNI time.
+     * Falls back to resolving the current snapshot only if the connection has
+     * no captured entry, which should not happen for a connection whose SNI
+     * callback completed successfully but keeps the callback robust across
+     * lifecycle changes.
+     *
+     * @param ssl The connection SSL object
+     *
+     * @return The captured policy, or {@code null} if none can be resolved
+     */
+    private QuicClientAuthConfig resolveConnectionClientAuth(MemorySegment ssl) {
+        QuicClientAuthConfig auth =
+                connectionClientAuth.get(Long.valueOf(ssl.address()));
+        if (auth != null) {
+            return auth;
+        }
+        QuicCertConfig config = certConfig;
+        if (config == null) {
+            return null;
+        }
+        String hostKey = resolveServingHostKey(ssl, config);
+        if (hostKey == null) {
+            return null;
+        }
+        return resolveClientAuth(config, hostKey);
+    }
+
+
+    /**
+     * Releases the captured client-auth policy for a connection SSL that has
+     * been freed. Called by the transports so the map cannot retain policies
+     * for completed connections.
+     *
+     * @param sslAddress The native {@code SSL*} address
+     */
+    public void forgetConnection(long sslAddress) {
+        connectionClientAuth.remove(Long.valueOf(sslAddress));
+    }
+
+
+    /**
+     * Verify callback for native-store verification. OpenSSL has already
+     * performed the configured store/CRL verification and passes its verdict
+     * in {@code preverifyOk}; returning that value preserves the built-in
+     * result. The callback is installed (instead of passing {@code NULL}) to
+     * replace a callback from a previous SNI invocation, because OpenSSL's
+     * {@code SSL_set_verify()} does not clear a non-NULL callback.
+     *
+     * @param preverifyOk OpenSSL's verification verdict
+     * @param x509ctx     The verification context (unused)
+     *
+     * @return {@code preverifyOk}
+     */
+    private int nativeVerifyCallback(int preverifyOk,
+            MemorySegment /* X509_STORE_CTX */ x509ctx) {
+        return preverifyOk;
+    }
+
+
+    /**
      * Verify callback for {@code OPTIONAL_NO_CA}. Matches the existing Tomcat
      * OpenSSL semantics: the optional/self-signed/untrusted errors are
      * accepted, while expiry, not-yet-valid and the other serious errors are
@@ -1387,20 +1501,12 @@ public class QuicCertificateManager {
     private int optionalNoCaVerifyCallback(int preverifyOk,
             MemorySegment /* X509_STORE_CTX */ x509ctx) {
         try {
-            QuicCertConfig config = certConfig;
-            if (config == null) {
-                return 0;
-            }
             MemorySegment ssl = openssl_h.X509_STORE_CTX_get_ex_data(x509ctx,
                     openssl_h.SSL_get_ex_data_X509_STORE_CTX_idx());
             if (ssl.equals(MemorySegment.NULL)) {
                 return 0;
             }
-            String hostKey = resolveServingHostKey(ssl, config);
-            if (hostKey == null) {
-                return 0;
-            }
-            QuicClientAuthConfig auth = resolveClientAuth(config, hostKey);
+            QuicClientAuthConfig auth = resolveConnectionClientAuth(ssl);
             if (auth == null || !auth.optionalNoCa) {
                 // The callback should only be installed for OPTIONAL_NO_CA
                 // hosts; reject rather than accidentally accepting an
@@ -1461,20 +1567,12 @@ public class QuicCertificateManager {
     private int javaTrustVerifyCallback(int preverifyOk,
             MemorySegment /* X509_STORE_CTX */ x509ctx) {
         try {
-            QuicCertConfig config = certConfig;
-            if (config == null) {
-                return 0;
-            }
             MemorySegment ssl = openssl_h.X509_STORE_CTX_get_ex_data(x509ctx,
                     openssl_h.SSL_get_ex_data_X509_STORE_CTX_idx());
             if (ssl.equals(MemorySegment.NULL)) {
                 return 0;
             }
-            String hostKey = resolveServingHostKey(ssl, config);
-            if (hostKey == null) {
-                return 0;
-            }
-            QuicClientAuthConfig auth = resolveClientAuth(config, hostKey);
+            QuicClientAuthConfig auth = resolveConnectionClientAuth(ssl);
             if (auth == null || auth.trustManager == null) {
                 return 0;
             }
@@ -1495,7 +1593,14 @@ public class QuicCertificateManager {
             }
             java.security.cert.X509Certificate[] peerCerts =
                     certificates(encodedChain);
-            auth.trustManager.checkClientTrusted(peerCerts, "UNKNOWN");
+            // The JSSE contract expects a real certificate authentication type
+            // (for example RSA, EC, DSA or EdDSA), not a placeholder. TLS 1.3
+            // ciphers do not carry a certificate-specific key-exchange NID, so
+            // use the leaf certificate's public-key algorithm. This is the
+            // property a custom X509TrustManager validates when it dispatches
+            // on authType.
+            auth.trustManager.checkClientTrusted(peerCerts,
+                    clientAuthType(peerCerts));
             openssl_h.X509_STORE_CTX_set_error(x509ctx,
                     openssl_h.X509_V_OK());
             return 1;
@@ -1555,6 +1660,32 @@ public class QuicCertificateManager {
                             encodedChain[i]));
         }
         return result;
+    }
+
+
+    /**
+     * Returns the JSSE client-certificate authentication type for a verified
+     * peer chain. TLS 1.3 does not have a certificate-specific key-exchange
+     * algorithm, so the leaf certificate's public-key algorithm is used as the
+     * authentication type. Falls back to {@code UNKNOWN} only if the chain is
+     * empty or the key algorithm is unavailable.
+     *
+     * @param peerCerts The peer certificate chain
+     *
+     * @return The authentication type
+     */
+    private static String clientAuthType(
+            java.security.cert.X509Certificate[] peerCerts) {
+        if (peerCerts.length > 0) {
+            java.security.PublicKey key = peerCerts[0].getPublicKey();
+            if (key != null) {
+                String algorithm = key.getAlgorithm();
+                if (algorithm != null && !algorithm.isEmpty()) {
+                    return algorithm;
+                }
+            }
+        }
+        return "UNKNOWN";
     }
 
 

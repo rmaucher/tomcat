@@ -23,9 +23,11 @@ import java.lang.foreign.MemorySegment;
 
 /**
  * The OpenSSL QUIC polling building blocks: the {@code SSL_POLL_EVENT_*},
- * {@code SSL_STREAM_*} and {@code SSL_ACCEPT_STREAM_*} protocol constants, the
- * native {@code SSL_POLL_ITEM} / {@code BIO_POLL_DESCRIPTOR} struct layout
- * math, and the static {@code SSL_poll()} driver.
+ * {@code SSL_STREAM_*} and {@code SSL_ACCEPT_STREAM_*} protocol constants and
+ * the static {@code SSL_poll()} driver. The native {@code SSL_POLL_ITEM} /
+ * {@code BIO_POLL_DESCRIPTOR} struct layouts themselves are defined by the
+ * platform implementation ({@link QuicLinuxPlatformSupport}) and exposed to
+ * this driver as offsets/stride through {@link QuicPlatformSupport.Abi}.
  * <p>
  * These are protocol/binding-level building blocks (they sit alongside
  * {@link QuicBindings}, which owns the downcall handles). They are kept out of
@@ -152,8 +154,9 @@ public final class QuicPoll {
      */
     public static final long SSL_POLL_EVENT_OS = SSL_POLL_EVENT_OSB | SSL_POLL_EVENT_OSU;
     /**
-     * Composite mask for listener, connection and stream errors, including
-     * connection close.
+     * Composite mask for listener, connection and stream errors. The separate
+     * {@link #SSL_POLL_EVENT_ECD} connection-drained event is intentionally
+     * excluded and handled separately.
      */
     public static final long SSL_POLL_EVENT_E =
             SSL_POLL_EVENT_EL | SSL_POLL_EVENT_EC | SSL_POLL_EVENT_ER | SSL_POLL_EVENT_EW;

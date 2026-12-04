@@ -48,11 +48,13 @@ import org.apache.tomcat.util.res.StringManager;
  * documentation).
  * <p>
  * The snapshot is built once by {@link #buildCertConfig(SSLHostConfig,
- * SSLHostConfig[])} on top of {@link CertificateLoader#loadCertEntry} and is
- * released with {@link #free()} when discarded (on certificate reload or
- * endpoint shutdown). The endpoint's SNI callback applies the certificates of
- * the host matching the negotiated server name to each incoming connection
- * from the current snapshot.
+ * SSLHostConfig[])} on top of {@link CertificateLoader#loadCertEntry} for the
+ * server certificates and one {@link QuicClientAuthConfig} per host for the
+ * client-certificate verification policy and trust material, and is released
+ * with {@link #free()} when discarded (on certificate reload or endpoint
+ * shutdown). The endpoint's SNI callback applies the certificates of the host
+ * matching the negotiated server name to each incoming connection from the
+ * current snapshot.
  * <p>
  * A host that configures both certificates and pre-shared keys is rejected if
  * none of its certificates can be loaded, so its authentication mode cannot
@@ -361,6 +363,14 @@ public class QuicCertConfig {
                                 clientAuth.verification.name()),
                                 throwOnFailure, loaded, loadedClientAuth, arena);
                     }
+                } else {
+                    // A later duplicate host without pre-shared keys displaces
+                    // the earlier host's selector as well. Without this, the
+                    // stale selector remains reachable through pskByHost and
+                    // defaultPskSelector and can authenticate a client for the
+                    // displaced host's PSK identities, bypassing the later
+                    // host's certificate policy.
+                    pskByHost.remove(hostName);
                 }
 
                 List<CertificateEntry> displaced;

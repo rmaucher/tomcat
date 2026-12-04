@@ -73,12 +73,20 @@ public class QuicStreamWrapper implements QuicStream {
     private QuicPollItem pollItem;
 
     /**
-     * Read buffer for data received from the stream. Replaced when a client
-     * unidirectional stream grows from its small initial buffer to the full
-     * configured size, or shrinks back after it is identified as an unknown
-     * stream whose data is discarded. Accessed only from the poll thread.
+     * The stream's transport read buffer. Bidirectional request streams start
+     * with {@code null} and allocate the configured buffer lazily on the first
+     * actual read, so an attacker cannot open many empty request streams and
+     * force one full read buffer per stream. Unidirectional streams still get
+     * their small initial buffer (unknown-type reassembly) at construction.
      */
-    private ByteBuffer readBuffer;
+    private volatile ByteBuffer readBuffer;
+
+    /**
+     * Capacity to use when {@link #readBuffer} is lazily allocated. Zero for
+     * wrappers whose read buffer is an already-empty buffer (rejected or
+     * write-only streams).
+     */
+    private final int readBufferCapacity;
 
     /**
      * Write buffer for pending data to send on the stream.
@@ -232,15 +240,18 @@ public class QuicStreamWrapper implements QuicStream {
      * @param streamId   The QUIC stream ID
      * @param streamType The stream type (read, write, bidi)
      * @param connection The parent connection
-     * @param buffer     The read buffer
+     * @param buffer     The read buffer, or {@code null} to allocate it lazily
+     * @param readBufferCapacity Capacity for a lazily allocated read buffer
      */
     public QuicStreamWrapper(MemorySegment ssl, long streamId, int streamType,
-            QuicConnectionWrapper connection, ByteBuffer buffer) {
+            QuicConnectionWrapper connection, ByteBuffer buffer,
+            int readBufferCapacity) {
         this.ssl = ssl;
         this.streamId = streamId;
         this.streamType = streamType;
         this.connection = connection;
         this.readBuffer = buffer;
+        this.readBufferCapacity = readBufferCapacity;
         this.writeBuffer = null;
         this.readState = ReadState.OK;
         this.concluded = false;
@@ -353,11 +364,34 @@ public class QuicStreamWrapper implements QuicStream {
 
 
     /**
-     * Returns the read buffer.
+     * Returns the read buffer, allocating the configured buffer on first use
+     * when this is a lazily buffered bidirectional stream.
      *
      * @return The read ByteBuffer
      */
     public ByteBuffer getReadBuffer() {
+        ByteBuffer current = readBuffer;
+        if (current != null) {
+            return current;
+        }
+        synchronized (this) {
+            current = readBuffer;
+            if (current == null) {
+                current = ByteBuffer.allocate(readBufferCapacity);
+                readBuffer = current;
+            }
+            return current;
+        }
+    }
+
+
+    /**
+     * Returns the read buffer if it has already been allocated, without
+     * triggering lazy allocation.
+     *
+     * @return The read buffer, or {@code null} when it has not been allocated
+     */
+    public ByteBuffer peekReadBuffer() {
         return readBuffer;
     }
 

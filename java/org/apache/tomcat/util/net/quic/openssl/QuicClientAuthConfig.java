@@ -80,16 +80,29 @@ import org.apache.tomcat.util.res.StringManager;
  * {@code caCertificateFile}/{@code caCertificatePath} pair, or a Java
  * truststore / custom {@link X509TrustManager}. The native source uses one
  * {@code X509_STORE} per host, optionally loaded with CRLs and CRL-check
- * flags; the Java source uses a PKIX trust manager whose parameters carry the
+ * flags. A Java truststore uses a PKIX trust manager whose parameters carry the
  * configured CRL and a CRL-only revocation checker ({@code PREFER_CRLS} plus
- * {@code NO_FALLBACK}); no OCSP lookup is ever performed. CRLs are fail-closed:
- * a configured CRL must load, and a missing or expired CRL fails the
- * handshake.
+ * {@code NO_FALLBACK}); a custom trust manager replaces PKIX and its CRL
+ * parameters, so CRL configuration is rejected for that path. OCSP is never
+ * used, and {@code OPTIONAL_NO_CA} ignores trust and CRL settings because it
+ * has no verified issuer chain. CRLs are fail-closed: a configured CRL must
+ * load, and a missing or expired CRL fails the handshake.
+ * <p>
+ * A custom {@link X509TrustManager} is invoked synchronously from the native
+ * client-certificate verify callback running on the QUIC poll thread. Its
+ * {@code checkClientTrusted()} implementation must be fast and must not perform
+ * blocking I/O; a blocking manager stalls every connection on the endpoint for
+ * the duration of the handshake. The built-in Java PKIX trust manager used for
+ * a configured truststore is local and does not make network requests.
  * <p>
  * Native resources ({@link #verifyStore}, {@link #clientCaNames}) are owned by
  * this object and released by {@link #free()}. Existing SSL objects take their
- * own references when the store is attached, so a snapshot may be freed after
- * the connections it served completed their handshakes.
+ * own references to the store when it is attached and the client CA names are
+ * duplicated per connection, so the native resources may be freed after the
+ * connections they served applied them. The SNI callback also captures this
+ * policy per connection; the Java verify callbacks keep using the captured
+ * trust manager and mode until the connection is freed, including across a
+ * certificate reload.
  */
 public final class QuicClientAuthConfig {
 
@@ -482,7 +495,6 @@ public final class QuicClientAuthConfig {
             }
             if (openssl_h_Compatibility.OPENSSL_sk_num(names) <= 0) {
                 log.warn(sm.getString("quicClientAuth.noClientCaNames", hostName));
-                freeClientCaNames(names);
                 return MemorySegment.NULL;
             }
             success = true;
@@ -508,6 +520,13 @@ public final class QuicClientAuthConfig {
                         "quicClientAuth.invalidTrustManagerClass", hostName,
                         trustManagerClassName));
             }
+            // The trust manager is invoked from the native verify callback on
+            // the QUIC poll thread. There is no safe way to complete the TLS
+            // callback asynchronously, so a manager that blocks stalls the
+            // whole endpoint. Warn explicitly at configuration time instead of
+            // leaving operators to infer this from the callback code.
+            log.warn(sm.getString("quicClientAuth.customTrustManagerInline",
+                    hostName, trustManagerClassName));
             return (X509TrustManager) clazz.getConstructor().newInstance();
         }
 
@@ -628,7 +647,6 @@ public final class QuicClientAuthConfig {
             }
             if (openssl_h_Compatibility.OPENSSL_sk_num(names) <= 0) {
                 log.warn(sm.getString("quicClientAuth.noClientCaNames", hostName));
-                freeClientCaNames(names);
                 return MemorySegment.NULL;
             }
             success = true;

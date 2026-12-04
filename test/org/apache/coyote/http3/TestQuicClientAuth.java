@@ -44,10 +44,17 @@ import org.junit.Assume;
 import org.junit.Test;
 
 import org.apache.catalina.Context;
+import org.apache.catalina.authenticator.SSLAuthenticator;
 import org.apache.catalina.connector.Connector;
+import org.apache.catalina.startup.TesterMapRealm;
 import org.apache.catalina.startup.Tomcat;
+import org.apache.tomcat.util.descriptor.web.LoginConfig;
+import org.apache.tomcat.util.descriptor.web.SecurityCollection;
+import org.apache.tomcat.util.descriptor.web.SecurityConstraint;
 import org.apache.tomcat.util.net.SSLHostConfig;
 import org.apache.tomcat.util.net.SSLHostConfigCertificate;
+import org.apache.tomcat.util.net.SSLHostConfigPreSharedKey;
+import org.apache.tomcat.util.net.quic.openssl.QuicCertConfig;
 
 /**
  * Tests for QUIC client-certificate authentication: the four
@@ -92,6 +99,23 @@ public class TestQuicClientAuth extends Http3TestBase {
     public void setUp() throws Exception {
         super.setUp();
         assumeQuicEnvironmentAvailable();
+    }
+
+
+    @Test
+    public void testClientCertAuthenticationServletApi() throws Exception {
+        SSLHostConfig host = clientAuthHost(null, "OPTIONAL", CLIENT_CA, null);
+        startHttp3Server(TestQuicClientAuth::configureClientCertAuth, host);
+        assertClientCert(clientRequest("/protected", null, CLIENT_CERT,
+                CLIENT_KEY, 0), "CN=quic-client");
+
+        // Without a client certificate the CLIENT-CERT protected resource
+        // must fail authentication (401).
+        ClientOutput unauthenticated = clientRequest("/protected", null,
+                null, null, 0);
+        Assert.assertEquals("Expected authentication failure",
+                HttpServletResponse.SC_UNAUTHORIZED,
+                unauthenticated.getResponses().get(0).getStatus());
     }
 
 
@@ -193,6 +217,56 @@ public class TestQuicClientAuth extends Http3TestBase {
 
 
     @Test
+    public void testEmptyCaPath() throws Exception {
+        // A readable but empty CA directory leaves the advertised client CA
+        // name stack empty. Building that snapshot must release the native
+        // stack exactly once and still start the connector.
+        Path emptyCaPath = Files.createTempDirectory(tempDir(),
+                "empty-ca-path-");
+        startHttp3Server(clientAuthHost(null, "OPTIONAL", null,
+                emptyCaPath.toAbsolutePath().toString()));
+        assertResponse(clientRequest("/clientcert", null, null, null, 0));
+    }
+
+
+    @Test
+    public void testDuplicateHostDropsStalePskSelector() throws Exception {
+        Assume.assumeFalse("The OpenSSL QUIC builder is required",
+                endpointIsQuiche() || endpointIsNgtcp2());
+        SSLHostConfig pskHost = new SSLHostConfig();
+        pskHost.setHostName("dup.test");
+        pskHost.setSslProtocol("tls");
+        pskHost.setCertificateVerification("NONE");
+        SSLHostConfigPreSharedKey psk = new SSLHostConfigPreSharedKey(pskHost);
+        psk.setIdentity("dup-psk");
+        psk.setKey("00112233445566778899aabbccddeeff"
+                + "00112233445566778899aabbccddeeff");
+        pskHost.addPreSharedKey(psk);
+
+        SSLHostConfig certHost = clientAuthHost("dup.test", "REQUIRED",
+                CLIENT_CA, null);
+        QuicCertConfig config = QuicCertConfig.buildCertConfig(certHost,
+                new SSLHostConfig[] { pskHost, certHost });
+        Assert.assertNotNull("The duplicate-host snapshot must build", config);
+        try {
+            // The later host has no PSKs, so the displaced PSK selector must
+            // not stay reachable for its host name or as the default selector.
+            Assert.assertFalse("A stale PSK selector was retained",
+                    config.pskByHost.containsKey("dup.test"));
+            Assert.assertNull("A stale default PSK selector was retained",
+                    config.defaultPskSelector);
+            Assert.assertFalse("pskOnly must follow the retained certificates",
+                    config.pskOnly);
+            Assert.assertEquals(SSLHostConfig.CertificateVerification.REQUIRED,
+                    config.defaultClientAuth.verification);
+        } finally {
+            config.free();
+            config.arena.close();
+        }
+    }
+
+
+    @Test
     public void testJavaTruststore() throws Exception {
         Assume.assumeFalse("The quiche transport supports native CA locations only", endpointIsQuiche());
         String trustStore = createTrustStore("quic-client-ca.jks");
@@ -233,6 +307,19 @@ public class TestQuicClientAuth extends Http3TestBase {
                 "CN=quic-client-untrusted");
         assertHandshakeFailure(clientRequest("/simple", null,
                 CLIENT_EXPIRED_CERT, CLIENT_EXPIRED_KEY, 1));
+    }
+
+
+    @Test
+    public void testCustomTrustManagerAuthType() throws Exception {
+        Assume.assumeFalse("The quiche transport supports native CA locations only",
+                endpointIsQuiche());
+        SSLHostConfig host = clientAuthHost(null, "OPTIONAL", null, null);
+        host.setTrustManagerClassName(
+                AuthTypeCheckingTrustManager.class.getName());
+        startHttp3Server(host);
+        assertClientCert(clientRequest("/clientcert", null, CLIENT_CERT,
+                CLIENT_KEY, 0), "CN=quic-client");
     }
 
 
@@ -643,6 +730,33 @@ public class TestQuicClientAuth extends Http3TestBase {
 
 
     /**
+     * Configures a CLIENT-CERT protected resource and a realm that maps the
+     * test client certificate subject DN to an authenticated principal.
+     */
+    private static void configureClientCertAuth(Context ctxt) {
+        Tomcat.addServlet(ctxt, "clientcertAuth", new ClientCertServlet());
+        ctxt.addServletMapping("/protected", "clientcertAuth");
+
+        SecurityCollection collection = new SecurityCollection();
+        collection.addPattern("/protected");
+        SecurityConstraint constraint = new SecurityConstraint();
+        constraint.addAuthRole("client-cert-role");
+        constraint.addCollection(collection);
+        ctxt.addConstraint(constraint);
+
+        LoginConfig loginConfig = new LoginConfig();
+        loginConfig.setAuthMethod("CLIENT-CERT");
+        ctxt.setLoginConfig(loginConfig);
+
+        TesterMapRealm realm = new TesterMapRealm();
+        realm.addUserRole("CN=quic-client", "client-cert-role");
+        ctxt.setRealm(realm);
+
+        ctxt.getPipeline().addValve(new SSLAuthenticator());
+    }
+
+
+    /**
      * Test servlet exposing the peer certificate chain through the standard
      * Jakarta Servlet request attribute.
      */
@@ -678,6 +792,37 @@ public class TestQuicClientAuth extends Http3TestBase {
         public void checkClientTrusted(X509Certificate[] chain,
                 String authType) throws java.security.cert.CertificateException {
             chain[0].checkValidity();
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain,
+                String authType) throws java.security.cert.CertificateException {
+            chain[0].checkValidity();
+        }
+
+        @Override
+        public X509Certificate[] getAcceptedIssuers() {
+            return new X509Certificate[0];
+        }
+    }
+
+
+    /**
+     * A custom trust manager that requires the JSSE authentication type to be
+     * a real client-certificate key algorithm. The test client certificate is
+     * RSA, so "UNKNOWN" is rejected and "RSA" is accepted.
+     */
+    public static class AuthTypeCheckingTrustManager
+            implements X509TrustManager {
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain,
+                String authType) throws java.security.cert.CertificateException {
+            chain[0].checkValidity();
+            if (!"RSA".equals(authType)) {
+                throw new java.security.cert.CertificateException(
+                        "Unexpected client authType: " + authType);
+            }
         }
 
         @Override

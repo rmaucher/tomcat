@@ -127,6 +127,10 @@ final class Ngtcp2CertificateManager {
         }
     }
 
+    void forgetConnection(long sslAddress) {
+        delegate.forgetConnection(sslAddress);
+    }
+
     void release() {
         delegate.release();
     }
