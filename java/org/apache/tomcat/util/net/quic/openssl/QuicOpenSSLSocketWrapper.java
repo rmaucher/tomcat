@@ -593,7 +593,10 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
             // is serialized with both.
             QuicStreamWrapper stream = getSocket();
             if (stream != null && !stream.isFreed() && !stream.isDeregistered()) {
-                ByteBuffer staged = stream.getReadBuffer();
+                // This is a probe, not a read: do not force the lazily
+                // allocated bidirectional read buffer to exist merely to
+                // inspect it.
+                ByteBuffer staged = stream.peekReadBuffer();
                 return staged != null && staged.position() > 0;
             }
             return false;
@@ -774,12 +777,14 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
         if (stream == null) {
             throw new EOFException(sm.getString("socketWrapper.quicStreamClosed"));
         }
-        int read = onPollThread(() -> fillStreamReadBuffer(stream));
-        // Serve buffered bytes even when the hop did not read anything fresh
-        // (for example the endpoint pre-read this stream right after
-        // SSL_accept_stream), and before reporting EOF from a FIN that
-        // arrived together with the buffered data.
+        // Allocate the stream-owned staging buffer on this worker thread
+        // before the native hop. The poll thread only performs the native
+        // read and leaves the allocation on the caller's side.
         ByteBuffer staged = stream.getReadBuffer();
+        int read = onPollThread(() -> fillStreamReadBuffer(stream));
+        // Serve buffered bytes even when the hop did not read anything fresh,
+        // and before reporting EOF from a FIN that arrived together with the
+        // buffered data.
         if (staged != null && staged.position() > 0) {
             return QuicStreamWrapper.transferPutMode(staged, buffer);
         }

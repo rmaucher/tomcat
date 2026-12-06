@@ -21,6 +21,7 @@ import java.lang.foreign.MemorySegment;
 import java.security.cert.X509Certificate;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
+import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 
 import org.apache.tomcat.util.net.SSLHostConfig;
@@ -129,6 +130,10 @@ final class Ngtcp2CertificateManager {
 
     void forgetConnection(long sslAddress) {
         delegate.forgetConnection(sslAddress);
+    }
+
+    LongConsumer getForgetConnectionCallback() {
+        return delegate.getForgetConnectionCallback();
     }
 
     void release() {

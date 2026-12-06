@@ -599,6 +599,16 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             ConcurrentHashMap.newKeySet();
 
     /**
+     * Serializes {@link #addWriteInterest(QuicOpenSSLSocketWrapper)} with the
+     * stop-time clear of {@code writeInterestedWrappers}. The check of
+     * {@code running} and the set insertion must be atomic with respect to
+     * that clear, otherwise a worker that observed the endpoint running just
+     * before stop can insert its wrapper after the clear and retain it without
+     * a poll loop to sweep it.
+     */
+    private final Object writeInterestRegistrationLock = new Object();
+
+    /**
      * Connections a request handler still owned when {@link #stopInternal()}
      * released the rest of the endpoint. Their native SSL objects (and the
      * stream SSL objects still referenced by the wrapper) are not freed while
@@ -726,6 +736,16 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
     private final AtomicInteger fatalBindingFailureCount = new AtomicInteger();
 
     /**
+     * Serializes the stop-time finalization of
+     * {@link #failedStopCleanupRequired} with {@link #markPollLoopFailed()}.
+     * The failure count snapshot and the marker update must be one atomic
+     * step relative to marking a new fatal failure: otherwise a concurrent
+     * {@code markPollLoopFailed()} can set the marker between the stop
+     * thread's count read and its marker write, and the stop write clears it.
+     */
+    private final Object failedStopCleanupLock = new Object();
+
+    /**
      * Single owner of the queues that cross the poll-thread confinement
      * boundary (poll tasks, deferred stream frees and Cleaner free requests).
      * The poll thread is the normal drainer; once it has stopped, drains may
@@ -737,7 +757,8 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             new QuicNativeMailbox(this::assertNativeAccess,
                     this::handleStalledStreamDrain,
                     this::handlePollTaskFailure,
-                    t -> recordFatalBindingFailure("mailbox deferred free", t));
+                    t -> recordFatalBindingFailure("mailbox deferred free", t),
+                    certManager::forgetConnection);
 
     /**
      * The poll thread's blocking wait primitive (UDP socket + mailbox kick
@@ -839,12 +860,15 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         // Ignore registrations while stopped: stopInternal() has cleared the
         // set and there is no poll loop to sweep it. A handler that survives
         // the stop will re-register when it performs its next write/wait
-        // after a restart.
-        if (running) {
-            writeInterestedWrappers.add(wrapper);
-            return true;
+        // after a restart. The check and the insertion are serialized with
+        // the stop-time clear so a late registration cannot survive it.
+        synchronized (writeInterestRegistrationLock) {
+            if (running) {
+                writeInterestedWrappers.add(wrapper);
+                return true;
+            }
+            return false;
         }
-        return false;
     }
 
 
@@ -1019,6 +1043,17 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             -1L & ~QuicPoll.SSL_POLL_EVENT_OSB;
 
     /**
+     * Events requested for the listener poll item. A listener has no channel,
+     * so only the listener error event ({@code EL}) and the incoming
+     * connection event ({@code IC}) can ever apply to it. The failure flag
+     * ({@code SSL_POLL_EVENT_F}) is a poll result, not a pollable interest: it
+     * is raised regardless of want_events, so it is deliberately not
+     * requested here either.
+     */
+    private static final long LISTENER_POLL_EVENTS =
+            QuicPoll.SSL_POLL_EVENT_EL | QuicPoll.SSL_POLL_EVENT_IC;
+
+    /**
      * Events requested on a connection that has entered the peer-close state.
      * EC is dropped to avoid re-reporting the level-triggered close event while
      * waiting for ECD; IS/OS are dropped because no new application work may be
@@ -1123,6 +1158,19 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
     }
 
 
+    /**
+     * Returns the request-stream wrappers tracked by this endpoint.
+     * <p>
+     * QUIC connection wrappers are not {@link SocketWrapperBase} instances, so
+     * the base-class {@code connections} map is deliberately unused (see the
+     * field javadoc). This override therefore exposes one entry per request
+     * stream rather than per QUIC connection, unlike the socket endpoints.
+     * {@link #getConnectionCount()} reports the real connection population and
+     * {@link #hasOpenConnections()} drives the graceful-shutdown wait over
+     * connections, retained connections and streams.
+     *
+     * @return the request-stream wrappers
+     */
     @Override
     public java.util.Set<SocketWrapperBase<QuicStream>> getConnections() {
         return new HashSet<>(streamWrappers.values());
@@ -2104,14 +2152,17 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                                 rollbackSslHostConfigAdd(hostName, previous);
                             }
                         });
+                clearSslHostConfigGeneration(hostName, generation);
             } catch (CertificateReloadException e) {
                 if (e.isRollbackManagementState() && hostName != null) {
                     rollbackSslHostConfigAdd(hostName, previous);
+                    clearSslHostConfigGeneration(hostName, generation);
                 }
                 throw e;
             } catch (RuntimeException e) {
                 if (hostName != null) {
                     rollbackSslHostConfigAdd(hostName, previous);
+                    clearSslHostConfigGeneration(hostName, generation);
                 }
                 throw e;
             }
@@ -2145,16 +2196,19 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                                     restoreSslHostConfig(key, previous);
                                 }
                             });
+                    clearSslHostConfigGeneration(key, generation);
                 }
                 return removed;
             } catch (CertificateReloadException e) {
                 if (e.isRollbackManagementState() && key != null && previous != null) {
                     restoreSslHostConfig(key, previous);
+                    clearSslHostConfigGeneration(key, generation);
                 }
                 throw e;
             } catch (RuntimeException e) {
                 if (key != null && previous != null) {
                     restoreSslHostConfig(key, previous);
+                    clearSslHostConfigGeneration(key, generation);
                 }
                 throw e;
             }
@@ -2268,6 +2322,8 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
     @Override
     public void reloadSslHostConfigs() {
         synchronized (certificateManagementLock) {
+            java.util.Map<String, Object> reloadedGenerations =
+                    new java.util.LinkedHashMap<>();
             for (String hostName : sslHostConfigs.keySet()) {
                 // Re-register each host (what the base class reload does: the
                 // same in-memory SSLHostConfig through addSslHostConfig, which
@@ -2280,9 +2336,33 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                     throw new IllegalArgumentException(baseSm.getString("endpoint.unknownSslHostName", hostName));
                 }
                 super.addSslHostConfig(sslHostConfig, true);
-                sslHostConfigGenerations.put(key, new Object());
+                Object generation = new Object();
+                sslHostConfigGenerations.put(key, generation);
+                reloadedGenerations.put(key, generation);
             }
             reloadCertificates("reloadSslHostConfigs", null);
+            for (java.util.Map.Entry<String, Object> entry :
+                    reloadedGenerations.entrySet()) {
+                clearSslHostConfigGeneration(entry.getKey(), entry.getValue());
+            }
+        }
+    }
+
+
+    /**
+     * Removes a completed management operation's generation token once a
+     * rollback can no longer be needed. Successful add/remove/reload
+     * operations otherwise leave one token per host name reachable for the
+     * endpoint's lifetime, growing without bound when virtual hosts are
+     * dynamically added and removed.
+     *
+     * @param key        The host key, or {@code null}
+     * @param generation The token created by the completed operation, or
+     *                   {@code null}
+     */
+    private void clearSslHostConfigGeneration(String key, Object generation) {
+        if (key != null && generation != null) {
+            sslHostConfigGenerations.remove(key, generation);
         }
     }
 
@@ -2760,10 +2840,9 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             log.debug("Created QUIC listener on " + PLATFORM.describe(socketHandle));
         }
 
-     // Set up listener poll item
+        // Set up listener poll item
         QuicPollItem listenerItem = new QuicPollItem(listener,
-                  -1L, // want_events: all bits set, so the listener receives every event type
-                  null, this::markPollInterestChanged);
+                LISTENER_POLL_EVENTS, null, this::markPollInterestChanged);
         listenerPollItem = listenerItem;
         if (!pollSet.add(listenerItem)) {
             throw new IOException(sm.getString(
@@ -2959,6 +3038,31 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         // restart after pause() does not come back up refusing connections.
         paused = false;
         running = true;
+        try {
+            startPollGeneration();
+        } catch (Exception | Error e) {
+            // Any failure after publishing the running flag must not leave the
+            // endpoint claiming to run without a poll thread. The explicit
+            // retained-connection branch below also resets the flag before
+            // throwing; this catch is the common safety net for listener
+            // configuration, mailbox/retention cleanup and poll-thread
+            // publication failures.
+            running = false;
+            throw e;
+        }
+    }
+
+
+    /**
+     * Completes the generation startup after {@code running} has been
+     * published by {@link #startInternal()}. Kept separate so every failure
+     * after that publication can be handled by one common catch without
+     * touching the individual preparation steps.
+     *
+     * @throws Exception If the listener configuration, mailbox/retention
+     *                   cleanup or poll-thread publication fails
+     */
+    private void startPollGeneration() throws Exception {
         // Reapply the listener's pending-handshake bound and idle timeout in
         // case either changed at runtime while no poll thread was running.
         // A BOUND_ON_INIT restart reuses the listener from the previous bind
@@ -3380,7 +3484,9 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             drainCleanerConnectionFrees();
 
             streamWrappers.clear();
-            writeInterestedWrappers.clear();
+            synchronized (writeInterestRegistrationLock) {
+                writeInterestedWrappers.clear();
+            }
 
             // Transmit the CONNECTION_CLOSE frames queued before the executor was
             // shut down. Like failConnection(), drive the engine after the stream
@@ -3501,7 +3607,8 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 // clear() disposes every member, including the old listener
                 // item. Recreate the item rather than re-adding a disposed
                 // object, so the lifecycle marker stays truthful.
-                listenerPollItem = new QuicPollItem(listener, -1L, null,
+                listenerPollItem = new QuicPollItem(listener,
+                        LISTENER_POLL_EVENTS, null,
                         this::markPollInterestChanged);
                 if (!pollSet.add(listenerPollItem)) {
                     throw new IOException(sm.getString(
@@ -3539,12 +3646,19 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             // The poll set, listener, UDP socket FD, native SSL_CTX, certificate
             // configuration and callback arenas are released by unbind() (via
             // releaseBindResources()) after this method returns, so every
-            // connection and stream SSL object is freed before the SSL_CTX it
-            // references. This mirrors NioEndpoint, whose unbind() frees the
-            // bind-time resources that stopInternal() leaves behind.
+            // connection and stream SSL object explicitly freed by this
+            // generation is released before the SSL_CTX it references.
+            // Connections intentionally retained in stoppedBusyConnections are
+            // the deliberate exception: they hold their own SSL_CTX and
+            // certificate references and may outlive unbind until their
+            // handler completes and the retention sweep reclaims them. This
+            // mirrors NioEndpoint, whose unbind() frees the bind-time
+            // resources that stopInternal() leaves behind.
 
-            failedStopCleanupRequired = cleanupFailed ||
-                    fatalBindingFailureCount.get() != fatalFailuresAtStopStart;
+            synchronized (failedStopCleanupLock) {
+                failedStopCleanupRequired = cleanupFailed ||
+                        fatalBindingFailureCount.get() != fatalFailuresAtStopStart;
+            }
             if (log.isInfoEnabled()) {
                 log.info(sm.getString("quicEndpoint.stopped", getName()));
             }
@@ -4008,10 +4122,16 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             // the lifecycle caller commit an UNBOUND state: there would be no
             // later path to retry the native cleanup. Behave like the
             // poll-thread-still-alive branch above and fail the unbind so the
-            // endpoint stays bound for a later retry.
-            log.warn(sm.getString("quicEndpoint.pollThreadNotStopped"));
+            // endpoint stays bound for a later retry. The poll thread is
+            // already dead at this point (the check at the top of this method
+            // and the join in stopInternal() guarantee it), so report the
+            // actual cause - incomplete stop cleanup - instead of blaming a
+            // stuck poll thread.
+            log.warn(sm.getString("quicEndpoint.stopCleanupIncomplete",
+                    getName()));
             throw new IllegalStateException(
-                    sm.getString("quicEndpoint.pollThreadNotStopped"));
+                    sm.getString("quicEndpoint.stopCleanupIncomplete",
+                            getName()));
         }
         releaseBindResources();
         super.unbind();
@@ -4494,8 +4614,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      */
     void markPollLoopFailed() {
         running = false;
-        fatalBindingFailureCount.incrementAndGet();
-        failedStopCleanupRequired = true;
+        synchronized (failedStopCleanupLock) {
+            fatalBindingFailureCount.incrementAndGet();
+            failedStopCleanupRequired = true;
+        }
         try {
             signalAllStreamWaiters();
         } catch (Throwable t) {
@@ -4582,6 +4704,12 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             boolean allowDuringStart) {
         synchronized (retainedCleanupLock) {
             if (conn.isFreed()) {
+                // The connection SSL is gone, so its captured client-auth
+                // policy can no longer be needed. Drop it even when the
+                // wrapper must stay retained for handlers or sticky native
+                // failures (for example because the winning free was the
+                // Cleaner's deferred free, which does not know the manager).
+                certManager.forgetConnection(conn.getSslAddress());
                 // The connection SSL is already gone, but a deferred stream
                 // free for this connection may still be queued (for example
                 // when stop had to skip a stream owned by a handler). Do not
@@ -4766,7 +4894,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             if (conn.isFreed() && !conn.hasConnectionFreeFailure() &&
                     !conn.hasStreamFreeFailure() && !conn.hasActiveHandlers()) {
                 // The winning free already completed and removed the wrapper;
-                // do not re-add a stale retention entry.
+                // do not re-add a stale retention entry. The connection SSL
+                // is gone, so drop its captured client-auth policy even if
+                // the winning free path was the Cleaner's deferred free.
+                certManager.forgetConnection(conn.getSslAddress());
                 stoppedBusyConnections.remove(conn);
                 closeDeferredSocketsIfSafe();
             } else {
@@ -7586,10 +7717,11 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 QuicBindings.SSL_VALUE_QUIC_IDLE_TIMEOUT,
                 requested, "configure listener idle timeout");
         if (rc == 1) {
-            // Only a configured non-default (positive) timeout may suppress
-            // the per-connection request; the restored default needs no
-            // per-connection fallback either.
-            listenerIdleTimeoutApplied = configured > 0;
+            // The listener request succeeded for the exact requested value,
+            // so every connection accepted through this listener inherits it.
+            // No per-connection fallback is needed for either a configured or
+            // a restored default timeout.
+            listenerIdleTimeoutApplied = true;
             if (log.isDebugEnabled()) {
                 log.debug(sm.getString("quicEndpoint.idleTimeout",
                         Long.valueOf(requested)));
@@ -8234,7 +8366,8 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 // stream on a freed connection SSL.
                 return;
             }
-            MemorySegment streamSsl = newUniStream(connItem.getSsl(), streamInfo);
+            MemorySegment streamSsl = newUniStream(connItem.getSsl(), conn,
+                    streamInfo);
             if (streamSsl.equals(MemorySegment.NULL)) {
                 // SSL_new_stream() reports the ordinary non-blocking "no
                 // stream credit yet" result via SSL_R_STREAM_COUNT_LIMITED.
@@ -8262,7 +8395,8 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                     throw new IOException(sm.getString(
                             "quicEndpoint.serverUniStreamHardFailure",
                             Integer.valueOf(index),
-                            Long.toHexString(streamErrorCode)));
+                            Long.toHexString(streamErrorCode),
+                            QuicDiagnostics.dumpErrorQueue()));
                 }
                 if (index == 0) {
                     // The primary server unidirectional stream (for HTTP/3 the
@@ -9427,9 +9561,8 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
 
 
     /**
-     * Immediate-drain shell shared by the pre-read paths of freshly accepted
-     * streams ({@link #readBidiStreamImmediately},
-     * {@link #readUnidirectionalStreamImmediately}): up to
+     * Immediate-drain shell used by the client unidirectional pre-read path
+     * ({@link #readUnidirectionalStreamImmediately}): up to
      * {@code READ_DRAIN_MAX_ATTEMPTS} append attempts through
      * {@link #drainStreamInto}, stopping when the read buffer is full or when
      * a read yields no data. The buffer is left in put mode. Caller-specific
@@ -9470,7 +9603,14 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
     /**
      * Locates the target of an immediate pre-read of a freshly accepted
      * stream: the wrapper registered by {@link #processAcceptedStream} for
-     * the stream ID, provided it still exists and owns a read buffer.
+     * the stream ID, provided it still exists and has data to pre-read.
+     * <p>
+     * Bidirectional streams allocate their read buffer lazily, so a null
+     * buffer is not by itself proof that there is nothing to read. Ask
+     * OpenSSL how many application bytes are already buffered for the
+     * stream and only force the allocation when the answer is non-zero.
+     * This preserves the lazy-allocation guarantee for empty streams while
+     * keeping the documented pre-read latency optimization.
      * <p>
      * Read buffer protocol (put mode, shared by both immediate pre-read
      * paths): buffered bytes occupy [0..position), limit == capacity. Every
@@ -9490,7 +9630,11 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
     private QuicStreamWrapper locateImmediatelyReadableStream(long streamId,
             QuicConnectionWrapper conn) {
         QuicStreamWrapper stream = conn.getStreams().get(streamId);
-        if (stream == null || stream.peekReadBuffer() == null) {
+        if (stream == null) {
+            return null;
+        }
+        if (stream.peekReadBuffer() == null &&
+                openssl_h.SSL_pending(stream.getSsl()) == 0) {
             return null;
         }
         return stream;
@@ -9498,46 +9642,9 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
 
 
     /**
-     * Reads BIDI stream data immediately after SSL_accept_stream, before the
-     * next SSL_handle_events() tick, so the request bytes are staged for the
-     * handler dispatch. This is a latency/ordering choice, not a correctness
-     * requirement: OpenSSL keeps received stream data readable until the
-     * application consumes it, even after FIN has been processed.
-     */
-    private void readBidiStreamImmediately(MemorySegment streamSsl, long streamId, QuicConnectionWrapper conn)
-            throws IOException {
-        if (conn.isClosing()) {
-            return;
-        }
-        QuicStreamWrapper stream = locateImmediatelyReadableStream(streamId, conn);
-        if (stream == null) {
-            return;
-        }
-
-        ByteBuffer readBuf = stream.getReadBuffer();
-        int totalRead = drainStreamImmediately(streamSsl, streamId, "BIDI", stream, readBuf);
-
-        if (totalRead > 0) {
-            // Keep put mode (no flip). Data starts at position-totalRead.
-            // Payload redacted (see drainStreamInto): size only.
-            if (log.isDebugEnabled()) {
-                log.debug("BIDI stream " + streamId + " pre-read " + totalRead +
-                        " bytes into buffer");
-            }
-            // Do not dispatch here. The wrapper may not exist yet (created by
-            // addPendingStreamToPollSet) or may be stale from a previous stream
-            // that reused the same SSL address. The pre-read data is safe in the
-            // stream's buffer and will be served by fillReadBufferDirect when
-            // the stream is dispatched on the next poll iteration.
-        }
-    }
-
-
-    /**
      * Reads client unidirectional stream data immediately after
-     * SSL_accept_stream (same FIN race as {@link
-     * #readBidiStreamImmediately}) and hands the buffered bytes to the
-     * application protocol inline.
+     * SSL_accept_stream (same FIN race as the BIDI dispatch path) and hands
+     * the buffered bytes to the application protocol inline.
      */
     private void readUnidirectionalStreamImmediately(MemorySegment streamSsl, long streamId, QuicConnectionWrapper conn)
             throws IOException {
@@ -9627,7 +9734,16 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 break;
             }
             long[] streamInfo = STREAM_INFO_SCRATCH.get();
-            readStreamIdType(streamSsl, streamInfo);
+            try {
+                readStreamIdType(streamSsl, streamInfo);
+            } catch (RuntimeException | Error e) {
+                // The accepted stream has not been wrapped or registered, so
+                // no teardown path can free it. Release it before propagating
+                // the binding/invariant failure; otherwise it would outlive
+                // the connection and violate SSL_new_stream(3)'s ordering.
+                freeUnregisteredStreamSsl(streamSsl, conn);
+                throw e;
+            }
             long sid = streamInfo[0];
             int stype = (int) streamInfo[1];
             if (log.isDebugEnabled()) {
@@ -9692,7 +9808,8 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      * stream could not be created (the peer has not yet advertised stream
      * capacity).
      */
-    private MemorySegment newUniStream(MemorySegment connSsl, long[] out) {
+    private MemorySegment newUniStream(MemorySegment connSsl,
+            QuicConnectionWrapper conn, long[] out) {
         // Isolate the error-queue result of this call so a NULL can be
         // classified without stale entries from earlier handled failures.
         QuicDiagnostics.clearErrorQueue();
@@ -9701,7 +9818,15 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         if (streamSsl.equals(MemorySegment.NULL)) {
             return MemorySegment.NULL;
         }
-        readStreamIdType(streamSsl, out);
+        try {
+            readStreamIdType(streamSsl, out);
+        } catch (RuntimeException | Error e) {
+            // The newly created stream is not yet tracked; free it before
+            // propagating the failure so the connection SSL is not retained
+            // by an unowned stream reference.
+            freeUnregisteredStreamSsl(streamSsl, conn);
+            throw e;
+        }
         return streamSsl;
     }
 
@@ -10159,12 +10284,11 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                     // streams, promote this stream immediately.
                 if (isReadyForRequestStreams(conn)) {
                     conn.getPendingStreams().remove(stream);
-                        // Pre-read stream data into the buffer before adding it
-                        // to the poll set, so the first handler dispatch finds
-                        // the request bytes staged. This is a latency choice:
-                        // OpenSSL keeps received data readable after FIN, and
-                        // the later buffer-based read would retrieve it too.
-                    readBidiStreamImmediately(streamSsl, streamId, conn);
+                    // Add the stream without a pre-read. Its request data
+                    // remains readable in OpenSSL, so the R event dispatches
+                    // it on the next poll iteration and the worker read path
+                    // owns the read-buffer allocation; the poller no longer
+                    // allocates a 16 KiB buffer for every accepted request.
                     addPendingStreamToPollSet(stream, streamItem);
                 } else {
                     if (log.isDebugEnabled()) {
@@ -10423,8 +10547,8 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         if (readBuf == null) {
             return;
         }
-        // Read buffer protocol (put mode, same as readBidiStreamImmediately):
-        // buffered bytes occupy [0..position), limit == capacity. Any
+        // Read buffer protocol (put mode): buffered bytes occupy
+        // [0..position), limit == capacity. Any
         // unconsumed bytes from a previous read (partial frame or
         // instruction) were compacted to the start by that read; this
         // method compacts again before returning, so the buffer is never
@@ -11200,8 +11324,14 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 }
                 return;
             }
-            // For incoming unidirectional streams (client control, QPACK), read and process data
-            if (stream.isReadable() && event == SocketEvent.OPEN_READ) {
+            // For incoming unidirectional streams (client control, QPACK), read and process data.
+            // Test the observed stream type rather than the readable capability:
+            // isReadable() is also true for BIDI streams, and a BIDI stream that
+            // reaches this wrapper-less fallback (an invariant violation or a
+            // teardown race) must not have its request bytes parsed as HTTP/3
+            // control/QPACK data.
+            if (event == SocketEvent.OPEN_READ &&
+                    stream.getStreamType() == QuicPoll.SSL_STREAM_TYPE_READ) {
                 readUnidirectionalStream(stream, item);
                 return;
             }
@@ -11319,8 +11449,12 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             if (!socketBuf.hasRemaining()) {
                 return;
             }
-            // Hand over leftovers from the stream's own pre-read buffer first.
-            ByteBuffer streamBuf = stream.getReadBuffer();
+            // Hand over leftovers from the stream's own read buffer first.
+            // Do not allocate a lazy bidirectional read buffer here: the
+            // request data can be drained straight into the socket read
+            // buffer, and the worker's first read allocates the stream buffer
+            // only if the handler actually needs the direct-read staging path.
+            ByteBuffer streamBuf = stream.peekReadBuffer();
             if (streamBuf != null) {
                 QuicStreamWrapper.transferPutMode(streamBuf, socketBuf);
                 if (streamBuf.position() > 0) {

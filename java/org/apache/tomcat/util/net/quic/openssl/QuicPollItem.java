@@ -189,10 +189,16 @@ public class QuicPollItem {
     /**
      * Updates the events to monitor. The next poll pass writes the new mask
      * into the native array through {@link QuicPollSet#writePollItems()}.
+     * A call that does not change the mask is a no-op and does not run the
+     * interest-change notifier: the interest is already armed, so forcing an
+     * extra poll pass would add work without changing what is polled.
      *
      * @param events The new event mask
      */
     public void setWantEvents(long events) {
+        if (this.wantEvents == events) {
+            return;
+        }
         this.wantEvents = events;
         if (interestChangeNotifier != null) {
             interestChangeNotifier.run();

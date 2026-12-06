@@ -296,6 +296,11 @@ public final class QuicClientAuthConfig {
         }
 
         // OPTIONAL and REQUIRED: a verifiable trust source is needed.
+        if (!javaTrust) {
+            // SSLHostConfig.setTrustStore(KeyStore) configures a Java trust
+            // source without setting truststoreFile or a custom manager.
+            javaTrust = hasInMemoryTrustStore(hostConfig);
+        }
         if (nativeTrust && javaTrust) {
             throw new IllegalStateException(sm.getString(
                     "quicClientAuth.ambiguousTrustSource", hostName));
@@ -364,15 +369,23 @@ public final class QuicClientAuthConfig {
             throw new IllegalStateException(sm.getString(
                     "quicClientAuth.buildError", hostName), t);
         }
-        return new QuicClientAuthConfig(verification, depth, caFile,
-                caPath, truststoreFile,
-                trimToNull(hostConfig.getTruststoreType()),
-                trimToNull(hostConfig.getTruststoreProvider()),
-                trimToNull(hostConfig.getTruststorePassword()),
-                trimToNull(hostConfig.getTruststoreAlgorithm()),
-                trustManagerClassName, crlFile, crlPath, revocationEnabled,
-                nativeTrust, javaTrust, false, crlCheckEnabled, store,
-                trustManager, clientCaNames);
+        try {
+            return new QuicClientAuthConfig(verification, depth, caFile,
+                    caPath, truststoreFile,
+                    trimToNull(hostConfig.getTruststoreType()),
+                    trimToNull(hostConfig.getTruststoreProvider()),
+                    trimToNull(hostConfig.getTruststorePassword()),
+                    trimToNull(hostConfig.getTruststoreAlgorithm()),
+                    trustManagerClassName, crlFile, crlPath, revocationEnabled,
+                    nativeTrust, javaTrust, false, crlCheckEnabled, store,
+                    trustManager, clientCaNames);
+        } catch (RuntimeException | Error t) {
+            // The snapshot constructor only assigns fields, but even an
+            // OutOfMemoryError there must release the native store and CA-name
+            // stack that the caller has not yet taken ownership of.
+            freeQuietly(store, clientCaNames);
+            throw t;
+        }
     }
 
 
@@ -716,7 +729,18 @@ public final class QuicClientAuthConfig {
     }
 
 
-    private static void freeClientCaNames(MemorySegment names) {
+    /**
+     * Frees every {@code X509_NAME} in a client CA-name stack and the stack
+     * itself. Accepts {@link MemorySegment#NULL}. Package-private so the
+     * certificate manager's per-connection copy uses the same ownership
+     * implementation.
+     *
+     * @param names The stack to free, or {@link MemorySegment#NULL}
+     */
+    static void freeClientCaNames(MemorySegment names) {
+        if (names.equals(MemorySegment.NULL)) {
+            return;
+        }
         int count = openssl_h_Compatibility.OPENSSL_sk_num(names);
         for (int i = 0; i < count; i++) {
             MemorySegment name = openssl_h.OPENSSL_sk_value(names, i);
@@ -725,6 +749,19 @@ public final class QuicClientAuthConfig {
             }
         }
         QuicBindings.OPENSSL_sk_free(names);
+    }
+
+
+    private static boolean hasInMemoryTrustStore(SSLHostConfig hostConfig) {
+        try {
+            return hostConfig.getTruststore() != null;
+        } catch (IOException ioe) {
+            // getTruststore() only performs I/O when truststoreFile is set,
+            // and callers short-circuit that case before calling this method.
+            throw new IllegalStateException(sm.getString(
+                    "quicClientAuth.trustStoreLoadFailed",
+                    hostConfig.getHostName(), "in-memory"), ioe);
+        }
     }
 
 

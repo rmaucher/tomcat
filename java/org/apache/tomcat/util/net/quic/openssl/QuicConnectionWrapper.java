@@ -1544,12 +1544,17 @@ public class QuicConnectionWrapper implements QuicConnection {
             this.connectionFreeFailed = connectionFreeFailed;
         }
 
-        void run() {
+        long getSslAddress() {
+            return ssl.address();
+        }
+
+        boolean run() {
             // Shared single-free guard: skips when a stream SSL free failed
             // (stream-before-connection ordering), when a previous connection
             // free failed, and CASes with every other free path
             // (teardownConnection, freeConnectionOrDefer, stopInternal).
-            freeSslOnce(ssl, freed, streamFreeFailed, connectionFreeFailed);
+            return freeSslOnce(ssl, freed, streamFreeFailed,
+                    connectionFreeFailed);
         }
     }
 

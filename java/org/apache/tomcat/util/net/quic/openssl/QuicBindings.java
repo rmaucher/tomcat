@@ -42,7 +42,10 @@ import org.apache.tomcat.util.res.StringManager;
  * {@code BIO_ADDR_*} peer-address accessors are bound here. The endpoint is
  * available only when both the platform implementation and these OpenSSL
  * symbols are usable. All bindings follow the same pattern as the existing
- * bindings in {@code openssl_h}.
+ * bindings in {@code openssl_h}. Some symbols also exist in the generated
+ * {@code openssl_h} bindings; the local handles are intentionally retained
+ * for ABI-sensitive signatures and must stay consistent with the generated
+ * definitions when either side is regenerated.
  * <p>
  * The list below summarizes the main groups of functions bound here; the
  * individual fields are the authoritative list. OpenSSL manages QUIC I/O

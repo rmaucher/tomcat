@@ -17,11 +17,11 @@
 package org.apache.coyote.http3;
 
 import java.io.BufferedReader;
-import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -31,6 +31,7 @@ import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import javax.net.ssl.X509TrustManager;
@@ -54,7 +55,6 @@ import org.apache.tomcat.util.descriptor.web.SecurityConstraint;
 import org.apache.tomcat.util.net.SSLHostConfig;
 import org.apache.tomcat.util.net.SSLHostConfigCertificate;
 import org.apache.tomcat.util.net.SSLHostConfigPreSharedKey;
-import org.apache.tomcat.util.net.quic.openssl.QuicCertConfig;
 
 /**
  * Tests for QUIC client-certificate authentication: the four
@@ -209,6 +209,21 @@ public class TestQuicClientAuth extends Http3TestBase {
 
 
     @Test
+    public void testRequiredInMemoryKeyStore() throws Exception {
+        Assume.assumeFalse("The quiche transport supports native CA locations only",
+                endpointIsQuiche());
+        SSLHostConfig host = clientAuthHost(null, "REQUIRED", null, null);
+        host.setTrustStore(createInMemoryTrustStore());
+        startHttp3Server(host);
+        assertHandshakeFailure(clientRequest("/simple", null, null, null, 1));
+        assertClientCert(clientRequest("/clientcert", null, CLIENT_CERT,
+                CLIENT_KEY, 0), "CN=quic-client");
+        assertHandshakeFailure(clientRequest("/simple", null,
+                UNTRUSTED_CLIENT_CERT, UNTRUSTED_CLIENT_KEY, 1));
+    }
+
+
+    @Test
     public void testCaPath() throws Exception {
         startHttp3Server(clientAuthHost(null, "OPTIONAL", null, absolute(CA_DIR)));
         assertClientCert(clientRequest("/clientcert", null, CLIENT_CERT,
@@ -245,23 +260,44 @@ public class TestQuicClientAuth extends Http3TestBase {
 
         SSLHostConfig certHost = clientAuthHost("dup.test", "REQUIRED",
                 CLIENT_CA, null);
-        QuicCertConfig config = QuicCertConfig.buildCertConfig(certHost,
+        // Resolve the FFM-backed snapshot builder reflectively so this test
+        // class remains compilable against the Java 21 API. The OpenSSL QUIC
+        // classes are compiled only by the Java 25+ FFM pass and are absent
+        // on Java 21; the QUIC environment assumption above skips this test
+        // there before this point is reached.
+        Class<?> configClass = Class.forName(
+                "org.apache.tomcat.util.net.quic.openssl.QuicCertConfig");
+        Method build = configClass.getMethod("buildCertConfig",
+                SSLHostConfig.class, SSLHostConfig[].class);
+        Object config = build.invoke(null, certHost,
                 new SSLHostConfig[] { pskHost, certHost });
         Assert.assertNotNull("The duplicate-host snapshot must build", config);
         try {
             // The later host has no PSKs, so the displaced PSK selector must
             // not stay reachable for its host name or as the default selector.
+            Map<?, ?> pskByHost = (Map<?, ?>) configClass
+                    .getField("pskByHost").get(config);
             Assert.assertFalse("A stale PSK selector was retained",
-                    config.pskByHost.containsKey("dup.test"));
+                    pskByHost.containsKey("dup.test"));
             Assert.assertNull("A stale default PSK selector was retained",
-                    config.defaultPskSelector);
+                    configClass.getField("defaultPskSelector").get(config));
             Assert.assertFalse("pskOnly must follow the retained certificates",
-                    config.pskOnly);
+                    ((Boolean) configClass.getField("pskOnly").get(config))
+                            .booleanValue());
+            Object defaultClientAuth = configClass
+                    .getField("defaultClientAuth").get(config);
+            Object verification = defaultClientAuth.getClass()
+                    .getField("verification").get(defaultClientAuth);
             Assert.assertEquals(SSLHostConfig.CertificateVerification.REQUIRED,
-                    config.defaultClientAuth.verification);
+                    verification);
         } finally {
-            config.free();
-            config.arena.close();
+            try {
+                configClass.getMethod("free").invoke(config);
+            } finally {
+                Object arena = configClass.getField("arena").get(config);
+                Class.forName("java.lang.foreign.Arena").getMethod("close")
+                        .invoke(arena);
+            }
         }
     }
 
@@ -274,6 +310,19 @@ public class TestQuicClientAuth extends Http3TestBase {
         host.setTruststoreFile(trustStore);
         host.setTruststoreType("JKS");
         host.setTruststorePassword(TRUST_STORE_PASSWORD);
+        startHttp3Server(host);
+        assertClientCert(clientRequest("/clientcert", null, CLIENT_CERT,
+                CLIENT_KEY, 0), "CN=quic-client");
+        assertHandshakeFailure(clientRequest("/simple", null,
+                UNTRUSTED_CLIENT_CERT, UNTRUSTED_CLIENT_KEY, 1));
+    }
+
+
+    @Test
+    public void testInMemoryKeyStore() throws Exception {
+        Assume.assumeFalse("The quiche transport supports native CA locations only", endpointIsQuiche());
+        SSLHostConfig host = clientAuthHost(null, "OPTIONAL", null, null);
+        host.setTrustStore(createInMemoryTrustStore());
         startHttp3Server(host);
         assertClientCert(clientRequest("/clientcert", null, CLIENT_CERT,
                 CLIENT_KEY, 0), "CN=quic-client");
@@ -422,6 +471,16 @@ public class TestQuicClientAuth extends Http3TestBase {
 
 
     @Test
+    public void testAmbiguousInMemoryKeyStoreAndCaFileRejected() throws Exception {
+        Assume.assumeFalse("The quiche transport supports native CA locations only",
+                endpointIsQuiche());
+        SSLHostConfig host = clientAuthHost(null, "OPTIONAL", CLIENT_CA, null);
+        host.setTrustStore(createInMemoryTrustStore());
+        assertConnectorNotStarted(host);
+    }
+
+
+    @Test
     public void testCrlPathWithJavaTrustRejected() throws Exception {
         SSLHostConfig host = clientAuthHost(null, "OPTIONAL", null, null);
         host.setTruststoreFile(createTrustStore("config-fail.jks"));
@@ -456,6 +515,16 @@ public class TestQuicClientAuth extends Http3TestBase {
         truststore.setTruststoreFile(createTrustStore("quiche-fail.jks"));
         truststore.setTruststoreType("JKS");
         truststore.setTruststorePassword(TRUST_STORE_PASSWORD);
+        assertConnectorNotStarted(truststore);
+    }
+
+
+    @Test
+    public void testQuicheInMemoryTrustRejected() throws Exception {
+        Assume.assumeTrue("quiche-specific limitation", endpointIsQuiche());
+        SSLHostConfig truststore = clientAuthHost(null, "OPTIONAL", CLIENT_CA,
+                null);
+        truststore.setTrustStore(createInMemoryTrustStore());
         assertConnectorNotStarted(truststore);
     }
 
@@ -679,33 +748,7 @@ public class TestQuicClientAuth extends Http3TestBase {
     }
 
 
-    /**
-     * Resolves a test fixture path against the project base directory. The
-     * test JVM changes user.dir/catalina.base to a temporary directory, so a
-     * plain File.getAbsolutePath() would point at a path that does not exist.
-     */
-    private static String absolute(String path) {
-        File file = new File(path);
-        if (file.isAbsolute()) {
-            return path;
-        }
-        // The test JVM runs with catalina.base/user.dir pointing at build or
-        // temporary directories. Walk up from the test base directory until
-        // the relative fixture path exists, which finds the project root.
-        File base = new File(System.getProperty("tomcat.test.basedir", "."))
-                .getAbsoluteFile();
-        while (base != null) {
-            File candidate = new File(base, path);
-            if (candidate.exists()) {
-                return candidate.getAbsolutePath();
-            }
-            base = base.getParentFile();
-        }
-        return file.getAbsolutePath();
-    }
-
-
-    private static String createTrustStore(String fileName) throws Exception {
+    private static KeyStore createInMemoryTrustStore() throws Exception {
         CertificateFactory cf = CertificateFactory.getInstance("X.509");
         X509Certificate ca;
         try (InputStream is = new FileInputStream(CLIENT_CA)) {
@@ -714,6 +757,12 @@ public class TestQuicClientAuth extends Http3TestBase {
         KeyStore trustStore = KeyStore.getInstance("JKS");
         trustStore.load(null, null);
         trustStore.setCertificateEntry("quic-client-ca", ca);
+        return trustStore;
+    }
+
+
+    private static String createTrustStore(String fileName) throws Exception {
+        KeyStore trustStore = createInMemoryTrustStore();
         Path path = tempDir().resolve(fileName);
         try (OutputStream os = Files.newOutputStream(path)) {
             trustStore.store(os, TRUST_STORE_PASSWORD.toCharArray());

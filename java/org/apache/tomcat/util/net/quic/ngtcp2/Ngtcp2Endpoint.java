@@ -3803,7 +3803,8 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             }
             return null;
         }
-        Ngtcp2ConnectionWrapper conn = new Ngtcp2ConnectionWrapper(connPtr);
+        Ngtcp2ConnectionWrapper conn = new Ngtcp2ConnectionWrapper(connPtr,
+                certManager.getForgetConnectionCallback());
         conn.setEndpoint(this);
         conn.setRemoteAddress(Ngtcp2Bindings.readSockaddr(saFrom, peerLen));
         conn.setLocalAddress(local);

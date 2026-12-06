@@ -154,6 +154,31 @@ public class QuicNativeMailbox {
 
 
     /**
+     * Runs a subclass-owned deferred-queue insertion while the mailbox is
+     * open, with the same close/open exclusion as
+     * {@link #submitPollTask(Runnable)}. This lets a subclass reject an
+     * enqueue that would otherwise land in its queue after {@link #close()}
+     * already drained it: such an entry would be stranded until the mailbox is
+     * reopened or closed again. The insertion itself must be a fast,
+     * non-blocking queue add.
+     *
+     * @param insertion The queue insertion to run while the mailbox is open
+     *
+     * @return {@code true} if the mailbox was open and the insertion ran;
+     *         {@code false} if it was dropped because the mailbox is closed
+     */
+    protected boolean addDeferredWhileOpen(Runnable insertion) {
+        synchronized (submitLock) {
+            if (closed) {
+                return false;
+            }
+            insertion.run();
+            return true;
+        }
+    }
+
+
+    /**
      * Queues a task to run on the poll thread. The task must be a single fast
      * operation (one native call or one bookkeeping mutation) and must never
      * block, since the poll thread is the only thread that drains the queue.

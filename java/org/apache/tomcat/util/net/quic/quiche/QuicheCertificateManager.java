@@ -351,6 +351,16 @@ class QuicheCertificateManager {
         String truststoreFile = trimToNull(sslHostConfig.getTruststoreFile());
         String trustManagerClassName =
                 trimToNull(sslHostConfig.getTrustManagerClassName());
+        boolean javaTrust = truststoreFile != null ||
+                trustManagerClassName != null;
+        if (!javaTrust) {
+            // SSLHostConfig.setTrustStore(KeyStore) is a Java trust source
+            // even though it sets neither of the string attributes above.
+            // quiche has no Java trust path, so a mixed native-CA/in-memory
+            // KeyStore configuration must fail closed instead of silently
+            // ignoring the KeyStore.
+            javaTrust = sslHostConfig.getTruststore() != null;
+        }
         String crlFile =
                 trimToNull(sslHostConfig.getCertificateRevocationListFile());
         String crlPath =
@@ -366,8 +376,7 @@ class QuicheCertificateManager {
 
         switch (verification) {
             case NONE:
-                if (caFile != null || caPath != null ||
-                        truststoreFile != null || trustManagerClassName != null ||
+                if (caFile != null || caPath != null || javaTrust ||
                         crlFile != null || crlPath != null ||
                         revocationEnabled) {
                     log.warn(sm.getString("quicheEndpoint.ignoredNone", hostName));
@@ -380,14 +389,17 @@ class QuicheCertificateManager {
                     throw new IOException(sm.getString(
                             "quicheEndpoint.optionalRequiresCa", hostName));
                 }
-                if (truststoreFile != null || trustManagerClassName != null) {
+                if (javaTrust) {
                     // quiche's server C API exposes only native CA locations;
                     // silently ignoring a Java trust source would be a
-                    // fail-open downgrade.
+                    // fail-open downgrade. Name the configured source so a
+                    // programmatic in-memory KeyStore is diagnosed too.
+                    String trustSource = trustManagerClassName != null ?
+                            "trustManagerClassName" : truststoreFile != null ?
+                                    "truststoreFile" : "in-memory KeyStore";
                     throw new IOException(sm.getString(
                             "quicheEndpoint.javaTrustUnsupported", hostName,
-                            trustManagerClassName != null ?
-                                    "trustManagerClassName" : "truststoreFile"));
+                            trustSource));
                 }
                 if (crlFile != null || crlPath != null || revocationEnabled) {
                     // quiche 0.30.1 exposes no CRL-check control, so a CRL

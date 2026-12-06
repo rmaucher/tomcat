@@ -1671,6 +1671,35 @@ public abstract class Http3TestBase extends TomcatBaseTest {
     }
 
 
+    /**
+     * Resolves a test fixture path against the project base directory. The
+     * test JVM changes user.dir/catalina.base to a temporary directory, so a
+     * plain File.getAbsolutePath() would point at a path that does not exist.
+     *
+     * @param path the fixture path, absolute or project-relative
+     * @return the resolved absolute path
+     */
+    protected static String absolute(String path) {
+        File file = new File(path);
+        if (file.isAbsolute()) {
+            return path;
+        }
+        // The test JVM runs with catalina.base/user.dir pointing at build or
+        // temporary directories. Walk up from the test base directory until
+        // the relative fixture path exists, which finds the project root.
+        File base = new File(System.getProperty("tomcat.test.basedir", "."))
+                .getAbsoluteFile();
+        while (base != null) {
+            File candidate = new File(base, path);
+            if (candidate.exists()) {
+                return candidate.getAbsolutePath();
+            }
+            base = base.getParentFile();
+        }
+        return file.getAbsolutePath();
+    }
+
+
     private static final int LARGE_BODY_SIZE = 256 * 1024;
 
 

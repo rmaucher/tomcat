@@ -31,6 +31,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 
 import org.apache.juli.logging.Log;
@@ -791,6 +792,7 @@ public class QuicCertificateManager {
         }
         optionalNoCaCallback = MemorySegment.NULL;
         javaTrustCallback = MemorySegment.NULL;
+        nativeVerifyCallback = MemorySegment.NULL;
         if (verifyCallbackArena != null) {
             try {
                 verifyCallbackArena.close();
@@ -908,8 +910,12 @@ public class QuicCertificateManager {
                 // QuicProtocol.getAlpnIdentifiers(); scanning the client list
                 // first would select the client's preferred match instead.
                 for (String identifier : identifiers) {
-                    int identifierLength = identifier.length();
-                    if (identifierLength <= 0 || identifierLength > 255) {
+                    // ALPN identifiers are wire byte strings, not Java
+                    // character sequences. Encode once per identifier and
+                    // reject non-ASCII/overlong values instead of truncating
+                    // characters to bytes.
+                    byte[] identifierBytes = encodeAlpnIdentifier(identifier);
+                    if (identifierBytes == null) {
                         continue;
                     }
                     int offset = 0;
@@ -926,9 +932,9 @@ public class QuicCertificateManager {
                         if (protoLen > inlen - (offset + 1)) {
                             break;
                         }
-                        if (protoLen == identifierLength &&
+                        if (protoLen == identifierBytes.length &&
                                 matchesAlpnIdentifier(in, offset + 1,
-                                        identifierLength, identifier)) {
+                                        identifierBytes)) {
                             out.set(ValueLayout.ADDRESS, 0,
                                     MemorySegment.ofAddress(
                                             in.address() + offset + 1));
@@ -958,24 +964,49 @@ public class QuicCertificateManager {
 
 
     /**
+     * Encodes an ALPN identifier as its wire bytes. ALPN identifiers are
+     * byte strings (RFC 7301); this implementation accepts only ASCII
+     * identifiers and at most 255 bytes. A non-ASCII or overlong identifier
+     * is rejected rather than silently truncated, which would otherwise make
+     * a configured identifier match an unintended byte string.
+     *
+     * @param identifier The configured identifier
+     *
+     * @return The encoded bytes, or {@code null} when the identifier is empty,
+     *         non-ASCII, or longer than 255 bytes
+     */
+    private static byte[] encodeAlpnIdentifier(String identifier) {
+        int length = identifier.length();
+        if (length == 0 || length > 255) {
+            return null;
+        }
+        byte[] encoded = new byte[length];
+        for (int i = 0; i < length; i++) {
+            char c = identifier.charAt(i);
+            if (c > 0x7F) {
+                return null;
+            }
+            encoded[i] = (byte) c;
+        }
+        return encoded;
+    }
+
+
+    /**
      * Checks whether the protocol bytes offered at the given position of the
      * ALPN list match one supported identifier.
      *
      * @param in         The (reinterpreted) offered-protocol list
      * @param start      Offset of the first byte of the offered protocol
-     * @param length     Length of the offered protocol
-     * @param identifier The identifier supported by the application protocol
+     * @param identifier The identifier supported by the application protocol,
+     *                   already encoded as wire bytes
      *
      * @return {@code true} if the offered protocol matches the identifier
      */
     private static boolean matchesAlpnIdentifier(MemorySegment in, long start,
-            int length, String identifier) {
-        if (identifier.length() != length) {
-            return false;
-        }
-        for (int i = 0; i < length; i++) {
-            if (in.get(ValueLayout.JAVA_BYTE, start + i) !=
-                    (byte) identifier.charAt(i)) {
+            byte[] identifier) {
+        for (int i = 0; i < identifier.length; i++) {
+            if (in.get(ValueLayout.JAVA_BYTE, start + i) != identifier[i]) {
                 return false;
             }
         }
@@ -1270,10 +1301,17 @@ public class QuicCertificateManager {
      * verification verdict; the Java trust-manager path installs the generic
      * Java callback; the {@code OPTIONAL_NO_CA} mode installs the optional-error
      * callback and attaches no store (CRL checking is disabled because there is
-     * no verified issuer chain). A callback is installed for every verifying
-     * mode because {@code SSL_set_verify(ssl, mode, NULL)} does not clear a
+     * no verified issuer chain). A callback is installed for every mode
+     * because {@code SSL_set_verify(ssl, mode, NULL)} does not clear a
      * callback left by an earlier SNI invocation (for example across a
      * HelloRetryRequest/reload).
+     * <p>
+     * Verification state left by a previous invocation is cleared before the
+     * new policy is applied: a different policy that does not use a native
+     * store detaches the old one, and the client CA name list is always
+     * replaced (with an empty list when the new policy advertises none).
+     * Otherwise a repeated SNI callback could advertise the previous host's
+     * CAs or keep using its verification store/CRL flags.
      * <p>
      * The selected {@link QuicClientAuthConfig} is also captured per connection
      * so the later verify callback uses the policy that was applied here rather
@@ -1296,10 +1334,14 @@ public class QuicCertificateManager {
         }
         switch (auth.verification) {
             case NONE:
+                detachVerifyStore(ssl);
+                // Replace any callback left by a previous SNI invocation
+                // (SSL_set_verify(..., NULL) does not clear one).
                 openssl_h.SSL_set_verify(ssl, QuicBindings.SSL_VERIFY_NONE,
-                        MemorySegment.NULL);
+                        nativeVerifyCallback);
                 break;
             case OPTIONAL_NO_CA:
+                detachVerifyStore(ssl);
                 openssl_h.SSL_set_verify(ssl, QuicBindings.SSL_VERIFY_PEER,
                         optionalNoCaCallback);
                 break;
@@ -1333,13 +1375,17 @@ public class QuicCertificateManager {
         if (auth.javaTrust) {
             // The Java trust manager replaces native chain validation; no
             // native store is attached (its accepted issuers are advertised
-            // as the client CA names instead).
+            // as the client CA names instead). Detach a store left by a
+            // previous SNI invocation so its CRL flags cannot influence the
+            // pass-through verification before the Java callback overrides it.
+            detachVerifyStore(ssl);
             openssl_h.SSL_set_verify(ssl, mode, javaTrustCallback);
         } else {
             if (!auth.verifyStore.equals(MemorySegment.NULL)) {
                 // larg = 1 increments the store reference count for this SSL
                 // object; existing connections keep their store when the
-                // snapshot is freed on reload.
+                // snapshot is freed on reload. A previous store is released by
+                // ssl_cert_set_cert_store() before the new one is installed.
                 long rc = QuicBindings.SSL_ctrl(ssl,
                         QuicBindings.SSL_CTRL_SET_VERIFY_CERT_STORE, 1L,
                         auth.verifyStore);
@@ -1348,6 +1394,8 @@ public class QuicCertificateManager {
                             "quicEndpoint.verifyStoreAttachFailed",
                             Long.valueOf(rc)));
                 }
+            } else {
+                detachVerifyStore(ssl);
             }
             // Use a pass-through callback rather than NULL: OpenSSL's
             // SSL_set_verify() ignores a NULL callback and leaves any callback
@@ -1355,6 +1403,26 @@ public class QuicCertificateManager {
             // a HelloRetryRequest/reload run the previous mode's callback
             // against this native-store connection.
             openssl_h.SSL_set_verify(ssl, mode, nativeVerifyCallback);
+        }
+    }
+
+
+    /**
+     * Detaches the per-SSL verification store left by an earlier SNI
+     * invocation. {@code SSL_CTRL_SET_VERIFY_CERT_STORE} with {@code larg=0}
+     * and a NULL store releases the previous store and restores the
+     * context-level default, so a Java-trust or no-verification policy does
+     * not inherit another host's native store/CRL flags.
+     *
+     * @param ssl The connection SSL object
+     */
+    private static void detachVerifyStore(MemorySegment ssl) {
+        long rc = QuicBindings.SSL_ctrl(ssl,
+                QuicBindings.SSL_CTRL_SET_VERIFY_CERT_STORE, 0L,
+                MemorySegment.NULL);
+        if (rc != 1) {
+            throw new IllegalStateException(sm.getString(
+                    "quicEndpoint.verifyStoreDetachFailed", Long.valueOf(rc)));
         }
     }
 
@@ -1373,14 +1441,21 @@ public class QuicCertificateManager {
     private void applyClientCaNames(MemorySegment ssl, QuicClientAuthConfig auth) {
         MemorySegment source = auth.clientCaNames;
         if (source.equals(MemorySegment.NULL)) {
+            // Clear a list left by a previous SNI invocation. The new policy
+            // advertises no CAs, so retaining the old host's list would give
+            // the client a stale certificate-selection hint.
+            QuicBindings.SSL_set_client_CA_list(ssl, MemorySegment.NULL);
             return;
         }
         int count = openssl_h_Compatibility.OPENSSL_sk_num(source);
         if (count <= 0) {
+            QuicBindings.SSL_set_client_CA_list(ssl, MemorySegment.NULL);
             return;
         }
         MemorySegment copy = QuicBindings.OPENSSL_sk_new_null();
         if (copy.equals(MemorySegment.NULL)) {
+            // A previous list must not survive a failed copy either.
+            QuicBindings.SSL_set_client_CA_list(ssl, MemorySegment.NULL);
             log.warn(sm.getString("quicEndpoint.clientCaNamesCopyFailed"));
             return;
         }
@@ -1406,24 +1481,12 @@ public class QuicCertificateManager {
             success = true;
         } finally {
             if (!success) {
-                freeClientCaNames(copy);
+                // Drop the previous list as well; the partially built copy is
+                // freed below because it was never handed to OpenSSL.
+                QuicBindings.SSL_set_client_CA_list(ssl, MemorySegment.NULL);
+                QuicClientAuthConfig.freeClientCaNames(copy);
             }
         }
-    }
-
-
-    private static void freeClientCaNames(MemorySegment names) {
-        if (names.equals(MemorySegment.NULL)) {
-            return;
-        }
-        int count = openssl_h_Compatibility.OPENSSL_sk_num(names);
-        for (int i = 0; i < count; i++) {
-            MemorySegment name = openssl_h.OPENSSL_sk_value(names, i);
-            if (!name.equals(MemorySegment.NULL)) {
-                QuicBindings.X509_NAME_free(name);
-            }
-        }
-        QuicBindings.OPENSSL_sk_free(names);
     }
 
 
@@ -1465,6 +1528,22 @@ public class QuicCertificateManager {
      */
     public void forgetConnection(long sslAddress) {
         connectionClientAuth.remove(Long.valueOf(sslAddress));
+    }
+
+
+    /**
+     * Returns a callback that performs the same removal as
+     * {@link #forgetConnection(long)} but captures only the policy map, not
+     * this manager. Transports that hand the callback to a Cleaner state need
+     * this form: capturing the manager (or an adapter that holds endpoint
+     * method references) would keep the endpoint and its connection wrappers
+     * strongly reachable from the Cleaner.
+     *
+     * @return The map-only forget callback
+     */
+    public LongConsumer getForgetConnectionCallback() {
+        Map<Long, QuicClientAuthConfig> map = connectionClientAuth;
+        return sslAddress -> map.remove(Long.valueOf(sslAddress));
     }
 
 

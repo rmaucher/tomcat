@@ -33,6 +33,7 @@ import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongConsumer;
 
 import org.apache.tomcat.util.ExceptionUtils;
 import org.apache.tomcat.util.net.quic.QuicConnection;
@@ -162,6 +163,16 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
      * this wrapper strongly reachable.
      */
     private final AtomicBoolean freed = new AtomicBoolean(false);
+
+    /**
+     * Invoked with the native {@code SSL*} address of this connection after
+     * the connection is actually freed. The endpoint uses it to remove the
+     * client-auth policy captured by the shared certificate manager at SNI
+     * time. Centralizing the callback in the once-only free covers every
+     * teardown/stop/retention/Cleaner path, including those that do not run
+     * {@code Ngtcp2Endpoint.teardownConnection()}.
+     */
+    private final LongConsumer connectionFreedHandler;
 
     /**
      * Number of executor worker threads currently executing the HTTP
@@ -324,13 +335,17 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
      * Creates a new connection wrapper.
      *
      * @param conn The ngtcp2_conn* pointer for the connection
+     * @param connectionFreedHandler invoked with the native SSL address after
+     *            the connection is freed; may be {@code null}
      */
-    public Ngtcp2ConnectionWrapper(MemorySegment conn) {
+    public Ngtcp2ConnectionWrapper(MemorySegment conn,
+            LongConsumer connectionFreedHandler) {
         this.conn = conn;
+        this.connectionFreedHandler = connectionFreedHandler;
         Ngtcp2Bindings.bindConnection(this, conn);
         // Pass the shared freed flag (not 'this') to the State so the
         // Cleaner does not keep this wrapper strongly reachable.
-        State state = new State(conn, this.freed);
+        State state = new State(conn, this.freed, connectionFreedHandler);
         cleaner.register(this, state);
     }
 
@@ -678,7 +693,23 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
      */
     public void freeConnOnce() {
         if (!freed.getAndSet(true)) {
-            Ngtcp2Bindings.ngtcp2_conn_free(conn);
+            // Only the CAS winner may dereference the connection. Capture the
+            // shared SSL address before freeing it; the client-auth callback
+            // may be needed by the SNI/verify path that populated the map.
+            MemorySegment ssl = Ngtcp2Bindings.ngtcp2_conn_get_ssl(conn);
+            try {
+                Ngtcp2Bindings.ngtcp2_conn_free(conn);
+            } finally {
+                notifyConnectionFreed(ssl);
+            }
+        }
+    }
+
+
+    private void notifyConnectionFreed(MemorySegment ssl) {
+        if (connectionFreedHandler != null && ssl != null &&
+                !ssl.equals(MemorySegment.NULL)) {
+            connectionFreedHandler.accept(ssl.address());
         }
     }
 
@@ -1381,10 +1412,17 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
         // Shared freed flag (NOT the wrapper) so this State does not keep the
         // Ngtcp2ConnectionWrapper strongly reachable from the static Cleaner.
         private final AtomicBoolean freed;
+        // Drop the shared certificate manager's captured client-auth policy
+        // after the Cleaner wins the free. The callback captures only the
+        // policy map, not the manager or endpoint, so it does not keep the
+        // wrapper, endpoint or connection maps strongly reachable.
+        private final LongConsumer connectionFreedHandler;
 
-        State(MemorySegment conn, AtomicBoolean freed) {
+        State(MemorySegment conn, AtomicBoolean freed,
+                LongConsumer connectionFreedHandler) {
             this.conn = conn;
             this.freed = freed;
+            this.connectionFreedHandler = connectionFreedHandler;
         }
 
         @Override
@@ -1396,7 +1434,17 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
             // reaching this point means the connection is already gone from
             // the endpoint's maps and no poll-loop iteration can touch it.
             if (!freed.getAndSet(true)) {
-                Ngtcp2Bindings.ngtcp2_conn_free(conn);
+                // The CAS winner owns the native object; get_ssl() must not be
+                // called after an explicit free won the race.
+                MemorySegment ssl = Ngtcp2Bindings.ngtcp2_conn_get_ssl(conn);
+                try {
+                    Ngtcp2Bindings.ngtcp2_conn_free(conn);
+                } finally {
+                    if (connectionFreedHandler != null && ssl != null &&
+                            !ssl.equals(MemorySegment.NULL)) {
+                        connectionFreedHandler.accept(ssl.address());
+                    }
+                }
             }
         }
     }

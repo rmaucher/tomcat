@@ -710,8 +710,9 @@
   custom trust manager must enforce CRL checking itself; combining it with
   <strong>certificateRevocationListFile</strong> is rejected.
   <strong>revocationEnabled</strong> without a CRL source is rejected, except
-  in <code>optional_no_ca</code> mode where revocation settings are ignored
-  because there is no verified issuer chain.</p>
+  in <code>none</code> and <code>optional_no_ca</code> modes where revocation
+  settings are ignored because no client certificate is verified (and in
+  <code>none</code> no certificate is requested).</p>
 
   <p><strong>ocspEnabled</strong> is not supported for QUIC: a synchronous
   OCSP HTTP request must not be made during the QUIC handshake. Configuring it
@@ -722,7 +723,7 @@
   <code>optional_no_ca</code>/<code>required</code> modes are rejected at bind
   time instead of being silently ignored.</p>
 
-  <p>TLS session resumption is supported by all QUIC endpoints through
+  <p>TLS session resumption is supported only by the quiche endpoint through
   TLS 1.3 session tickets: the server issues a ticket after each handshake
   and a client offering a ticket from an earlier connection to the same
   endpoint completes the handshake without a full key exchange. The ticket
@@ -732,9 +733,14 @@
   the TLS configuration) older tickets can no longer be decrypted and a
   client offering one simply performs a full handshake. Ticket keys are not
   configurable, so tickets do not span separate Tomcat instances. The
-  OpenSSL QUIC endpoint honours the <strong>disableSessionTickets</strong>
-  attribute of <strong>SSLHostConfig</strong>; the quiche endpoint has no
-  equivalent switch and always issues tickets.</p>
+  OpenSSL QUIC and ngtcp2 endpoints deliberately disable TLS 1.3 session
+  tickets because all virtual hosts share one native TLS context and OpenSSL
+  does not bind a ticket to the SNI host that issued it. Resuming a ticket
+  issued for one host under another could bypass that host's pre-shared-key
+  policy. For these endpoints the <strong>disableSessionTickets</strong>
+  attribute of <strong>SSLHostConfig</strong> has no observable effect because
+  tickets are always disabled. The quiche endpoint has no equivalent switch
+  and always issues tickets.</p>
 
 </section>
 

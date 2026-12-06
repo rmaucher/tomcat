@@ -101,6 +101,10 @@ public interface QuicProtocol {
      * just the registered {@code "h3"} identifier — the draft alias
      * {@code "h3-29"} is not served by RFC 9114 implementations and must not
      * be advertised unless the draft wire format is supported).
+     * <p>
+     * ALPN identifiers are wire byte strings (RFC 7301). Implementations must
+     * return ASCII-only identifiers, one byte per character, no longer than
+     * 255 bytes; non-ASCII or overlong identifiers are not supported.
      *
      * @return The accepted ALPN protocol identifiers, in preference order
      */

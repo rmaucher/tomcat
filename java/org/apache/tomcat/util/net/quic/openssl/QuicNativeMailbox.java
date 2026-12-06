@@ -22,6 +22,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 
 import org.apache.juli.logging.Log;
 import org.apache.juli.logging.LogFactory;
@@ -127,6 +128,14 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
     private final AtomicBoolean writeBufStatUnavailableWarned =
             new AtomicBoolean(false);
 
+    /**
+     * Receives the native address of a connection SSL actually freed by a
+     * deferred Cleaner request, so the endpoint can drop the connection's
+     * captured client-auth policy. Not invoked when the free was skipped or
+     * failed; those paths retain the native object and its policy.
+     */
+    private final LongConsumer connectionFreedHandler;
+
 
     /**
      * Creates the mailbox.
@@ -141,14 +150,18 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      *                         {@code null} for the base log-and-continue policy
      * @param fatalFailureHandler receives fatal native-binding failures from
      *                         the deferred drains; may be {@code null}
+     * @param connectionFreedHandler receives the address of a connection SSL
+     *                         freed by a deferred Cleaner request
      */
     QuicNativeMailbox(Consumer<String> confinementCheck,
             Consumer<QuicStreamWrapper> stalledDrainHandler,
             Consumer<Throwable> taskFailureHandler,
-            Consumer<Throwable> fatalFailureHandler) {
+            Consumer<Throwable> fatalFailureHandler,
+            LongConsumer connectionFreedHandler) {
         super(confinementCheck, taskFailureHandler);
         this.stalledDrainHandler = stalledDrainHandler;
         this.fatalFailureHandler = fatalFailureHandler;
+        this.connectionFreedHandler = connectionFreedHandler;
     }
 
 
@@ -246,6 +259,16 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      * the connection is going away, when delivery can no longer be
      * guaranteed anyway).
      *
+     * <p>
+     * If the mailbox is already closed (the endpoint stopped and the poll
+     * thread is gone), the stream is not queued: no drain can run until the
+     * mailbox is reopened, so the entry would pin the wrapper and its buffers
+     * in a dead queue. A handler that finishes after the close reaches
+     * {@code finishStreamDispatch()}'s rejected-free fallback, which reclaims
+     * the retained connection and its stream SSLs directly; a stream that
+     * outlives that path is released by its Cleaner or the next generation
+     * drain.
+     *
      * @param stream The stream whose free is deferred until its write buffer
      *               drains
      */
@@ -258,8 +281,15 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
         } catch (ArithmeticException e) {
             deadline = Long.MAX_VALUE;
         }
-        stream.setStreamDrainDeadlineIfUnsetNanos(deadline);
-        pendingStreamDrains.add(stream);
+        long drainDeadline = deadline;
+        if (!addDeferredWhileOpen(() -> {
+            stream.setStreamDrainDeadlineIfUnsetNanos(drainDeadline);
+            pendingStreamDrains.add(stream);
+        }) && log.isDebugEnabled()) {
+            log.debug("Skipping deferred stream drain for stream " +
+                    Long.toHexString(stream.getStreamId()) +
+                    " because the QUIC mailbox is closed");
+        }
     }
 
 
@@ -433,7 +463,9 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
         QuicConnectionWrapper.DeferredConnectionFree request;
         while ((request = cleanerConnectionFrees.poll()) != null) {
             try {
-                request.run();
+                if (request.run()) {
+                    connectionFreedHandler.accept(request.getSslAddress());
+                }
             } catch (Throwable t) {
                 Throwable fatal = reportFatalFailure(t);
                 ExceptionUtils.handleThrowable(t);

@@ -626,11 +626,25 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
                 if (closed) {
                     return;
                 }
-                try {
-                    long ignored = (long) write$handle.invokeExact(wakeFd,
-                            counter, 8L);
-                } catch (Throwable t) {
-                    throw new AssertionError("should not reach here", t);
+                while (true) {
+                    long written;
+                    try {
+                        written = (long) write$handle.invokeExact(wakeFd,
+                                counter, 8L);
+                    } catch (Throwable t) {
+                        throw new AssertionError("should not reach here", t);
+                    }
+                    if (written >= 0L) {
+                        return;
+                    }
+                    if (errno() != EINTR) {
+                        // A lost kick only delays queued work until the next
+                        // timed poll-loop iteration, which the mailbox design
+                        // already tolerates (including the theoretical
+                        // eventfd-overflow EAGAIN). Retry only the transient
+                        // signal interruption.
+                        return;
+                    }
                 }
             }
         }

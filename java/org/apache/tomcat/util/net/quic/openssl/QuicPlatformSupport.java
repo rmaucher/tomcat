@@ -116,9 +116,7 @@ abstract class QuicPlatformSupport {
             // Fail closed on another OS instead of selecting an implementation
             // whose native calls could corrupt memory even if the symbol probe
             // happened to succeed.
-            String osName = System.getProperty("os.name", "")
-                    .toLowerCase(Locale.ENGLISH);
-            if (!osName.startsWith("linux")) {
+            if (!isLinux()) {
                 return new QuicPlatformUnavailable(value,
                         System.getProperty("os.arch", ""),
                         sm.getString("quicPlatform.unsupportedOs", value));
@@ -145,11 +143,17 @@ abstract class QuicPlatformSupport {
 
     private static QuicPlatformSupport selectAuto() {
         String osName = System.getProperty("os.name", "").toLowerCase(Locale.ENGLISH);
-        if (osName.startsWith("linux")) {
+        if (isLinux()) {
             return selectLinux();
         }
         return new QuicPlatformUnavailable(osName, System.getProperty("os.arch", ""),
                 sm.getString("quicPlatform.unsupportedOs", osName));
+    }
+
+
+    private static boolean isLinux() {
+        return System.getProperty("os.name", "")
+                .toLowerCase(Locale.ENGLISH).startsWith("linux");
     }
 
 
