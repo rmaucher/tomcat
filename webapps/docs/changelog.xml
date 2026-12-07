@@ -230,6 +230,33 @@
         parameter allows a gap to be permitted. (markt)
       </add>
       <fix>
+        Limit the number of ranges that the <code>DefaultServlet</code> will
+        process in a single request to reduce the processing a small request can
+        trigger for resources stored in compressed archives. The limit defaults
+        to 32 and is configured using the new <code>maxRanges</code>
+        initialisation parameter. (markt)
+      </fix>
+      <docs>
+        Document that the Remote IP Filter does not change the connector's view
+        of the request and therefore session cookies created for requests
+        identified as secure by the filter will not have the
+        <code>Secure</code> attribute unless it is set explicitly or the Remote
+        IP Valve is used instead. (markt)
+      </docs>
+      <docs>
+        Document that a request saved by FORM authentication is associated with
+        the session rather than the user and that, if URL rewriting is enabled,
+        it may be replayed for a different user who logs in using that session.
+        Recommend restricting session tracking to cookies and note the effect
+        of <code>authenticationSessionTimeout</code>. (markt)
+      </docs>
+      <docs>
+        Document that the <code>iterations</code> attribute of a credential
+        handler should match the iteration count of the stored credentials to
+        avoid login timing differences that could reveal whether a user name
+        exists. (markt)
+      </docs>
+      <fix>
         When the <code>NonLoginAuthenticator</code> associates an existing
         session with a <code>Principal</code> inherited from single sign-on,
         change the session ID if
@@ -269,6 +296,23 @@
         When processing HTTP/2 <code>WINDOW_UPDATE</code> frames for a stream
         that is waiting for stream flow control window, include small
         increments in the HTTP/2 overhead calculation. (markt)
+      </fix>
+      <fix>
+        <bug>70390</bug>: When an HTTP/2 client resets a stream with a
+        compressed response, only close that stream. Previously, writing the
+        end of the compressed response to the reset stream closed the whole
+        connection. (abernal)
+      </fix>
+      <fix>
+        <bug>70392</bug>: Read all the extensions of a TLS client hello, so the
+        supported groups and signature algorithms are not ignored when they
+        follow the SNI, ALPN and supported versions extensions. (abernal)
+      </fix>
+      <fix>
+        When an HTTP/2 request is rejected before any of its body has been
+        received, ignore the DATA frames the client has already sent rather
+        than resetting the stream again for each one, which could result in the
+        connection being closed. (abernal)
       </fix>
     </changelog>
   </subsection>

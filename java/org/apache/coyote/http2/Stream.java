@@ -1027,10 +1027,11 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
      */
     final void replace() {
         int remaining;
-        // May be null if stream was closed before any DATA frames were processed.
+        // May be null if stream was closed before any DATA frames were processed. The client then still has the whole
+        // stream window available.
         ByteBuffer inputByteBuffer = getInputByteBuffer(false);
         if (inputByteBuffer == null) {
-            remaining = 0;
+            remaining = handler.getLocalSettings().getInitialWindowSize();
         } else {
             remaining = inputByteBuffer.remaining();
         }
@@ -1191,6 +1192,10 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
             writeLock.lock();
             try {
                 if (closed) {
+                    if (reset != null) {
+                        // The stream has been reset. That is a stream error, not a connection error.
+                        throw new CloseNowException(reset);
+                    }
                     throw new IOException(sm.getString("stream.closed", getConnectionId(), getIdAsString()));
                 }
                 // chunk is always fully written

@@ -496,6 +496,22 @@
       <p>By default, the realms do not implement any form of account lock-out.
       This means that brute force attacks can be successful. To prevent a brute
       force attack, the chosen realm should be wrapped in a LockOutRealm.</p>
+
+      <p>When a login attempt uses a user name that does not exist, the realm
+      performs work equivalent to checking a password so that the time taken to
+      reject the attempt does not reveal that the user name is unknown. This
+      work uses the <code>iterations</code> attribute of the configured
+      <a href="config/credentialhandler.html">CredentialHandler</a>, whereas
+      checking the password of a known user uses the iteration count recorded in
+      the stored credential. If stored credentials were generated with a
+      significantly higher iteration count than the CredentialHandler is
+      configured with (the default for a
+      <code>MessageDigestCredentialHandler</code> is 1), an attacker may be able
+      to identify valid user names by measuring the time taken to reject login
+      attempts. Set the <code>iterations</code> attribute of the
+      CredentialHandler to the iteration count used when generating the stored
+      credentials. Wrapping the realm in a LockOutRealm does not prevent this
+      as each attempt can use a different user name.</p>
     </subsection>
 
     <subsection name="Manager">
@@ -664,6 +680,42 @@
     level of protection as the password itself. This usually means
     authenticating over SSL and continuing to use SSL until the session
     ends.</p>
+
+    <p>If TLS is terminated by a reverse proxy and Tomcat receives the requests
+    over plain HTTP, Tomcat may not know that the original request was secure
+    and, if so, will create the session cookie without the <code>Secure</code>
+    attribute. This is the case when the
+    <a href="config/filter.html#Remote_IP_Filter">Remote IP Filter</a> is used
+    to identify secure requests since it does not change the connector's view
+    of the request. Set the secure attribute of the session cookie explicitly
+    (e.g. via
+    <code>&lt;session-config&gt;&lt;cookie-config&gt;&lt;secure&gt;true</code>
+    in <code>web.xml</code>), use the
+    <a href="config/valve.html#Remote_IP_Valve">Remote IP Valve</a> or set the
+    <code>secure</code> attribute of the <code>Connector</code> and consider
+    using HSTS to ensure browsers only use HTTPS.</p>
+
+    <p>When FORM authentication is used, the original request is saved in the
+    user's session and is replayed once the user has logged in. The saved
+    request is associated with the session, not with the user, and Tomcat has
+    no way to know who created it. If URL rewriting is enabled for session
+    tracking, an attacker may be able to start a session by making a request to
+    a protected resource, causing a request of the attacker's choosing to be
+    saved, and then persuade a user who does not already have a session cookie
+    for the application to log in using that session by sending them a link
+    that includes the session ID. Tomcat changes the session ID on
+    authentication so the attacker cannot use the session after the user has
+    logged in, but the saved request will be replayed with the user's identity
+    and permissions once the login completes. To prevent this, restrict session
+    tracking to cookies, e.g. by configuring
+    <code>&lt;session-config&gt;&lt;tracking-mode&gt;COOKIE</code> in
+    <code>web.xml</code>, unless URL rewriting is required. The
+    <code>authenticationSessionTimeout</code> attribute of the
+    <a href="config/valve.html#Form_Authenticator_Valve">Form Authenticator
+    Valve</a> limits how long a session created to hold a saved request will
+    remain valid if it is not accessed, which reduces the time available to the
+    attacker. The default is 120 seconds and it should not be set to a larger
+    value than is needed for users to complete the login process.</p>
 
     <p>Tomcat's implementation of the Servlet API's file upload support may use
     the directory defined by the <code>java.io.tmpdir</code> system property
