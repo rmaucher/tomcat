@@ -16,7 +16,7 @@
  */
 
 import { get } from '../api.js';
-import { el, clear, formatBytes, formatMs } from '../ui.js';
+import { el, clear, formatBytes, formatMs, orDash } from '../ui.js';
 import { t, numberFormatter } from '../i18n.js';
 
 const POLL_MS = 5000;
@@ -217,7 +217,7 @@ export async function monitoring(container) {
     const rows = connectors.map((c) => el('tr', {},
         el('td', { 'data-label': t('manager2.ui.monitoring.col.connector') }, el('strong', {}, c.name)),
         el('td', { class: 'num', 'data-label': t('manager2.ui.monitoring.col.threads') },
-            c.threads.busy + ' / ' + c.threads.current + ' / ' + c.threads.max),
+            orDash(c.threads.busy) + ' / ' + orDash(c.threads.current) + ' / ' + orDash(c.threads.max)),
         el('td', { class: 'num', 'data-label': t('manager2.ui.monitoring.col.keepAlive') }, String(c.threads.keepAlive)),
         c.requests
             ? el('td', { class: 'num', 'data-label': t('manager2.ui.monitoring.col.processingTime') },
@@ -276,11 +276,19 @@ export async function monitoring(container) {
             : el('tr', {}, el('td', { colspan: '7', class: 'empty' }, t('manager2.ui.monitoring.noWorkers'))))));
   }
 
-  const interval = setInterval(tick, POLL_MS);
+  // One refresh after the other: the next one is set off when the last one is done. On a fixed beat a refresh that
+  // takes longer than the beat (three requests, on a slow line) would be overtaken by the next, and the older
+  // answer could be drawn over the newer one.
+  let timer = 0;
+  async function loop() {
+    await tick();
+    if (!stopped) timer = setTimeout(loop, POLL_MS);
+  }
   await tick();
+  timer = setTimeout(loop, POLL_MS);
 
   return () => {
     stopped = true;
-    clearInterval(interval);
+    clearTimeout(timer);
   };
 }

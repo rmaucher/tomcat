@@ -56,7 +56,13 @@ export function setNotFound(handler) {
   notFoundHandler = handler;
 }
 
+// Counts the calls of render(): a handler can still be at work when the next
+// navigation is rendered, and the navigation bar shows the page of the last
+// one, not of the one that finishes last.
+let rendering = 0;
+
 export async function render() {
+  const mine = ++rendering;
   const path = currentPath();
   for (const route of routes) {
     const m = path.match(route.regex);
@@ -66,18 +72,26 @@ export async function render() {
         params[n] = decodeURIComponent(m[i + 1]);
       });
       await route.handler(params, path);
-      updateNav(path);
+      if (mine === rendering) {
+        updateNav(path);
+      }
       return;
     }
   }
   if (notFoundHandler) {
     await notFoundHandler(path);
   }
-  updateNav(path);
+  if (mine === rendering) {
+    updateNav(path);
+  }
 }
 
 export function navigate(path) {
-  window.history.pushState({}, '', BASE + path);
+  // Going to where the browser is adds nothing to its history: a second click on the entry of the page that is
+  // shown added an entry, and Back then led to the same page.
+  if (window.location.pathname + window.location.search !== BASE + path) {
+    window.history.pushState({}, '', BASE + path);
+  }
   render();
 }
 

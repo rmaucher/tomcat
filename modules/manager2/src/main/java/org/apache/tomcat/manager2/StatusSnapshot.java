@@ -25,19 +25,30 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.Executor;
 
+import javax.management.AttributeNotFoundException;
+import javax.management.InstanceNotFoundException;
+import javax.management.JMException;
 import javax.management.MBeanServer;
 import javax.management.ObjectName;
 
 import org.apache.catalina.Container;
 import org.apache.catalina.Context;
+import org.apache.catalina.Engine;
 import org.apache.catalina.Host;
+import org.apache.catalina.JmxEnabled;
 import org.apache.catalina.Manager;
+import org.apache.catalina.Service;
+import org.apache.catalina.Wrapper;
+import org.apache.catalina.connector.Connector;
+import org.apache.tomcat.util.threads.ResizableExecutor;
 
 
 /**
@@ -82,18 +93,23 @@ public final class StatusSnapshot {
     /**
      * Build the compact live snapshot served by {@code GET /api/status}.
      *
-     * @param mBeanServer the MBean server
-     * @param threadPools ObjectNames of the connector thread pools
-     * @param host        the Host the API is installed in (may be null, in which case the application summary is empty)
+     * @param mBeanServer   the MBean server
+     * @param threadPools   ObjectNames of the connector thread pools
+     * @param requestGroups ObjectNames of the request counters of the connectors (the caller keeps both lists up to
+     *                          date as connectors come and go, so that a snapshot asks the MBean server for
+     *                          attributes only: it searched the whole of it for the counters of each connector, at
+     *                          every collection and every request)
+     * @param host          the Host the API is installed in (may be null, in which case the application summary is
+     *                          empty)
      *
      * @return the snapshot
      */
-    public static Map<String, Object> snapshot(MBeanServer mBeanServer, List<ObjectName> threadPools, Host host)
-            throws Exception {
+    public static Map<String, Object> snapshot(MBeanServer mBeanServer, List<ObjectName> threadPools,
+            List<ObjectName> requestGroups, Host host) throws Exception {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("ts", Long.valueOf(System.currentTimeMillis()));
         result.put("jvm", jvm());
-        result.put("connectors", connectors(mBeanServer, threadPools));
+        result.put("connectors", connectors(mBeanServer, threadPools, copyOf(requestGroups), executors(host)));
         result.put("apps", apps(host));
         return result;
     }
@@ -110,7 +126,7 @@ public final class StatusSnapshot {
     public static List<Map<String, Object>> workers(MBeanServer mBeanServer, List<ObjectName> requestProcessors)
             throws Exception {
         List<Map<String, Object>> result = new ArrayList<>();
-        for (ObjectName oname : requestProcessors) {
+        for (ObjectName oname : copyOf(requestProcessors)) {
             Map<String, Object> worker = new LinkedHashMap<>();
             Integer stageValue;
             try {
@@ -150,25 +166,55 @@ public final class StatusSnapshot {
                     fullStatus = false;
             }
             worker.put("stage", stageStr);
-            if (fullStatus) {
-                worker.put("time", number(mBeanServer.getAttribute(oname, "requestProcessingTime")));
-                worker.put("bytesSent",
-                        showRequest ? number(mBeanServer.getAttribute(oname, "requestBytesSent")) : null);
-                worker.put("bytesReceived",
-                        showRequest ? number(mBeanServer.getAttribute(oname, "requestBytesReceived")) : null);
-                worker.put("remoteAddrForwarded", string(mBeanServer.getAttribute(oname, "remoteAddrForwarded")));
-                worker.put("remoteAddr", string(mBeanServer.getAttribute(oname, "remoteAddr")));
-                worker.put("virtualHost", string(mBeanServer.getAttribute(oname, "virtualHost")));
-                if (showRequest) {
-                    worker.put("method", string(mBeanServer.getAttribute(oname, "method")));
-                    worker.put("uri", string(mBeanServer.getAttribute(oname, "currentUri")));
-                    worker.put("queryString", string(mBeanServer.getAttribute(oname, "currentQueryString")));
-                    worker.put("protocol", string(mBeanServer.getAttribute(oname, "protocol")));
-                }
+            if (fullStatus && !details(mBeanServer, oname, showRequest, worker)) {
+                // The processor went away while it was read: no row for it.
+                continue;
             }
             result.add(worker);
         }
         return result;
+    }
+
+
+    /**
+     * Read the details of one processor into its row.
+     *
+     * @return {@code false} if the processor went away on the way
+     */
+    private static boolean details(MBeanServer mBeanServer, ObjectName oname, boolean showRequest,
+            Map<String, Object> worker) throws Exception {
+        try {
+            worker.put("time", number(mBeanServer.getAttribute(oname, "requestProcessingTime")));
+            worker.put("bytesSent", showRequest ? number(mBeanServer.getAttribute(oname, "requestBytesSent")) : null);
+            worker.put("bytesReceived",
+                    showRequest ? number(mBeanServer.getAttribute(oname, "requestBytesReceived")) : null);
+            worker.put("remoteAddrForwarded", string(mBeanServer.getAttribute(oname, "remoteAddrForwarded")));
+            worker.put("remoteAddr", string(mBeanServer.getAttribute(oname, "remoteAddr")));
+            worker.put("virtualHost", string(mBeanServer.getAttribute(oname, "virtualHost")));
+            if (showRequest) {
+                worker.put("method", string(mBeanServer.getAttribute(oname, "method")));
+                worker.put("uri", string(mBeanServer.getAttribute(oname, "currentUri")));
+                worker.put("queryString", string(mBeanServer.getAttribute(oname, "currentQueryString")));
+                worker.put("protocol", string(mBeanServer.getAttribute(oname, "protocol")));
+            }
+            return true;
+        } catch (InstanceNotFoundException e) {
+            return false;
+        }
+    }
+
+
+    /**
+     * The names of a list as they are now. The lists of MBean names of the status servlet are changed by other
+     * threads while a request reads them: JMX tells about a new and about a removed MBean on the thread that
+     * registers it, and a busy connector registers and removes processors all the time. They are synchronized lists,
+     * which have to be locked for a walk: without the lock the walk ends in an error as soon as the list changes
+     * under it, and the workers table of the page stops being updated just when the server is busy.
+     */
+    private static List<ObjectName> copyOf(List<ObjectName> names) {
+        synchronized (names) {
+            return new ArrayList<>(names);
+        }
     }
 
 
@@ -243,7 +289,7 @@ public final class StatusSnapshot {
             Map<String, Object> physical = new LinkedHashMap<>();
             physical.put("total", Long.valueOf(physicalTotal.longValue()));
             physical.put("free", Long.valueOf(physicalFree.longValue()));
-            Long available = memAvailable();
+            Long available = memAvailable(physicalTotal.longValue());
             if (available != null) {
                 physical.put("available", available);
             }
@@ -277,60 +323,107 @@ public final class StatusSnapshot {
      * applications can get without swapping, free plus the reclaimable part
      * of the caches. Where that file exists (and has that line), its figure
      * is reported as the "available" key of the physical memory; the
-     * consumers can then show total minus available as the used figure. In a
-     * container without /proc virtualisation the file shows the memory of the
-     * host, as the MXBean values do.
+     * consumers can then show total minus available as the used figure.
+     *
+     * The two sources do not always speak of the same memory. Under a memory
+     * limit (a container, a systemd unit) the MXBean reports the limit as the
+     * total and the limit minus the usage as free, while the file still shows
+     * the machine unless it is virtualised: a limit of 2 GiB on a machine with
+     * 48 GiB available would give "available" 48 GiB of a total of 2 GiB, and a
+     * negative "used". So the figure of the file is only taken when the file
+     * speaks of the same total as the MXBean; otherwise the consumers fall
+     * back to "free".
      */
     private static final Path MEMINFO_PATH = Path.of("/proc/meminfo");
 
+    private static final String MEM_TOTAL_PREFIX = "MemTotal:";
+
     private static final String MEM_AVAILABLE_PREFIX = "MemAvailable:";
 
-    private static Long memAvailable() {
+    private static Long memAvailable(long total) {
         try {
-            for (String line : Files.readAllLines(MEMINFO_PATH, StandardCharsets.UTF_8)) {
-                if (line.startsWith(MEM_AVAILABLE_PREFIX)) {
-                    // The kernel writes the value in kB: "MemAvailable:   <n> kB".
-                    return Long.valueOf(Long.parseLong(line.substring(MEM_AVAILABLE_PREFIX.length()).strip()
-                            .split("\\s+")[0]) * 1024L);
-                }
-            }
-        } catch (IOException | IndexOutOfBoundsException | NumberFormatException | SecurityException e) {
+            return memAvailable(Files.readAllLines(MEMINFO_PATH, StandardCharsets.UTF_8), total);
+        } catch (IOException | SecurityException e) {
             // No usable figure: report the metric as unavailable.
+            return null;
         }
-        return null;
+    }
+
+
+    /**
+     * The memory that is available according to the lines of {@code /proc/meminfo}, when they speak of the memory
+     * that has the given total.
+     *
+     * @param meminfo the lines of the file
+     * @param total   the total physical memory the MXBean reports, in bytes
+     *
+     * @return the available memory in bytes, or {@code null} when the file has no such figure or speaks of another
+     *             memory
+     */
+    static Long memAvailable(List<String> meminfo, long total) {
+        Long fileTotal = null;
+        Long available = null;
+        for (String line : meminfo) {
+            if (line.startsWith(MEM_TOTAL_PREFIX)) {
+                fileTotal = kiloBytes(line.substring(MEM_TOTAL_PREFIX.length()));
+            } else if (line.startsWith(MEM_AVAILABLE_PREFIX)) {
+                available = kiloBytes(line.substring(MEM_AVAILABLE_PREFIX.length()));
+            }
+        }
+        if (fileTotal == null || available == null || available.longValue() > fileTotal.longValue()) {
+            return null;
+        }
+        // The same memory: the totals agree, but for what a kernel may round.
+        if (Math.abs(fileTotal.longValue() - total) > total / 64) {
+            return null;
+        }
+        return available;
+    }
+
+
+    /**
+     * The value of a line of {@code /proc/meminfo}, which the kernel writes in kB: {@code "   <n> kB"}.
+     */
+    private static Long kiloBytes(String value) {
+        try {
+            return Long.valueOf(Long.parseLong(value.strip().split("\\s+")[0]) * 1024L);
+        } catch (IndexOutOfBoundsException | NumberFormatException e) {
+            return null;
+        }
     }
 
 
     /**
      * Build the detailed per-application state served by {@code GET /api/status/apps/{path}}.
+     * <p>
+     * Everything is read from the application itself and from what it holds: its own MBean, the MBean of its session
+     * manager, and its servlets. Looked up by a name that is put together from the path, the session manager of the
+     * root application was not found (its path is empty, its MBean says "/"), and an application that is one of
+     * several versions was not found at all (its MBeans carry the version).
      *
      * @param mBeanServer the MBean server
-     * @param hostName    the name of the host the context is installed in
-     * @param contextPath the context path (empty string for ROOT)
+     * @param context     the application
      *
-     * @return the detailed state, or {@code null} if the context is not (any longer) deployed
+     * @return the state, or {@code null} when the application is not registered with JMX
      */
-    public static Map<String, Object> application(MBeanServer mBeanServer, String hostName, String contextPath)
-            throws Exception {
-        // The WebModule MBean is keyed by "name" = "//" + host + context
-        // (see StandardContext.getObjectNameKeyProperties()).
-        String webModuleKey = "//" + hostName +
-                (contextPath.startsWith("/") ? contextPath : (contextPath.isEmpty() ? "/" : "/" + contextPath));
-        ObjectName contextOn = findWebModule(mBeanServer, webModuleKey);
+    public static Map<String, Object> application(MBeanServer mBeanServer, Context context) throws Exception {
+        ObjectName contextOn = context instanceof JmxEnabled registered ? registered.getObjectName() : null;
         if (contextOn == null) {
             return null;
         }
 
         Map<String, Object> result = new LinkedHashMap<>();
-        result.put("name", hostName + contextPath);
-        result.put("state", string(mBeanServer.getAttribute(contextOn, "stateName")));
-        Long startTime = (Long) mBeanServer.getAttribute(contextOn, "startTime");
-        result.put("startTime", startTime);
-        result.put("startupTime", number(mBeanServer.getAttribute(contextOn, "startupTime")));
-        result.put("tldScanTime", number(mBeanServer.getAttribute(contextOn, "tldScanTime")));
+        result.put("name", context.getParent().getName() + context.getName());
+        result.put("state", context.getStateName());
+        try {
+            result.put("startTime", mBeanServer.getAttribute(contextOn, "startTime"));
+            result.put("startupTime", number(mBeanServer.getAttribute(contextOn, "startupTime")));
+            result.put("tldScanTime", number(mBeanServer.getAttribute(contextOn, "tldScanTime")));
+        } catch (JMException e) {
+            // What stands in for an application that could not be deployed has a name and a state, and no times.
+        }
 
-        ObjectName managerOn = findUnique(mBeanServer,
-                contextOn.getDomain() + ":type=Manager,context=" + contextPath + ",host=" + hostName + ",*");
+        ObjectName managerOn = context.getManager() instanceof JmxEnabled registered ? registered.getObjectName() : null;
         if (managerOn != null) {
             Map<String, Object> manager = new LinkedHashMap<>();
             manager.put("activeSessions", number(mBeanServer.getAttribute(managerOn, "activeSessions")));
@@ -345,8 +438,10 @@ public final class StatusSnapshot {
             result.put("manager", manager);
         }
 
-        Set<ObjectName> jspMonitorOns = mBeanServer.queryNames(
-                new ObjectName(contextOn.getDomain() + ":type=JspMonitor,WebModule=" + webModuleKey + ",*"), null);
+        // The JSP monitors are registered under the name of the application as its own MBean has it, which is a
+        // name the server made and not one of the request.
+        Set<ObjectName> jspMonitorOns = mBeanServer.queryNames(new ObjectName(
+                contextOn.getDomain() + ":type=JspMonitor,WebModule=" + contextOn.getKeyProperty("name") + ",*"), null);
         long jspCount = 0;
         long jspReloadCount = 0;
         for (ObjectName jspMonitorOn : jspMonitorOns) {
@@ -360,26 +455,32 @@ public final class StatusSnapshot {
             result.put("jsp", jsp);
         }
 
-        String servletQuery = contextOn.getDomain() + ":j2eeType=Servlet,WebModule=" + webModuleKey + ",*";
-        Set<javax.management.ObjectInstance> servlets = mBeanServer.queryMBeans(new ObjectName(servletQuery), null);
         List<Map<String, Object>> wrappers = new ArrayList<>();
-        for (javax.management.ObjectInstance oi : servlets) {
-            ObjectName wrapperOn = oi.getObjectName();
+        for (Container child : context.findChildren()) {
+            ObjectName wrapperOn = child instanceof JmxEnabled registered ? registered.getObjectName() : null;
+            if (!(child instanceof Wrapper servlet) || wrapperOn == null) {
+                continue;
+            }
             Map<String, Object> wrapper = new LinkedHashMap<>();
-            wrapper.put("name", oi.getObjectName().getKeyProperty("name"));
-            String[] mappings = (String[]) mBeanServer.invoke(wrapperOn, "findMappings", null, null);
+            wrapper.put("name", servlet.getName());
+            String[] mappings = servlet.findMappings();
             if (mappings != null && mappings.length > 0) {
                 wrapper.put("mappings", List.of(mappings));
             }
-            wrapper.put("processingTime", number(mBeanServer.getAttribute(wrapperOn, "processingTime")));
-            wrapper.put("maxTime", number(mBeanServer.getAttribute(wrapperOn, "maxTime")));
-            wrapper.put("requestCount", number(mBeanServer.getAttribute(wrapperOn, "requestCount")));
-            wrapper.put("errorCount", number(mBeanServer.getAttribute(wrapperOn, "errorCount")));
-            wrapper.put("loadTime", number(mBeanServer.getAttribute(wrapperOn, "loadTime")));
-            wrapper.put("classLoadTime", number(mBeanServer.getAttribute(wrapperOn, "classLoadTime")));
+            try {
+                wrapper.put("processingTime", number(mBeanServer.getAttribute(wrapperOn, "processingTime")));
+                wrapper.put("maxTime", number(mBeanServer.getAttribute(wrapperOn, "maxTime")));
+                wrapper.put("requestCount", number(mBeanServer.getAttribute(wrapperOn, "requestCount")));
+                wrapper.put("errorCount", number(mBeanServer.getAttribute(wrapperOn, "errorCount")));
+                wrapper.put("loadTime", number(mBeanServer.getAttribute(wrapperOn, "loadTime")));
+                wrapper.put("classLoadTime", number(mBeanServer.getAttribute(wrapperOn, "classLoadTime")));
+            } catch (InstanceNotFoundException e) {
+                // The servlet was removed while it was read.
+                continue;
+            }
             wrappers.add(wrapper);
         }
-        wrappers.sort((a, b) -> String.valueOf(a.get("name")).compareTo(String.valueOf(b.get("name"))));
+        wrappers.sort((x, y) -> String.valueOf(x.get("name")).compareTo(String.valueOf(y.get("name"))));
         result.put("wrappers", wrappers);
 
         return result;
@@ -423,39 +524,95 @@ public final class StatusSnapshot {
     }
 
 
-    private static List<Map<String, Object>> connectors(MBeanServer mBeanServer, List<ObjectName> threadPools)
-            throws Exception {
+    private static List<Map<String, Object>> connectors(MBeanServer mBeanServer, List<ObjectName> threadPools,
+            List<ObjectName> requestGroups, Map<Integer, Executor> executors) throws Exception {
         List<Map<String, Object>> result = new ArrayList<>();
-        for (ObjectName pool : threadPools) {
-            String name = pool.getKeyProperty("name");
-
-            Map<String, Object> connector = new LinkedHashMap<>();
-            connector.put("name", name);
-
-            Map<String, Object> threads = new LinkedHashMap<>();
-            threads.put("max", number(mBeanServer.getAttribute(pool, "maxThreads")));
-            threads.put("current", number(mBeanServer.getAttribute(pool, "currentThreadCount")));
-            // A connector may report a negative number of busy threads on startup in particular,
-            // this is not a bug
-            long busy = number(mBeanServer.getAttribute(pool, "currentThreadsBusy")).longValue();
-            threads.put("busy", Long.valueOf(Math.max(0L, busy)));
-            threads.put("keepAlive", number(mBeanServer.getAttribute(pool, "keepAliveCount")));
-            connector.put("threads", threads);
-
-            ObjectName group = findRequestGroup(mBeanServer, name);
-            if (group != null) {
-                Map<String, Object> requests = new LinkedHashMap<>();
-                requests.put("maxTime", number(mBeanServer.getAttribute(group, "maxTime")));
-                requests.put("processingTime", number(mBeanServer.getAttribute(group, "processingTime")));
-                requests.put("count", number(mBeanServer.getAttribute(group, "requestCount")));
-                requests.put("errors", number(mBeanServer.getAttribute(group, "errorCount")));
-                requests.put("bytesReceived", number(mBeanServer.getAttribute(group, "bytesReceived")));
-                requests.put("bytesSent", number(mBeanServer.getAttribute(group, "bytesSent")));
-                connector.put("requests", requests);
+        for (ObjectName pool : copyOf(threadPools)) {
+            try {
+                Executor executor = null;
+                try {
+                    executor = executors.get(Integer.valueOf(number(mBeanServer.getAttribute(pool, "localPort")).intValue()));
+                } catch (AttributeNotFoundException e) {
+                    // Not an endpoint that says where it listens: its threads are taken as its own.
+                }
+                result.add(connector(mBeanServer, pool, requestGroups, executor));
+            } catch (InstanceNotFoundException e) {
+                // The connector was removed while it was read: it is not listed.
             }
-            result.add(connector);
         }
         return result;
+    }
+
+
+    /**
+     * The executor of each connector of the server that listens, by the port it listens on. The port is what a
+     * connector and its thread pool MBean both know for certain: the name of the MBean is fixed when the connector
+     * is initialised, and the name the connector gives itself changes once it knows its port.
+     */
+    private static Map<Integer, Executor> executors(Host host) {
+        Map<Integer, Executor> result = new HashMap<>();
+        if (host == null || !(host.getParent() instanceof Engine engine) || engine.getService() == null ||
+                engine.getService().getServer() == null) {
+            return result;
+        }
+        for (Service service : engine.getService().getServer().findServices()) {
+            for (Connector connector : service.findConnectors()) {
+                Executor executor = connector.getProtocolHandler().getExecutor();
+                if (executor != null && connector.getLocalPort() > 0) {
+                    result.put(Integer.valueOf(connector.getLocalPort()), executor);
+                }
+            }
+        }
+        return result;
+    }
+
+
+    /**
+     * A figure of a thread pool, or {@code null} when the connector cannot give it. An endpoint answers -1 for what it
+     * cannot tell (the maximum, when the pool is not its own; the counts, when its executor is no pool, as with
+     * virtual threads) and -2 when it has no executor at all (a stopped connector). Those are not numbers of threads.
+     */
+    private static Long threadFigure(Object value) {
+        long figure = number(value).longValue();
+        return figure < 0 ? null : Long.valueOf(figure);
+    }
+
+
+    private static Map<String, Object> connector(MBeanServer mBeanServer, ObjectName pool,
+            List<ObjectName> requestGroups, Executor executor)
+            throws Exception {
+        String name = pool.getKeyProperty("name");
+
+        Map<String, Object> connector = new LinkedHashMap<>();
+        connector.put("name", name);
+
+        Map<String, Object> threads = new LinkedHashMap<>();
+        Long max = threadFigure(mBeanServer.getAttribute(pool, "maxThreads"));
+        Long current = threadFigure(mBeanServer.getAttribute(pool, "currentThreadCount"));
+        if (max == null && executor instanceof ResizableExecutor shared) {
+            // The pool is one that the connector was given (an <Executor> of the service): its maximum is its own.
+            max = Long.valueOf(shared.getMaxThreads());
+        }
+        if (current == null) {
+            // No pool to count: the maximum of the connector's own setting says nothing then.
+            max = null;
+        }
+        threads.put("max", max);
+        threads.put("current", current);
+        threads.put("busy", threadFigure(mBeanServer.getAttribute(pool, "currentThreadsBusy")));
+        threads.put("keepAlive", number(mBeanServer.getAttribute(pool, "keepAliveCount")));
+        if (executor != null) {
+            // Which pool the threads are of. Connectors that share a pool report the same threads, and name the
+            // same pool here, so that the threads can be counted once.
+            threads.put("pool", Integer.toHexString(System.identityHashCode(executor)));
+        }
+        connector.put("threads", threads);
+
+        Map<String, Object> requests = requestsOf(mBeanServer, requestGroups, name);
+        if (requests != null) {
+            connector.put("requests", requests);
+        }
+        return connector;
     }
 
 
@@ -469,6 +626,8 @@ public final class StatusSnapshot {
             Context context = (Context) child;
             Map<String, Object> app = new LinkedHashMap<>();
             app.put("path", context.getPath());
+            // The versions of an application share its path.
+            app.put("version", context.getWebappVersion());
             app.put("host", host.getName());
             app.put("state", context.getState().toString());
             Manager manager = context.getManager();
@@ -479,32 +638,66 @@ public final class StatusSnapshot {
     }
 
 
-    private static ObjectName findWebModule(MBeanServer mBeanServer, String webModuleKey) throws Exception {
-        Set<ObjectName> names = mBeanServer
-                .queryNames(new ObjectName("*:j2eeType=WebModule,name=" + webModuleKey + ",*"), null);
-        for (ObjectName name : names) {
-            return name;
-        }
-        return null;
-    }
-
-
-    private static ObjectName findUnique(MBeanServer mBeanServer, String query) throws Exception {
-        ObjectName result = null;
-        for (ObjectName name : mBeanServer.queryNames(new ObjectName(query), null)) {
-            result = name;
-        }
-        return result;
-    }
-
-
-    private static ObjectName findRequestGroup(MBeanServer mBeanServer, String connectorName) throws Exception {
-        for (ObjectName name : mBeanServer.queryNames(new ObjectName("*:type=GlobalRequestProcessor,*"), null)) {
-            if (connectorName.equals(name.getKeyProperty("name")) && name.getKeyProperty("Upgrade") == null) {
-                return name;
+    /**
+     * The request counters of a connector: those of its HTTP/1.1 or AJP requests and, added to them, those of every
+     * upgraded protocol that keeps such counters of its own, which is HTTP/2 (the group named {@code Upgrade=h2}).
+     * <p>
+     * The requests of HTTP/2 were left out, as they are on the status page of the classic manager. On a connector
+     * that browsers use with HTTP/2 that is nearly every request: the rates of the Dashboard stayed near zero while
+     * the server was busy.
+     *
+     * @param mBeanServer   the MBean server
+     * @param requestGroups the names of the request counters of all connectors
+     * @param connectorName the name of the connector, as its MBeans have it
+     *
+     * @return the counters, or {@code null} when the connector has none
+     *
+     * @throws Exception when a counter cannot be read
+     */
+    static Map<String, Object> requestsOf(MBeanServer mBeanServer, List<ObjectName> requestGroups, String connectorName)
+            throws Exception {
+        boolean found = false;
+        long maxTime = 0;
+        long processingTime = 0;
+        long count = 0;
+        long errors = 0;
+        long bytesReceived = 0;
+        long bytesSent = 0;
+        for (ObjectName group : requestGroups) {
+            if (!connectorName.equals(group.getKeyProperty("name"))) {
+                continue;
             }
+            long[] figures = new long[6];
+            try {
+                String[] names = { "maxTime", "processingTime", "requestCount", "errorCount", "bytesReceived",
+                        "bytesSent" };
+                for (int i = 0; i < names.length; i++) {
+                    figures[i] = number(mBeanServer.getAttribute(group, names[i])).longValue();
+                }
+            } catch (AttributeNotFoundException | InstanceNotFoundException e) {
+                // Not a group of such counters, or gone since it was listed: it adds nothing. A group is added
+                // whole or not at all.
+                continue;
+            }
+            found = true;
+            maxTime = Math.max(maxTime, figures[0]);
+            processingTime += figures[1];
+            count += figures[2];
+            errors += figures[3];
+            bytesReceived += figures[4];
+            bytesSent += figures[5];
         }
-        return null;
+        if (!found) {
+            return null;
+        }
+        Map<String, Object> requests = new LinkedHashMap<>();
+        requests.put("maxTime", Long.valueOf(maxTime));
+        requests.put("processingTime", Long.valueOf(processingTime));
+        requests.put("count", Long.valueOf(count));
+        requests.put("errors", Long.valueOf(errors));
+        requests.put("bytesReceived", Long.valueOf(bytesReceived));
+        requests.put("bytesSent", Long.valueOf(bytesSent));
+        return requests;
     }
 
 

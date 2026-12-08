@@ -67,6 +67,8 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
     private static final int HEADER_STATE_REGULAR = 2;
     private static final int HEADER_STATE_TRAILER = 3;
 
+    private static final long CONTENT_LENGTH_UNRESOLVED = -2;
+
     private static final MimeHeaders ACK_HEADERS;
 
     private static final Integer HTTP_UPGRADE_STREAM = Integer.valueOf(1);
@@ -87,6 +89,8 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
     }
 
     private volatile long contentLengthReceived = 0;
+    // Resolved on the connection thread as the container thread may modify the request headers
+    private volatile long requestContentLength = CONTENT_LENGTH_UNRESOLVED;
 
     private final Http2UpgradeHandler handler;
     private final WindowAllocationManager allocationManager = new WindowAllocationManager(this);
@@ -430,8 +434,12 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
             headerState = HEADER_STATE_REGULAR;
         }
 
-        if (headerState == HEADER_STATE_TRAILER && !handler.getProtocol().isTrailerHeaderAllowed(name)) {
-            // Processing trailers and the header is not in the allowed list
+        if (headerState == HEADER_STATE_TRAILER) {
+            // Trailer fields are never processed as request headers
+            if (handler.getProtocol().isTrailerHeaderAllowed(name)) {
+                // HTTP/2 headers are already always lower case
+                coyoteRequest.getMimeTrailerFields().addValue(name).setString(value);
+            }
             return;
         }
 
@@ -560,9 +568,6 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
                     headerException = new StreamException(
                             sm.getString("stream.header.unknownPseudoHeader", getConnectionId(), getIdAsString(), name),
                             Http2Error.PROTOCOL_ERROR, getIdAsInt());
-                } else if (headerState == HEADER_STATE_TRAILER) {
-                    // HTTP/2 headers are already always lower case
-                    coyoteRequest.getMimeTrailerFields().addValue(name).setString(value);
                 } else {
                     coyoteRequest.getMimeHeaders().addValue(name).setString(value);
                 }
@@ -642,6 +647,11 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
 
 
     final boolean receivedEndOfHeaders() throws StreamException {
+        if (headerState == HEADER_STATE_TRAILER) {
+            // The request has already been passed to the container
+            return false;
+        }
+
         boolean missingHeader = false;
 
         if (coyoteRequest.getMethod() == null) {
@@ -675,7 +685,10 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
         if (cookieHeader != null) {
             coyoteRequest.getMimeHeaders().addValue("cookie").setString(cookieHeader.toString());
         }
-        return headerState == HEADER_STATE_REGULAR || headerState == HEADER_STATE_PSEUDO;
+
+        // Must be resolved before the stream is passed to a container thread
+        requestContentLength = getContentLengthLong();
+        return true;
     }
 
 
@@ -815,7 +828,11 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
         inputBuffer.notifyEof();
     }
 
-    final long getContentLengthLong() throws Http2Exception {
+    final long getContentLengthLong() throws StreamException {
+        long contentLength = requestContentLength;
+        if (contentLength != CONTENT_LENGTH_UNRESOLVED) {
+            return contentLength;
+        }
         try {
             return coyoteRequest.getContentLengthLong();
         } catch (Exception e) {

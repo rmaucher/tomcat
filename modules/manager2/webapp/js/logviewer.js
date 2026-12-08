@@ -21,7 +21,7 @@
 // provides is filterable.
 
 import { api, BASE } from './api.js';
-import { el, clear, table, drawer, formatBytes, formatMs } from './ui.js';
+import { el, clear, table, drawer, labelled, toast, formatBytes, formatMs, formatMicros } from './ui.js';
 import { t } from './i18n.js';
 
 // Column definitions per field name. `render` receives the row and returns a
@@ -65,7 +65,8 @@ const COLUMNS = {
   elapsedTime: {
     labelKey: 'manager2.ui.logviewer.col.elapsed',
     numeric: true,
-    render: (r) => formatMs(r.elapsedTime),
+    // %D: the valve writes the time taken in microseconds.
+    render: (r) => formatMicros(r.elapsedTime),
   },
   elapsedTimeS: {
     labelKey: 'manager2.ui.logviewer.col.elapsedSeconds',
@@ -152,6 +153,10 @@ function columnsFor(fields) {
           : null,
     });
   }
+  // The first column is the way of the keyboard to the whole record, which a click on the row opens.
+  if (cols.length > 0) {
+    cols[0].rowAction = 'dialog';
+  }
   return cols;
 }
 
@@ -194,7 +199,9 @@ export async function logPage(container, opts) {
   container.append(head);
 
   const controls = el('div', { class: 'card log-controls' });
-  const statusLine = el('div', { class: 'muted log-status', style: 'margin:0 2px 10px;' });
+  // The line that says how many lines are shown. It changes when a filter does, and a screen reader reads it then
+  // (role="status"): the table changed without a word for who does not see it.
+  const statusLine = el('div', { class: 'muted log-status', role: 'status', style: 'margin:0 2px 10px;' });
   const tableHolder = el('div', { class: 'card', style: 'margin-top:0;' });
   container.append(controls, statusLine, tableHolder);
 
@@ -206,7 +213,11 @@ export async function logPage(container, opts) {
     fields: [],
   };
 
-  let loading = false;
+  // The number of the last request for a file. The answer to an older request is not shown: what was chosen
+  // since is what the page is waiting for.
+  let requested = 0;
+  // What the filter controls were last built from (see buildFilters).
+  let filtersBuiltFor = null;
 
   // ---- controls ----
 
@@ -227,8 +238,17 @@ export async function logPage(container, opts) {
   const downloadBtn = el('button', { type: 'button', class: 'btn btn-sm' },
       t('manager2.ui.common.download'));
   downloadBtn.disabled = true;
-  downloadBtn.addEventListener('click', () => {
+  downloadBtn.addEventListener('click', async () => {
     if (!state.file) return;
+    // The browser follows the link by itself and saves whatever comes back under the name of the log: once the
+    // session had ended, that was the login page. So the server is asked for the list of files first, the way
+    // every other request is made, and that way leads to the login when nobody is signed in.
+    try {
+      await api('GET', opts.listUrl);
+    } catch (err) {
+      toast(err.message, 'error');
+      return;
+    }
     const path = kind === 'log' ? '/api/logs/download' : '/api/access-log/download';
     const a = el('a', {
       href: BASE + path + '?name=' + encodeURIComponent(state.file),
@@ -242,9 +262,9 @@ export async function logPage(container, opts) {
   const filterHolder = el('div', { class: 'log-filters' });
 
   const fileField = el('div', { class: 'field log-field' },
-      el('label', {}, t('manager2.ui.logviewer.file')), fileSelect);
+      labelled(t('manager2.ui.logviewer.file'), fileSelect));
   const linesField = el('div', { class: 'field log-field' },
-      el('label', {}, t('manager2.ui.logviewer.maxLines')), linesSelect);
+      labelled(t('manager2.ui.logviewer.maxLines'), linesSelect));
   const refreshField = el('div', { class: 'field log-field log-field-btn' },
       el('label', {}, '\u00a0'),
       el('div', { class: 'log-btns' }, refreshBtn, downloadBtn));
@@ -261,9 +281,24 @@ export async function logPage(container, opts) {
   // The current filter values are kept across reloads; they are only reset
   // when the file changes.
   function buildFilters(fields, meta) {
+    // The controls depend on the file: on its fields, and on the levels, methods and status counts found in it.
+    // While these stay the same the controls are left as they are. Built anew for every answer, the box that is
+    // being typed into would be replaced by another one after each pause, and the keyboard would be talking to
+    // nothing.
+    const builtFor = JSON.stringify([state.file, fields, meta.levels || null, meta.methods || null,
+      meta.statusClasses || null]);
+    if (builtFor === filtersBuiltFor) return;
+    filtersBuiltFor = builtFor;
+    // When they do have to be built anew, the control that has the focus gets it back.
+    const focused = Array.from(filterHolder.querySelectorAll('input, select')).indexOf(document.activeElement);
     clear(filterHolder);
     const f = state.filters;
     if (fields.length === 0) return;
+    const refocus = () => {
+      const control = focused >= 0 ? filterHolder.querySelectorAll('input, select')[focused] : null;
+      if (control) control.focus();
+    };
+    queueMicrotask(refocus);
 
     if (kind === 'log') {
       // Severity filter from the levels present in the file.
@@ -272,44 +307,44 @@ export async function logPage(container, opts) {
         const options = [{ value: '', label: t('manager2.ui.logviewer.allSeverities') }]
             .concat(levels.map((l) => ({ value: l, label: l })));
         filterHolder.append(el('div', { class: 'field log-field' },
-            el('label', {}, t('manager2.ui.logviewer.severity')),
-            select(options, f.level || '', (v) => { state.filters.level = v; loadFile(); })));
+            labelled(t('manager2.ui.logviewer.severity'),
+                select(options, f.level || '', (v) => { state.filters.level = v; loadFile(); }))));
       }
     } else {
       if (has(fields, 'method') || has(fields, 'request')) {
         const methods = (meta.methods || []).map((m) => m.name);
         filterHolder.append(el('div', { class: 'field log-field' },
-            el('label', {}, t('manager2.ui.logviewer.col.method')),
-            select([{ value: '', label: t('manager2.ui.common.all') }].concat(methods.map((m) => ({ value: m, label: m }))),
-                f.method || '', (v) => { state.filters.method = v; loadFile(); })));
+            labelled(t('manager2.ui.logviewer.col.method'),
+                select([{ value: '', label: t('manager2.ui.common.all') }].concat(methods.map((m) => ({ value: m, label: m }))),
+                    f.method || '', (v) => { state.filters.method = v; loadFile(); }))));
       }
       if (has(fields, 'statusCode')) {
         const cls = ['1xx', '2xx', '3xx', '4xx', '5xx'];
         const counts = meta.statusClasses || {};
         filterHolder.append(el('div', { class: 'field log-field' },
-            el('label', {}, t('manager2.ui.logviewer.col.status')),
-            select(
-                [{ value: '', label: t('manager2.ui.common.all') }].concat(cls.map((c) => ({
-                    value: c,
-                    label: c + (counts[c] ? ' (' + counts[c] + ')' : ''),
-                }))),
-                f.status || '', (v) => { state.filters.status = v; loadFile(); })));
+            labelled(t('manager2.ui.logviewer.col.status'),
+                select(
+                    [{ value: '', label: t('manager2.ui.common.all') }].concat(cls.map((c) => ({
+                        value: c,
+                        label: c + (counts[c] ? ' (' + counts[c] + ')' : ''),
+                    }))),
+                    f.status || '', (v) => { state.filters.status = v; loadFile(); }))));
       }
       if (has(fields, 'user')) {
         filterHolder.append(el('div', { class: 'field log-field' },
-            el('label', {}, t('manager2.ui.logviewer.col.user')),
-            textInput(t('manager2.ui.logviewer.filterByUser'), (v) => { state.filters.user = v; loadFile(); }, f.user || '')));
+            labelled(t('manager2.ui.logviewer.col.user'),
+                textInput(t('manager2.ui.logviewer.filterByUser'), (v) => { state.filters.user = v; loadFile(); }, f.user || ''))));
       }
       if (has(fields, 'sessionId')) {
         filterHolder.append(el('div', { class: 'field log-field' },
-            el('label', {}, t('manager2.ui.logviewer.sessionId')),
-            textInput(t('manager2.ui.logviewer.filterBySessionId'), (v) => { state.filters.session = v; loadFile(); }, f.session || '')));
+            labelled(t('manager2.ui.logviewer.sessionId'),
+                textInput(t('manager2.ui.logviewer.filterBySessionId'), (v) => { state.filters.session = v; loadFile(); }, f.session || ''))));
       }
     }
     // Free text search is available for both kinds.
     filterHolder.append(el('div', { class: 'field log-field log-field-search' },
-        el('label', {}, t('manager2.ui.logviewer.search')),
-        textInput(t('manager2.ui.logviewer.searchPlaceholder'), (v) => { state.filters.search = v; loadFile(); }, f.search || '')));
+        labelled(t('manager2.ui.logviewer.search'),
+            textInput(t('manager2.ui.logviewer.searchPlaceholder'), (v) => { state.filters.search = v; loadFile(); }, f.search || ''))));
   }
 
   // ---- loading ----
@@ -350,8 +385,10 @@ export async function logPage(container, opts) {
   }
 
   async function loadFile() {
-    if (!state.file || loading) return;
-    loading = true;
+    if (!state.file) return;
+    // A request that is made while another one runs is not dropped: it is the one that counts, and the answer
+    // to the older one is.
+    const mine = ++requested;
     clear(tableHolder);
     tableHolder.append(el('div', { class: 'spinner', role: 'status', 'aria-label': t('manager2.ui.common.loading') }));
 
@@ -366,11 +403,12 @@ export async function logPage(container, opts) {
     try {
       data = await api('GET', opts.fileUrl + '?' + params.toString());
     } catch (err) {
+      if (mine !== requested) return;
       clear(tableHolder);
       tableHolder.append(el('div', { class: 'empty' }, err.message));
-      loading = false;
       return;
     }
+    if (mine !== requested) return;
 
     // The identd field (%l, "User (identd)") is dead in practice: the value
     // is always "-", so it is dropped from the columns and the user filter.
@@ -403,7 +441,6 @@ export async function logPage(container, opts) {
       tbl.classList.add('log-table');
       tableHolder.append(tbl);
     }
-    loading = false;
   }
 
   await loadList();

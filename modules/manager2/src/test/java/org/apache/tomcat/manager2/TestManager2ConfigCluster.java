@@ -16,12 +16,24 @@
  */
 package org.apache.tomcat.manager2;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.InetAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 
 import org.junit.Assert;
 import org.junit.Test;
 
+import org.apache.catalina.Cluster;
+import org.apache.catalina.Lifecycle;
+import org.apache.catalina.LifecycleState;
+import org.apache.catalina.connector.Connector;
+import org.apache.catalina.ha.CatalinaCluster;
 import org.apache.catalina.startup.SimpleHttpClient;
+import org.apache.catalina.tribes.Channel;
+import org.apache.coyote.http2.Http2Protocol;
 
 /**
  * The cluster and the connector upgrade protocols (HTTP/2) through the manager2 configuration API.
@@ -103,18 +115,49 @@ public class TestManager2ConfigCluster extends Manager2ConfigTestBase {
         Assert.assertTrue(xml.contains("McastService"));
         Assert.assertTrue(xml.contains("DeltaManager"));
 
-        // Add an extra interceptor (by class name).
+        // The parts a cluster is wired with are put in place by plain setters: the cluster and its channel only
+        // keep the reference. On a running cluster the part that was replaced went on running (the old channel
+        // stayed a member of the group) while the new one was never started, and a part that was removed left
+        // the cluster with nothing where it expects one: replication stopped without an error. So these parts
+        // are not changed while the cluster runs.
+        Cluster running = getTomcatInstance().getEngine().getCluster();
+        Channel runningChannel = ((CatalinaCluster) running).getChannel();
+        String gzip = "\"className\":\"org.apache.catalina.tribes.group.interceptors.GzipInterceptor\"";
+        String[][] refused = { { "POST", "{\"parent\":\"" + channelId + "\",\"type\":\"interceptor\"," + gzip + "}" },
+                { "POST", "{\"parent\":\"" + clusterId + "\",\"type\":\"channel\"}" },
+                { "POST", "{\"parent\":\"" + channelId + "\",\"type\":\"membership\"}" },
+                { "POST", "{\"parent\":\"" + clusterId + "\",\"type\":\"clusterValve\"," +
+                        "\"className\":\"org.apache.catalina.ha.tcp.ReplicationValve\"}" },
+                { "DELETE", "{\"id\":\"" + membershipId + "\"}" }, { "DELETE", "{\"id\":\"" + channelId + "\"}" } };
+        for (String[] change : refused) {
+            request(client, change[0], MANAGER2 + "/api/config/child", token, change[1], 400);
+            Assert.assertEquals(change[1], "CLUSTER_RUNNING", parseObject(client.getResponseBody()).get("error"));
+        }
+        Assert.assertSame(runningChannel, ((CatalinaCluster) running).getChannel());
+        Assert.assertEquals(2, countChildrenOfType(fetchNode(client, channelId), "interceptor"));
+        // And a second cluster is not put in the place of the one that is there.
         request(client, "POST", MANAGER2 + "/api/config/child", token,
-                "{\"parent\":\"" + channelId + "\",\"type\":\"interceptor\"," +
-                        "\"className\":\"org.apache.catalina.tribes.group" + ".interceptors.GzipInterceptor\"}",
-                200);
+                "{\"parent\":\"" + engineId + "\",\"type\":\"cluster\"}", 409);
+        Assert.assertEquals("DUPLICATE", parseObject(client.getResponseBody()).get("error"));
+        Assert.assertSame(running, getTomcatInstance().getEngine().getCluster());
+        Assert.assertEquals(LifecycleState.STARTED, ((Lifecycle) running).getState());
+
+        // A stopped cluster takes the change, and starts with it: an extra interceptor (by class name).
+        request(client, "POST", MANAGER2 + "/api/config/lifecycle", token,
+                "{\"id\":\"" + clusterId + "\",\"op\":\"stop\"}", 200);
+        request(client, "POST", MANAGER2 + "/api/config/child", token,
+                "{\"parent\":\"" + channelId + "\",\"type\":\"interceptor\"," + gzip + "}", 200);
         Assert.assertTrue(client.getResponseBody().contains("\"ok\":true"));
         Assert.assertEquals(3, countChildrenOfType(fetchNode(client, channelId), "interceptor"));
-
         // Guards: a valve that is not a cluster valve is rejected...
         request(client, "POST", MANAGER2 + "/api/config/child", token, "{\"parent\":\"" + clusterId +
                 "\",\"type\":\"clusterValve\"," + "\"className\":\"org.apache.catalina.valves.AccessLogValve\"}", 400);
         Assert.assertTrue(client.getResponseBody().contains("INVALID_CLASS"));
+        request(client, "POST", MANAGER2 + "/api/config/lifecycle", token,
+                "{\"id\":\"" + clusterId + "\",\"op\":\"start\"}", 200);
+        Assert.assertEquals(LifecycleState.STARTED, ((Lifecycle) running).getState());
+        Assert.assertEquals(3, countChildrenOfType(fetchNode(client, channelId), "interceptor"));
+
         // ...and a cluster valve cannot be removed from a running cluster.
         Map<String, Object> clusterValve = firstChildOfType(cluster, "clusterValve");
         request(client, "DELETE", MANAGER2 + "/api/config/child", token,
@@ -130,6 +173,23 @@ public class TestManager2ConfigCluster extends Manager2ConfigTestBase {
         Assert.assertNull(firstChildOfType(engine, "cluster"));
 
         client.disconnect();
+    }
+
+
+    /*
+     * The first line of the answer to a request that asks a connector to go on in HTTP/2 without TLS. A connector
+     * that uses the HTTP/2 protocol answers "101 Switching Protocols".
+     */
+    private static String answerToHttp2Upgrade(int port) throws Exception {
+        try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), port)) {
+            socket.setSoTimeout(10000);
+            socket.getOutputStream().write(("GET / HTTP/1.1\r\nHost: localhost\r\n" +
+                    "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: \r\n\r\n")
+                    .getBytes(StandardCharsets.ISO_8859_1));
+            String line = new BufferedReader(
+                    new InputStreamReader(socket.getInputStream(), StandardCharsets.ISO_8859_1)).readLine();
+            return line == null ? "" : line;
+        }
     }
 
 
@@ -180,6 +240,20 @@ public class TestManager2ConfigCluster extends Manager2ConfigTestBase {
                     "{\"parent\":\"" + connectorId + "\",\"type\":\"upgradeProtocol\"}", 200);
             Assert.assertTrue(client.getResponseBody().contains("\"ok\":true"));
             Assert.assertTrue(client.getResponseBody().contains("h2"));
+            // The answer says when the protocol is used: a connector reads its upgrade protocols when Tomcat
+            // starts. It said "restart the connector", which changes nothing: the connector goes on answering a
+            // request for HTTP/2 the way it did before.
+            Assert.assertTrue(client.getResponseBody(), client.getResponseBody().contains("Tomcat is started again"));
+            Assert.assertFalse(client.getResponseBody().contains("Restart the connector"));
+            request(client, "POST", MANAGER2 + "/api/config/lifecycle", token,
+                    "{\"id\":\"" + connectorId + "\",\"op\":\"restart\"}", 200);
+            Assert.assertFalse(answerToHttp2Upgrade(port).startsWith("HTTP/1.1 101"));
+            // A connector that has the protocol when it is initialised does use it, for the same request.
+            Connector fromTheStart = new Connector("HTTP/1.1");
+            fromTheStart.setPort(freePort());
+            fromTheStart.addUpgradeProtocol(new Http2Protocol());
+            getTomcatInstance().getService().addConnector(fromTheStart);
+            Assert.assertTrue(answerToHttp2Upgrade(fromTheStart.getLocalPort()).startsWith("HTTP/1.1 101"));
 
             String upgradeProtocolId = connectorId + "/upgradeProtocol/0";
 
@@ -260,6 +334,7 @@ public class TestManager2ConfigCluster extends Manager2ConfigTestBase {
             request(client, "DELETE", MANAGER2 + "/api/config/child", token,
                     "{\"id\":\"" + upgradeProtocolId + "\",\"confirm\":\"h2\"}", 200);
             Assert.assertTrue(client.getResponseBody().contains("\"ok\":true"));
+            Assert.assertTrue(client.getResponseBody(), client.getResponseBody().contains("Tomcat is started again"));
             connectorNode = findChildById(fetchTree(client), connectorId);
             Assert.assertNull("Expected the upgrade protocol to be gone",
                     findChild(connectorNode, "upgradeProtocol", "h2"));

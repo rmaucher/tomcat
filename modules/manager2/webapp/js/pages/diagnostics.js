@@ -16,7 +16,7 @@
  */
 
 import { api } from '../api.js';
-import { el, clear, toast, confirm } from '../ui.js';
+import { el, clear, toast, confirm, busy, tabList } from '../ui.js';
 import { t } from '../i18n.js';
 
 export async function diagnostics(container) {
@@ -42,10 +42,13 @@ export async function diagnostics(container) {
   const paneNodes = panes.querySelectorAll('.pane');
   const loaders = [loadSsl, loadLeaks, loadResources, loadJvm];
   let loaded = [false, false, false, false];
+  const markTab = tabList(tabs, Array.from(paneNodes));
+  markTab(0);
 
   function switchTab(index) {
     tabButtons.forEach((tab, i) => tab.classList.toggle('active', i === index));
     paneNodes.forEach((p, i) => { p.style.display = i === index ? '' : 'none'; });
+    markTab(index);
     if (!loaded[index]) {
       loaded[index] = true;
       loaders[index]();
@@ -57,8 +60,11 @@ export async function diagnostics(container) {
   async function loadSsl() {
     const pane = paneNodes[0];
     const reloadRow = el('div', { class: 'row-actions', style: 'margin-bottom:14px;' },
+        // The hint in the field is all that says what it is for, and a hint is gone once something is typed: it
+        // is the name of the field for a screen reader as well.
         el('input', {
           type: 'text', placeholder: t('manager2.ui.diagnostics.tlsHostPlaceholder'), class: 'tls-host', id: 'tls-host',
+          'aria-label': t('manager2.ui.diagnostics.tlsHostPlaceholder'),
         }),
         el('button', {
           type: 'button', class: 'btn btn-sm',
@@ -87,13 +93,18 @@ export async function diagnostics(container) {
         el('button', { type: 'button', class: 'tab active' }, t('manager2.ui.diagnostics.cipherSuites')),
         el('button', { type: 'button', class: 'tab' }, t('manager2.ui.diagnostics.certificates')),
         el('button', { type: 'button', class: 'tab' }, t('manager2.ui.diagnostics.trustedCertificates')));
-    list.append(subTabs, el('div', { id: 'ssl-content' }));
+    const sslContent = el('div', { id: 'ssl-content' });
+    list.append(subTabs, sslContent);
 
     let current = 'ciphers';
     const subButtons = subTabs.querySelectorAll('.tab');
     const urls = { ciphers: '/api/ssl/ciphers', certs: '/api/ssl/certs', trusted: '/api/ssl/trusted' };
+    // The three tabs show what they load in one area.
+    const markSubTab = tabList(subTabs, [sslContent, sslContent, sslContent]);
+    markSubTab(0);
     subButtons.forEach((btn, i) => btn.addEventListener('click', () => {
       subButtons.forEach((b, j) => b.classList.toggle('active', i === j));
+      markSubTab(i);
       current = Object.keys(urls)[i];
       loadCurrent();
     }));
@@ -136,13 +147,11 @@ export async function diagnostics(container) {
         el('div', { class: 'row-actions' },
             el('button', {
               type: 'button', class: 'btn',
-              onclick: async (e) => {
-                const btn = e.currentTarget;
-                btn.disabled = true;
+              onclick: (e) => busy(e.currentTarget, async () => {
                 clear(holder);
                 holder.append(document.createTextNode(t('manager2.ui.diagnostics.leaksChecking')));
                 try {
-                  const data = await api('GET', '/api/leaks');
+                  const data = await api('POST', '/api/leaks');
                   clear(holder);
                   if (!data.leaks || data.leaks.length === 0) {
                     holder.append(el('div', { class: 'empty' }, t('manager2.ui.diagnostics.leaksNone')));
@@ -152,10 +161,8 @@ export async function diagnostics(container) {
                 } catch (err) {
                   clear(holder);
                   holder.append(el('div', { class: 'empty' }, err.message));
-                } finally {
-                  btn.disabled = false;
                 }
-              },
+              }),
             }, t('manager2.ui.diagnostics.leaksCheck'))),
         holder));
   }
@@ -165,7 +172,7 @@ export async function diagnostics(container) {
     const pane = paneNodes[2];
     pane.append(el('div', { class: 'card' },
         el('div', { class: 'row-actions', style: 'margin-bottom:14px;' },
-            el('select', { id: 'res-type', class: 'res-type' },
+            el('select', { id: 'res-type', class: 'res-type', 'aria-label': t('manager2.ui.diagnostics.resourceType') },
                 el('option', { value: '' }, t('manager2.ui.diagnostics.allTypes')),
                 el('option', { value: 'env/java:comp/env' }, 'env/java:comp/env'),
                 el('option', { value: 'env/ejb' }, 'env/ejb'),
@@ -197,7 +204,8 @@ export async function diagnostics(container) {
           el('table', { class: 'data' },
               el('thead', {}, el('tr', {}, el('th', {}, t('manager2.ui.col.name')), el('th', {}, t('manager2.ui.diagnostics.colClass')))),
               el('tbody', {}, lines.map((line) => {
-                const idx = line.indexOf(':');
+                // A line is "name:class". The name can have colons of its own, the name of a class cannot.
+                const idx = line.lastIndexOf(':');
                 const name = idx >= 0 ? line.substring(0, idx).trim() : line;
                 const cls = idx >= 0 ? line.substring(idx + 1).trim() : '';
                 return el('tr', {},
@@ -241,18 +249,17 @@ export async function diagnostics(container) {
       }
       clear(body);
       body.append(el('div', { class: 'spinner' }));
-      btn.disabled = true;
-      try {
-        const data = await api('GET', url);
-        const text = which === 'info' ? data.info : data.dump;
-        clear(body);
-        body.append(el('pre', { class: 'block' }, text || t('manager2.ui.common.empty')));
-      } catch (err) {
-        clear(body);
-        body.append(el('div', { class: 'empty' }, err.message));
-      } finally {
-        btn.disabled = false;
-      }
+      await busy(btn, async () => {
+        try {
+          const data = await api('GET', url);
+          const text = which === 'info' ? data.info : data.dump;
+          clear(body);
+          body.append(el('pre', { class: 'block' }, text || t('manager2.ui.common.empty')));
+        } catch (err) {
+          clear(body);
+          body.append(el('div', { class: 'empty' }, err.message));
+        }
+      });
     }
   }
 

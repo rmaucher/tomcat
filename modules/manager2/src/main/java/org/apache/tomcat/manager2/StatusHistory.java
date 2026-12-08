@@ -19,9 +19,14 @@ package org.apache.tomcat.manager2;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Callable;
+
+import org.apache.tomcat.util.ExceptionUtils;
 
 
 /**
@@ -86,6 +91,28 @@ public final class StatusHistory {
 
 
     /**
+     * One collection: take a snapshot and record it. Whatever goes wrong on the way stays here, an {@code Error} as
+     * much as an exception: the collection is a task that is run again and again, and one run that ends with
+     * anything thrown is the last one. The samples then stop, and what was collected until then is served as if it
+     * were the present.
+     *
+     * @param snapshot gives the snapshot to record
+     *
+     * @return what went wrong, to be logged, or {@code null} when the sample was recorded
+     */
+    Throwable collect(Callable<Map<String, Object>> snapshot) {
+        try {
+            record(snapshot.call());
+            return null;
+        } catch (Throwable t) {
+            // What no program can go on after is handed on
+            ExceptionUtils.handleThrowable(t);
+            return t;
+        }
+    }
+
+
+    /**
      * Record a new sample from the given snapshot (the result of {@link StatusSnapshot#snapshot}). This method is
      * called by the scheduled collection task and must not be called concurrently with itself.
      *
@@ -104,8 +131,12 @@ public final class StatusHistory {
             heapMax = asLong(memory.get("max"));
         }
 
+        // The threads of the connectors, as far as they can be counted: a pool that several connectors share is
+        // counted once, and a connector that cannot give a figure (virtual threads, a stopped connector) adds none.
         long threadsBusy = 0;
         long threadsMax = 0;
+        boolean threadsCounted = false;
+        Set<Object> pools = new HashSet<>();
         long count = 0;
         long errors = 0;
         long bytesSent = 0;
@@ -116,9 +147,11 @@ public final class StatusHistory {
                 if (connector == null) {
                     continue;
                 }
-                if (connector.get("threads") instanceof Map<?, ?> threads) {
+                if (connector.get("threads") instanceof Map<?, ?> threads &&
+                        (threads.get("pool") == null || pools.add(threads.get("pool")))) {
                     threadsMax += asLong(threads.get("max"));
                     threadsBusy += asLong(threads.get("busy"));
+                    threadsCounted = threadsCounted || threads.get("busy") != null;
                 }
                 if (connector.get("requests") instanceof Map<?, ?> requests) {
                     count += asLong(requests.get("count"));
@@ -145,9 +178,18 @@ public final class StatusHistory {
         Double eps = null;
         Double bpsSent = null;
         Double bpsRecv = null;
+        // A rate is what happened between two samples over the time between them, and that time has to be about
+        // what the collection takes. Two samples a millisecond or two apart (the collection catching up after the
+        // JVM stood still) put what happened in between over almost no time: twenty requests were ten thousand a
+        // second, one point that flattened a chart for as long as it was in the window. Such a sample gets no rate,
+        // and the one after it is measured from the last regular one, so that nothing is left out. Samples that
+        // are much further apart than the collection period are not next to each other, and give no rate either.
+        boolean tooClose = false;
         if (previousTs > 0) {
             double dt = (ts - previousTs) / 1000.0;
-            if (dt > 0 && dt < 30) {
+            double tick = tickMs / 1000.0;
+            tooClose = dt < tick / 4;
+            if (!tooClose && dt <= Math.max(30, 3 * tick)) {
                 rps = Math.max(0, (count - previousCount) / dt);
                 eps = Math.max(0, (errors - previousErrors) / dt);
                 bpsSent = Math.max(0, (bytesSent - previousBytesSent) / dt);
@@ -160,8 +202,8 @@ public final class StatusHistory {
         json.put("heapUsed", Long.valueOf(heapUsed));
         json.put("heapCommitted", Long.valueOf(heapCommitted));
         json.put("heapMax", Long.valueOf(heapMax));
-        json.put("threadsBusy", Long.valueOf(threadsBusy));
-        json.put("threadsMax", Long.valueOf(threadsMax));
+        json.put("threadsBusy", threadsCounted ? Long.valueOf(threadsBusy) : null);
+        json.put("threadsMax", threadsCounted ? Long.valueOf(threadsMax) : null);
         json.put("sessions", Long.valueOf(sessions));
         json.put("rps", rps);
         json.put("eps", eps);
@@ -174,11 +216,13 @@ public final class StatusHistory {
             samples.removeFirst();
         }
 
-        previousTs = ts;
-        previousCount = count;
-        previousErrors = errors;
-        previousBytesSent = bytesSent;
-        previousBytesReceived = bytesReceived;
+        if (!tooClose) {
+            previousTs = ts;
+            previousCount = count;
+            previousErrors = errors;
+            previousBytesSent = bytesSent;
+            previousBytesReceived = bytesReceived;
+        }
         latestApps = apps;
     }
 
@@ -189,13 +233,29 @@ public final class StatusHistory {
      *
      * @return the payload
      */
-    public synchronized Map<String, Object> payload() {
+    public Map<String, Object> payload() {
+        return payload(0);
+    }
+
+
+    /**
+     * The history for a client that has part of it: the samples that are newer than the last one it has. A page that
+     * is open asks every collection period, and was sent the whole window every time (some sixty kilobytes every two
+     * seconds, to show one sample more).
+     *
+     * @param since the time of the last sample that the client has, or 0 for all samples of the window
+     *
+     * @return the settings of the history, the samples and the applications
+     */
+    public synchronized Map<String, Object> payload(long since) {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("windowMs", Long.valueOf(windowMs));
         result.put("tickMs", Long.valueOf(tickMs));
-        List<Map<String, Object>> json = new ArrayList<>(samples.size());
+        List<Map<String, Object>> json = new ArrayList<>();
         for (Sample sample : samples) {
-            json.add(sample.json);
+            if (sample.ts > since) {
+                json.add(sample.json);
+            }
         }
         result.put("samples", json);
         result.put("apps", latestApps);

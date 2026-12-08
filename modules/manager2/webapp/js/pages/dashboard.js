@@ -17,7 +17,8 @@
 
 import { BASE, get } from '../api.js';
 import { t } from '../i18n.js';
-import { el, clear, formatBytes, formatRate, formatDuration, stateBadge } from '../ui.js';
+import { el, clear, formatBytes, formatRate, formatDuration, stateBadge, appSegment, appLabel,
+    orDash } from '../ui.js';
 import { LineChart, palette } from '../charts.js';
 
 // Fallback poll period if the server does not (yet) report one.
@@ -30,7 +31,23 @@ function chartCard(title, extra) {
   return el('div', { class: 'card chart-card' + (extra ? ' ' + extra : '') },
       el('div', { class: 'card-title-row' },
           el('h3', {}, el('span', { class: 'live-dot' }), title)),
-      el('canvas'));
+      // A picture for a screen reader, named after the chart until there is something to say about it (see
+      // describe): it was nothing at all, and the charts were not there for who cannot see them.
+      el('canvas', { role: 'img', 'aria-label': title }));
+}
+
+/**
+ * Say in words what a chart shows: for every series its newest, its lowest and its highest value in the window.
+ * The text is the name of the picture for a screen reader; it is not read out when it changes.
+ */
+function describe(canvas, title, chart, names, windowMs) {
+  const series = chart.summary()
+      .map((s, i) => (s ? t('manager2.ui.dashboard.chart.altSeries', names[i], chart.formatValue(s.last),
+          chart.formatValue(s.min), chart.formatValue(s.max)) : null))
+      .filter(Boolean);
+  canvas.setAttribute('aria-label', series.length > 0
+      ? t('manager2.ui.dashboard.chart.alt', title, formatDuration(windowMs), series.join('; '))
+      : title);
 }
 
 export async function dashboard(container) {
@@ -127,10 +144,12 @@ export async function dashboard(container) {
 
   // ---------------- Rendering ----------------
   // The charts are driven by the history the server collects in the
-  // background (one sample per tick, keeping the configured window). Each
-  // poll therefore renders the full window; nothing is accumulated in the
-  // browser, so the charts always show the last windowMs of server activity
-  // no matter when the page was opened.
+  // background (one sample per tick, keeping the configured window), so they
+  // show the last windowMs of server activity no matter when the page was
+  // opened. The page asks for the whole window once and then for the samples
+  // that are new (see tick): it used to be sent the whole window every time.
+  // The list of applications as it was drawn last (see render).
+  let appsShown = null;
   let subtitleSet = false;
 
   function render(data) {
@@ -144,7 +163,7 @@ export async function dashboard(container) {
     if (sample) {
       kpiRefs.heap.value.textContent = formatBytes(sample.heapUsed);
       kpiRefs.heap.sub.textContent = t('manager2.ui.dashboard.of', formatBytes(sample.heapMax));
-      kpiRefs.threads.value.textContent = sample.threadsBusy + ' / ' + sample.threadsMax;
+      kpiRefs.threads.value.textContent = orDash(sample.threadsBusy) + ' / ' + orDash(sample.threadsMax);
       kpiRefs.sessions.value.textContent = String(sample.sessions);
       // The rates are computed by the server; the first sample has no
       // baseline yet, so the rates are null there (rendered as '-').
@@ -160,11 +179,28 @@ export async function dashboard(container) {
     threadsChart.setData(data.samples.map((s) => [s.ts, [s.threadsBusy]]));
     rateChart.setData(data.samples.map((s) => [s.ts, [s.rps, s.eps]]));
     bytesChart.setData(data.samples.map((s) => [s.ts, [s.bpsSent, s.bpsRecv]]));
+    describe(heapCanvas, t('manager2.ui.dashboard.chart.heap'), heapChart,
+        [t('manager2.ui.dashboard.legend.used'), t('manager2.ui.dashboard.legend.committed')], data.windowMs);
+    describe(threadsCanvas, t('manager2.ui.dashboard.chart.threads'), threadsChart,
+        [t('manager2.ui.dashboard.kpi.busyThreads')], data.windowMs);
+    describe(rateCanvas, t('manager2.ui.dashboard.chart.requestRate'), rateChart,
+        [t('manager2.ui.dashboard.legend.requestsPerSecond'), t('manager2.ui.dashboard.legend.errorsPerSecond')],
+        data.windowMs);
+    describe(bytesCanvas, t('manager2.ui.dashboard.chart.network'), bytesChart,
+        [t('manager2.ui.dashboard.legend.sentPerSecond'), t('manager2.ui.dashboard.legend.receivedPerSecond')],
+        data.windowMs);
 
-    // Applications table
-    clear(appsTableWrap);
+    // Applications table. Its links are what the keyboard reaches on this page, and a table that is replaced at
+    // every refresh takes the focus away from them every two seconds. It is drawn again only when it has changed,
+    // and then the link that had the focus gets it back.
     const apps = data.apps || [];
-    const seg = (a) => encodeURIComponent(a.path === '' ? 'root' : a.path.replace(/^\//, ''));
+    const answer = JSON.stringify(apps);
+    if (answer === appsShown) return;
+    appsShown = answer;
+    const focused = appsTableWrap.contains(document.activeElement)
+        ? document.activeElement.getAttribute('href') : null;
+    clear(appsTableWrap);
+    const seg = (a) => appSegment(a.path, a.version);
     const rows = apps.map((a) => el('tr', {},
         el('td', {},
             el('a', {
@@ -174,7 +210,7 @@ export async function dashboard(container) {
                 window.history.pushState({}, '', BASE + '/apps/' + a.host + '/' + seg(a));
                 window.dispatchEvent(new PopStateEvent('popstate'));
               },
-            }, a.path === '' ? '/' : a.path)),
+            }, appLabel(a.path, a.version))),
         el('td', {}, stateBadge(a.state)),
         el('td', { class: 'num' }, String(a.activeSessions))));
     appsTableWrap.append(el('table', { class: 'data' },
@@ -183,12 +219,18 @@ export async function dashboard(container) {
             el('th', {}, t('manager2.ui.col.state')),
             el('th', {}, t('manager2.ui.col.sessions')))),
         el('tbody', {}, rows.length > 0 ? rows
-            : el('tr', {}, el('td', { colspan: '3', class: 'empty' }, 'No applications deployed')))));
+            : el('tr', {}, el('td', { colspan: '3', class: 'empty' }, t('manager2.ui.apps.noApps'))))));
+    if (focused) {
+      const again = Array.from(appsTableWrap.querySelectorAll('a')).find((a) => a.getAttribute('href') === focused);
+      if (again) again.focus();
+    }
   }
 
   // ---------------- Polling ----------------
   let stopped = false;
   let timer = 0;
+  // The samples of the window, as the server has sent them so far
+  let samples = [];
 
   function schedule(delay) {
     if (stopped) return;
@@ -203,14 +245,21 @@ export async function dashboard(container) {
       return;
     }
     let data;
+    const since = samples.length > 0 ? samples[samples.length - 1].ts : 0;
     try {
-      data = await get('/api/status/history');
+      data = await get('/api/status/history' + (since > 0 ? '?since=' + since : ''));
     } catch (err) {
       schedule(FALLBACK_TICK_MS); // transient; next tick retries
       return;
     }
     if (stopped) return;
-    render(data);
+    // What the page has, plus what is new, as far as it is still in the window
+    samples = samples.concat(data.samples.filter((s) => s.ts > since));
+    if (samples.length > 0) {
+      const from = samples[samples.length - 1].ts - data.windowMs;
+      samples = samples.filter((s) => s.ts >= from);
+    }
+    render({ ...data, samples });
     schedule(data.tickMs);
   }
 

@@ -24,6 +24,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.apache.tomcat.util.json.JSONParser;
+import org.apache.tomcat.util.json.TokenMgrError;
 
 
 /**
@@ -77,11 +78,18 @@ public final class LogParser {
          *
          * @param line the line to parse
          *
-         * @return the parsed record (field names as keys) or {@code null} if the line does not match the pattern
+         * @return the parsed record (field names as keys) or {@code null} if the line does not match the pattern, or
+         *             would take too long to match (see {@link BoundedLine})
          */
         public Map<String, Object> parse(String line) {
-            Matcher m = regex.matcher(line);
-            if (!m.matches()) {
+            Matcher m = regex.matcher(new BoundedLine(line));
+            try {
+                if (!m.matches()) {
+                    return null;
+                }
+            } catch (BoundedLine.GivenUp | StackOverflowError e) {
+                // Too many ways to read the line, or (for a value with thousands of escaped characters) too deep
+                // for the matcher: not a line that is read.
                 return null;
             }
             Map<String, Object> record = new LinkedHashMap<>();
@@ -99,11 +107,129 @@ public final class LogParser {
 
 
     /**
+     * A line of the access log as the matcher of an {@link AccessParser} reads it: with a limit on how often the line
+     * may be read.
+     * <p>
+     * The pattern of the access log becomes one regular expression. Where two values without quotes stand next to each
+     * other (two request headers, the path and the query string), a line can be split between them in many ways, and
+     * for a line that does not match in the end the matcher tries them all. That takes ten seconds for a line of three
+     * kilobytes and more than a minute for one of seven. Anyone who sends a request writes such a line (a quote in a
+     * header is enough to make it not match), and every line of the file is parsed for every request of the page.
+     * <p>
+     * A line that matches, or does not, without that search is read a few times per character. The matcher gets many
+     * times that, and a line that needs more is given up: it is treated like a line that does not match.
+     */
+    private static final class BoundedLine implements CharSequence {
+
+        private static final long READS = 20000;
+        private static final long READS_PER_CHARACTER = 64;
+
+        private final String line;
+        private long left;
+
+        BoundedLine(String line) {
+            this.line = line;
+            this.left = READS + READS_PER_CHARACTER * line.length();
+        }
+
+        @Override
+        public char charAt(int index) {
+            if (--left < 0) {
+                throw GivenUp.INSTANCE;
+            }
+            return line.charAt(index);
+        }
+
+        @Override
+        public int length() {
+            return line.length();
+        }
+
+        @Override
+        public CharSequence subSequence(int start, int end) {
+            return line.subSequence(start, end);
+        }
+
+        @Override
+        public String toString() {
+            return line;
+        }
+
+
+        /**
+         * Thrown through the matcher to end a match that takes too long. It carries nothing and is thrown often, so
+         * one instance without a stack trace serves.
+         */
+        private static final class GivenUp extends RuntimeException {
+
+            private static final long serialVersionUID = 1L;
+
+            private static final GivenUp INSTANCE = new GivenUp();
+
+            private GivenUp() {
+                super(null, null, false, false);
+            }
+        }
+    }
+
+
+    /**
+     * How a record of the JULI one line log formatter begins: {@code dd-MMM-yyyy HH:mm:ss.SSS}, a space.
+     */
+    private static final String TIMESTAMP = "\\d{2}-[A-Za-z]{3}-\\d{4} \\d{2}:\\d{2}:\\d{2}\\.\\d{3}";
+
+    private static final Pattern RECORD_START = Pattern.compile("^" + TIMESTAMP + " ");
+
+    /**
      * The single line format of the JULI one line log formatter:
      * {@code dd-MMM-yyyy HH:mm:ss.SSS LEVEL [thread] source.message}
+     * <p>
+     * The level is everything up to the first bracket: the formatter writes the name of the level in the language of
+     * the JVM, and some of those names are two words ("AM FEINSTEN" for FINEST in German). The name of the thread
+     * ends at the first closing bracket that is followed by a space, a source and another space: thread names have
+     * brackets of their own ("Tomcat JDBC Pool Cleaner[1:2]", which is the thread that reports abandoned
+     * connections). Read as one word and as "anything but a bracket", such a line was no record: it was joined to
+     * the record before it, and vanished from the table, from the counts and from the filter by level.
      */
-    private static final Pattern TEXT_LOG_LINE = Pattern.compile(
-            "^(\\d{2}-[A-Za-z]{3}-\\d{4} \\d{2}:\\d{2}:\\d{2}\\.\\d{3}) (\\S+)" + " \\[([^\\]]*)\\] (\\S+) (.*)$");
+    private static final Pattern TEXT_LOG_LINE =
+            Pattern.compile("^(" + TIMESTAMP + ") ([^\\[]*[^\\[ ]) \\[(.*?)\\] (\\S+) (.*)$");
+
+
+    /**
+     * Parse one line of a log file whose first line is of the given format. A file can change its format on the way
+     * (the formatter was changed while the server ran, which the logging configuration of this application invites),
+     * so a line that is not of that format is tried as the other one.
+     *
+     * @param line the line to parse
+     * @param json whether the file starts as a JSON log
+     *
+     * @return the record, or {@code null} if the line is not a record of either format
+     */
+    public static Map<String, Object> parseLogLine(String line, boolean json) {
+        Map<String, Object> record = json ? parseJsonLogLine(line) : parseTextLogLine(line);
+        if (record == null) {
+            record = json ? parseTextLogLine(line) : parseJsonLogLine(line);
+            // Any JSON object on a line of its own is read as a record. In a text log it only is one when it has
+            // what the formatter writes: an application may print JSON of its own.
+            if (record != null && !json && (record.get("time") == null || record.get("level") == null)) {
+                record = null;
+            }
+        }
+        return record;
+    }
+
+
+    /**
+     * Whether the line begins the way a record of the one line formatter begins. A line that does and is not read as
+     * a record is no continuation of the record before it.
+     *
+     * @param line the line
+     *
+     * @return {@code true} if the line begins with a time stamp
+     */
+    public static boolean startsLikeARecord(String line) {
+        return RECORD_START.matcher(line).lookingAt();
+    }
 
 
     /**
@@ -171,8 +297,29 @@ public final class LogParser {
                 record.put("throwable", thrown);
             }
             return record;
-        } catch (Exception e) {
+        } catch (Exception | TokenMgrError e) {
+            // A line that begins like JSON and is not: the reader of JSON refuses part of what it cannot read with an
+            // Error, which ended the whole request where one line was to be passed over.
             return null;
+        }
+    }
+
+
+    /**
+     * Whether a line is a JSON object, which is how a JSON log writes a record.
+     *
+     * @param line a line of a log file
+     *
+     * @return {@code true} when the line can be read as a JSON object
+     */
+    public static boolean isJsonObject(String line) {
+        if (line.isEmpty() || line.charAt(0) != '{') {
+            return false;
+        }
+        try {
+            return new JSONParser(line).parseObject() != null;
+        } catch (Exception | TokenMgrError e) {
+            return false;
         }
     }
 
@@ -194,14 +341,17 @@ public final class LogParser {
             if (!(parsed instanceof Map<?, ?> obj)) {
                 return null;
             }
-            Map<String, Object> record = new LinkedHashMap<>();
+            Map<String, Object> read = new LinkedHashMap<>();
             for (Map.Entry<?, ?> entry : obj.entrySet()) {
-                record.put(String.valueOf(entry.getKey()), entry.getValue());
+                read.put(String.valueOf(entry.getKey()), entry.getValue());
             }
-            AccessLogSupport.normalize(record);
+            Map<String, Object> record = AccessLogSupport.flatten(read);
+            AccessLogSupport.normalize(record, false);
             AccessLogSupport.deriveFromRequest(record);
             return record;
-        } catch (Exception e) {
+        } catch (Exception | TokenMgrError e) {
+            // A line that begins like JSON and is not: the reader of JSON refuses part of what it cannot read with an
+            // Error, which ended the whole request where one line was to be passed over.
             return null;
         }
     }
@@ -263,7 +413,7 @@ public final class LogParser {
                     throw new IllegalArgumentException(
                             Strings.sm().getString("manager2.accessPatternUnsupported", "%{" + key + "}%" + directive));
                 }
-                regex.append("([^\\\"]*)");
+                regex.append(AccessLogSupport.ESCAPED);
                 groupFields.add(field);
                 i = close + 1;
                 continue;

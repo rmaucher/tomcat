@@ -15,26 +15,16 @@
  *  limitations under the License.
  */
 
-import { BASE, api, getCsrfToken, setCsrfToken } from '../api.js';
-import { el, clear, table, stateBadge, toast, modal, confirm, drawer, actionMenu,
-    formatTimestamp, formatDuration } from '../ui.js';
+import { BASE, api, getCsrfToken, setCsrfToken, isPage, signedOut } from '../api.js';
+import { el, clear, table, stateBadge, toast, modal, confirm, drawer, actionMenu, focusPlace, focusAgain, tabList,
+    formatTimestamp, formatSeconds, formatMs, appSegment, appOf, appLabel } from '../ui.js';
 import { t } from '../i18n.js';
 
-/**
- * The segment used in URLs to refer to a context path.
- * "" (ROOT) becomes "root"; "/docs" becomes "docs".
- */
-function toSegment(contextPath) {
-  return contextPath === '' ? 'root' : encodeURIComponent(contextPath.replace(/^\//, '').replace(/\/$/, ''));
-}
+// How often the list of applications is asked for again.
+const LIST_REFRESH_MS = 10000;
 
-function fromSegment(segment) {
-  const s = decodeURIComponent(segment);
-  return s === 'root' ? '' : '/' + s;
-}
-
-function appUrl(host, contextPath) {
-  return '/apps/' + host + '/' + toSegment(contextPath);
+function appUrl(host, contextPath, version) {
+  return '/apps/' + host + '/' + appSegment(contextPath, version);
 }
 
 // ============================ Apps list ================================
@@ -52,24 +42,38 @@ export async function apps(container) {
   const wrap = el('div', { class: 'card' });
   view.append(wrap);
 
+  // The list as it was shown last. It is asked for again every ten seconds, and drawn again only when it has
+  // changed: an application that was stopped or deployed somewhere else shows up without a reload of the page,
+  // and a list that has not changed is left alone, with whatever is open on it.
+  let shown = null;
+
   async function load() {
     let data;
     try {
       data = await api('GET', '/api/apps');
     } catch (err) {
-      wrap.append(el('div', { class: 'empty' }, err.message));
+      if (shown === null) {
+        wrap.append(el('div', { class: 'empty' }, err.message));
+      }
       return;
     }
+    const answer = JSON.stringify(data.apps);
+    if (answer === shown) {
+      return;
+    }
+    shown = answer;
+    // The list is drawn again when it has changed: the keyboard stays on the row and the button it was on.
+    const place = focusPlace(wrap);
     clear(wrap);
     wrap.append(table({
       columns: [
         {
           key: 'path', label: t('manager2.ui.col.path'),
           render: (a) => el('a', {
-            href: BASE + appUrl(a.host, a.path),
+            href: BASE + appUrl(a.host, a.path, a.version),
             onclick: (e) => {
               e.preventDefault();
-              window.history.pushState({}, '', BASE + appUrl(a.host, a.path));
+              window.history.pushState({}, '', BASE + appUrl(a.host, a.path, a.version));
               window.dispatchEvent(new PopStateEvent('popstate'));
             },
           }, a.path === '' ? '/' : a.path),
@@ -86,9 +90,13 @@ export async function apps(container) {
           key: 'actions', label: t('manager2.ui.col.actions'),
           render: (a) => actionMenu([
               a.available
-                  ? { label: t('manager2.ui.common.stop'), onclick: () => lifecycle(a, 'stop') }
+                  ? { label: t('manager2.ui.common.stop'), disabled: a.self, onclick: () => lifecycle(a, 'stop') }
                   : { label: t('manager2.ui.common.start'), class: 'btn-primary', onclick: () => lifecycle(a, 'start') },
-              { label: t('manager2.ui.common.reload'), disabled: !a.available, onclick: () => lifecycle(a, 'reload') },
+              // The manager does not stop or reload itself: the server refuses both, so the page does not offer them.
+              {
+                label: t('manager2.ui.common.reload'), disabled: !a.available || a.self,
+                onclick: () => lifecycle(a, 'reload'),
+              },
               {
                 label: t('manager2.ui.apps.undeploy'), class: 'btn-danger', disabled: a.self,
                 title: a.self ? t('manager2.ui.apps.cannotUndeploySelf') : t('manager2.ui.apps.undeploy'),
@@ -97,17 +105,37 @@ export async function apps(container) {
           ]),
         }],
       rows: data.apps,
+      rowKey: (a) => a.host + ' ' + appLabel(a.path, a.version),
       onRowClick: (a) => {
-        window.history.pushState({}, '', BASE + appUrl(a.host, a.path));
+        window.history.pushState({}, '', BASE + appUrl(a.host, a.path, a.version));
         window.dispatchEvent(new PopStateEvent('popstate'));
       },
       empty: t('manager2.ui.apps.noApps'),
       stackable: true,
     }));
+    focusAgain(wrap, place);
+  }
+
+  let stopped = false;
+  let timer = 0;
+
+  async function tick() {
+    if (stopped) return;
+    // Paused while the tab is hidden.
+    if (!document.hidden) {
+      await load();
+    }
+    if (!stopped) {
+      timer = setTimeout(tick, LIST_REFRESH_MS);
+    }
   }
 
   await load();
-  return null;
+  timer = setTimeout(tick, LIST_REFRESH_MS);
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+  };
 }
 
 async function lifecycle(app, action) {
@@ -115,37 +143,41 @@ async function lifecycle(app, action) {
       ? true
       : await confirm({
         title: action === 'stop' ? t('manager2.ui.apps.stopConfirmTitle') : t('manager2.ui.apps.reloadConfirmTitle'),
-        message: t('manager2.ui.apps.stopOrReloadConfirm', app.path === '' ? '/' : app.path),
+        message: t('manager2.ui.apps.stopOrReloadConfirm', appLabel(app.path, app.version)),
         confirmLabel: action === 'stop' ? t('manager2.ui.common.stop') : t('manager2.ui.common.reload'),
         danger: false,
       });
   if (!ok) return;
   try {
-    const res = await api('POST', '/api/apps/' + toSegment(app.path) + '/' + action +
+    const res = await api('POST', '/api/apps/' + appSegment(app.path, app.version) + '/' + action +
         '?path=' + encodeURIComponent(app.path) + '&version=' + encodeURIComponent(app.version || ''));
     toast(res.message, 'ok');
     window.dispatchEvent(new PopStateEvent('popstate'));
   } catch (err) {
     toast(err.message, 'error');
+    // What failed may have failed because the page was out of date: show the application as it is now.
+    window.dispatchEvent(new PopStateEvent('popstate'));
   }
 }
 
 async function undeploy(app) {
   const ok = await confirm({
     title: t('manager2.ui.apps.undeployConfirmTitle'),
-    message: t('manager2.ui.apps.undeployConfirm', app.path === '' ? '/' : app.path),
+    message: t('manager2.ui.apps.undeployConfirm', appLabel(app.path, app.version)),
     confirmLabel: t('manager2.ui.apps.undeploy'),
     danger: true,
-    requireText: app.path === '' ? '/' : app.path,
+    requireText: appLabel(app.path, app.version),
   });
   if (!ok) return;
   try {
-    const res = await api('DELETE', '/api/apps/' + toSegment(app.path) +
+    const res = await api('DELETE', '/api/apps/' + appSegment(app.path, app.version) +
         '?path=' + encodeURIComponent(app.path) + '&version=' + encodeURIComponent(app.version || ''));
     toast(res.message, 'ok');
     window.dispatchEvent(new PopStateEvent('popstate'));
   } catch (err) {
     toast(err.message, 'error');
+    // What failed may have failed because the page was out of date: show the application as it is now.
+    window.dispatchEvent(new PopStateEvent('popstate'));
   }
 }
 
@@ -155,31 +187,33 @@ function deployModal() {
   let tab = 'upload';
 
   const uploadPane = el('div', {},
+      // Every label is tied to its field (for), and the hint of a field to the field: a screen reader reads both
+      // when the field gets the focus.
       el('div', { class: 'field' },
-          el('label', {}, t('manager2.ui.apps.warFile')),
+          el('label', { for: 'deploy-war' }, t('manager2.ui.apps.warFile')),
           el('input', { type: 'file', accept: '.war', id: 'deploy-war' })),
       el('div', { class: 'form-grid' },
           el('div', { class: 'field' },
-              el('label', {}, t('manager2.ui.apps.contextPathOptional')),
-              el('input', { type: 'text', id: 'deploy-path', placeholder: '/myapp' }),
-              el('span', { class: 'hint' }, t('manager2.ui.apps.contextPathHint'))),
+              el('label', { for: 'deploy-path' }, t('manager2.ui.apps.contextPathOptional')),
+              el('input', { type: 'text', id: 'deploy-path', placeholder: '/myapp', 'aria-describedby': 'deploy-path-hint' }),
+              el('span', { class: 'hint', id: 'deploy-path-hint' }, t('manager2.ui.apps.contextPathHint'))),
           el('div', { class: 'field' },
-              el('label', {}, t('manager2.ui.apps.versionOptional')),
+              el('label', { for: 'deploy-version' }, t('manager2.ui.apps.versionOptional')),
               el('input', { type: 'text', id: 'deploy-version' }))));
 
   const serverPane = el('div', { style: 'display:none' },
       el('div', { class: 'form-grid' },
           el('div', { class: 'field' },
-              el('label', {}, t('manager2.ui.apps.contextPath')),
+              el('label', { for: 'srv-path' }, t('manager2.ui.apps.contextPath')),
               el('input', { type: 'text', id: 'srv-path', placeholder: '/myapp' })),
           el('div', { class: 'field' },
-              el('label', {}, t('manager2.ui.apps.versionOptional')),
+              el('label', { for: 'srv-version' }, t('manager2.ui.apps.versionOptional')),
               el('input', { type: 'text', id: 'srv-version' })),
           el('div', { class: 'field span-2' },
-              el('label', {}, t('manager2.ui.apps.xmlConfigOptional')),
+              el('label', { for: 'srv-config' }, t('manager2.ui.apps.xmlConfigOptional')),
               el('input', { type: 'text', id: 'srv-config', placeholder: 'http://.../context.xml' })),
           el('div', { class: 'field span-2' },
-              el('label', {}, t('manager2.ui.apps.warLocationOptional')),
+              el('label', { for: 'srv-war' }, t('manager2.ui.apps.warLocationOptional')),
               el('input', { type: 'text', id: 'srv-war', placeholder: 'file:///.../myapp.war' })),
           el('div', { class: 'field span-2' },
               el('label', {}, ''),
@@ -191,6 +225,9 @@ function deployModal() {
       el('button', { type: 'button', class: 'tab active', onclick: () => switchTab('upload') }, t('manager2.ui.apps.tabUpload')),
       el('button', { type: 'button', class: 'tab', onclick: () => switchTab('server') }, t('manager2.ui.apps.tabServer')));
 
+  const markTab = tabList(tabs, [uploadPane, serverPane]);
+  markTab(0);
+
   function switchTab(name) {
     tab = name;
     tabs.querySelectorAll('.tab').forEach((tab, i) => {
@@ -198,9 +235,14 @@ function deployModal() {
     });
     uploadPane.style.display = name === 'upload' ? '' : 'none';
     serverPane.style.display = name === 'server' ? '' : 'none';
+    markTab(name === 'upload' ? 0 : 1);
   }
 
-  const progress = el('div', { class: 'progress', style: 'display:none' }, el('div'));
+  // The bar of the upload says how far it is to a screen reader as well.
+  const progress = el('div', {
+    class: 'progress', style: 'display:none', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': '100',
+    'aria-valuenow': '0', 'aria-label': t('manager2.ui.apps.tabUpload'),
+  }, el('div'));
   let busy = false;
 
   const close = modal({
@@ -236,8 +278,10 @@ function deployModal() {
               if (version) fd.append('version', version);
               progress.style.display = '';
               progress.firstChild.style.width = '0%';
+              progress.setAttribute('aria-valuenow', '0');
               message = await uploadWithProgress('/api/apps/upload', fd, (p) => {
                 progress.firstChild.style.width = p + '%';
+                progress.setAttribute('aria-valuenow', String(p));
               });
             } else {
               const body = {};
@@ -288,6 +332,14 @@ function uploadWithProgress(path, formData, onProgress) {
       } catch (e) {
         // not JSON
       }
+      // Nobody is signed in any more. The server says so (401) when it could not keep the upload until after the
+      // login, and for a small file that it could keep it answers with the login page, which was then shown as
+      // the message of a successful upload. Either way the next step is the login, as for any other request.
+      if (xhr.status === 401 || (xhr.status >= 200 && xhr.status < 300
+          && isPage(xhr.getResponseHeader('Content-Type'), xhr.responseText))) {
+        signedOut();
+        return;
+      }
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve(data ? data.message : xhr.responseText);
       } else {
@@ -305,9 +357,11 @@ function uploadWithProgress(path, formData, onProgress) {
 
 export async function appDetail(container, params) {
   const host = params.host;
-  const contextPath = fromSegment(params.path);
-  const seg = toSegment(contextPath);
-  const query = '?path=' + encodeURIComponent(contextPath);
+  // The application of this page: one of several versions of an application has the path of the others, so the
+  // version belongs to the address of the page and goes into every request that the page makes.
+  const { path: contextPath, version } = appOf(params.path);
+  const seg = appSegment(contextPath, version);
+  const query = '?path=' + encodeURIComponent(contextPath) + '&version=' + encodeURIComponent(version);
 
   const view = el('div', {},
       el('div', { class: 'breadcrumb' },
@@ -317,10 +371,10 @@ export async function appDetail(container, params) {
             window.dispatchEvent(new PopStateEvent('popstate'));
           } }, t('manager2.ui.nav.apps')),
           ' / ',
-          document.createTextNode(contextPath === '' ? '/' : contextPath)));
+          document.createTextNode(appLabel(contextPath, version))));
 
   const head = el('div', { class: 'page-head' },
-      el('h1', { id: 'app-title' }, contextPath === '' ? '/' : contextPath),
+      el('h1', { id: 'app-title' }, appLabel(contextPath, version)),
       el('span', { id: 'app-state' }));
   view.append(head);
 
@@ -338,10 +392,13 @@ export async function appDetail(container, params) {
   const tabButtons = tabs.querySelectorAll('.tab');
   const paneNodes = panes.querySelectorAll('.pane');
   let loaded = [false, false, false];
+  const markTab = tabList(tabs, Array.from(paneNodes));
+  markTab(0);
 
   function switchTab(index) {
     tabButtons.forEach((tab, i) => tab.classList.toggle('active', i === index));
     paneNodes.forEach((p, i) => { p.style.display = i === index ? '' : 'none'; });
+    markTab(index);
     if (!loaded[index]) {
       loaded[index] = true;
       if (index === 0) loadOverview();
@@ -363,7 +420,7 @@ export async function appDetail(container, params) {
       pane.append(el('div', { class: 'empty' }, err.message));
       return;
     }
-    const app = data.apps.find((a) => a.host === host && a.path === contextPath);
+    const app = data.apps.find((a) => a.host === host && a.path === contextPath && (a.version || '') === version);
     if (!app) {
       pane.append(el('div', { class: 'empty' }, t('manager2.ui.apps.notFound')));
       return;
@@ -411,11 +468,16 @@ export async function appDetail(container, params) {
   // ---------------- Sessions ----------------
   async function loadSessions() {
     const pane = paneNodes[1];
+    // The tab is drawn again after sessions were ended: the keyboard stays where it was, and goes to the row that
+    // takes the place of a session that is gone.
+    const place = focusPlace(pane);
     clear(pane);
 
     const controls = el('div', { class: 'row-actions', style: 'margin-bottom:12px;' },
+        // The hint in the field is all that says what it is for: it is its name for a screen reader as well.
         el('input', {
-          type: 'number', id: 'expire-idle', min: '0', placeholder: t('manager2.ui.apps.idleSecondsPlaceholder'),
+          type: 'number', id: 'expire-idle', min: '0', placeholder: t('manager2.ui.apps.idleMinutesPlaceholder'),
+          'aria-label': t('manager2.ui.apps.idleMinutesPlaceholder'),
           class: 'expire-idle-input',
         }),
         el('button', {
@@ -463,9 +525,8 @@ export async function appDetail(container, params) {
         }, t('manager2.ui.apps.invalidateSelected')));
     pane.append(controls, el('div', { id: 'sessions-table' }));
 
-    let sort = 'lastAccessedTime';
-    let asc = false;
-    await loadSessionTable(sort, asc);
+    await loadSessionTable('lastAccessedTime', false);
+    focusAgain(pane, place);
   }
 
   async function loadSessionTable(sortKey, sortAsc) {
@@ -482,6 +543,8 @@ export async function appDetail(container, params) {
       holder.append(el('div', { class: 'empty' }, err.message));
       return;
     }
+    // The table is drawn again, by a click on a header for example: the keyboard stays on the header it was on.
+    const place = focusPlace(holder);
     clear(holder);
     holder.append(table({
       columns: [
@@ -489,11 +552,14 @@ export async function appDetail(container, params) {
           key: 'check', label: '',
           render: (s) => el('input', {
             type: 'checkbox', class: 'session-check', 'data-id': s.id,
+            'aria-label': t('manager2.ui.apps.selectSession', s.id),
             style: 'accent-color:var(--accent);',
           }),
         },
         {
           key: 'id', label: t('manager2.ui.apps.colId'), sortable: true,
+          // The way of the keyboard to the details of the session, which a click on the row opens
+          rowAction: 'dialog',
           render: (s) => el('code', {}, s.id),
         },
         {
@@ -520,19 +586,15 @@ export async function appDetail(container, params) {
         rows: data.sessions,
         sortKey: data.sort || sortKey,
         sortAsc: data.order === 'ASC',
-        onSort: (key) => {
-          if (sortKey === key) {
-            asc = !asc;
-          } else {
-            sortKey = key;
-            asc = true;
-          }
-          loadSessionTable(sortKey, asc);
-        },
+        // The same column again turns the order around, another column starts ascending. The order in use is
+        // the one this table was loaded with.
+        onSort: (key) => loadSessionTable(key, sortKey === key ? !sortAsc : true),
         onRowClick: (s) => sessionDrawer(s),
+        rowKey: (s) => s.id,
         empty: t('manager2.ui.apps.noSessions'),
         stackable: true,
       }));
+    focusAgain(holder, place);
   }
 
   function sessionDrawer(session) {
@@ -602,9 +664,11 @@ export async function appDetail(container, params) {
                               });
                               if (!ok) return;
                               try {
-                                await api('DELETE', '/api/apps/' + seg + '/sessions/' +
-                                    encodeURIComponent(session.id) + '/attributes/' +
-                                    encodeURIComponent(a.name) + query);
+                                // The session id and the attribute name are free text and are
+                                // sent in the body: as part of the URL path, a name such as ".."
+                                // would turn this into a different request.
+                                await api('POST', '/api/apps/' + seg + '/sessions/attributes/remove' + query,
+                                    { id: session.id, name: a.name });
                                 toast(t('manager2.ui.apps.attributeRemoved'), 'ok');
                                 close();
                                 loadSessions();
@@ -637,10 +701,11 @@ export async function appDetail(container, params) {
     pane.append(el('div', { class: 'grid kpis' },
         kpi(t('manager2.ui.dashboard.kpi.activeSessions'), m.activeSessions != null ? String(m.activeSessions) : '-'),
         kpi(t('manager2.ui.apps.expiredSessions'), m.expiredSessions != null ? String(m.expiredSessions) : '-'),
+        // The session manager reports the two lifetimes in seconds.
         kpi(t('manager2.ui.apps.avgSessionLifetime'), m.sessionAverageAliveTime != null ?
-            formatDuration(m.sessionAverageAliveTime) : '-'),
+            formatSeconds(m.sessionAverageAliveTime) : '-'),
         kpi(t('manager2.ui.apps.maxSessionLife'), m.sessionMaxAliveTime != null ?
-            formatDuration(m.sessionMaxAliveTime) : '-')));
+            formatSeconds(m.sessionMaxAliveTime) : '-')));
 
     if (data.jsp) {
       pane.append(el('div', { class: 'card' },
@@ -666,8 +731,8 @@ export async function appDetail(container, params) {
                     el('td', { class: 'muted', 'data-label': t('manager2.ui.apps.mappings') }, (w.mappings || []).join(', ')),
                     el('td', { class: 'num', 'data-label': t('manager2.ui.col.requests') }, String(w.requestCount)),
                     el('td', { class: 'num', 'data-label': t('manager2.ui.col.errors') }, String(w.errorCount)),
-                    el('td', { class: 'num', 'data-label': t('manager2.ui.monitoring.col.processingTime') }, formatDuration(w.processingTime)),
-                    el('td', { class: 'num', 'data-label': t('manager2.ui.apps.colMaxTime') }, formatDuration(w.maxTime)))))))));
+                    el('td', { class: 'num', 'data-label': t('manager2.ui.monitoring.col.processingTime') }, formatMs(w.processingTime)),
+                    el('td', { class: 'num', 'data-label': t('manager2.ui.apps.colMaxTime') }, formatMs(w.maxTime)))))))));
   }
 
   function kpi(label, value) {

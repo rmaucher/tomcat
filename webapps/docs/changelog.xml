@@ -298,6 +298,13 @@
         increments in the HTTP/2 overhead calculation. (markt)
       </fix>
       <fix>
+        <bug>70366</bug>: When using HTTP/2, determine the content length of a
+        request once the request headers have been received rather than reading
+        the request headers while the container thread may be modifying them.
+        This could cause valid requests to be reset if the headers were modified
+        by a component such as the <code>RemoteIpValve</code>. (abernal)
+      </fix>
+      <fix>
         <bug>70390</bug>: When an HTTP/2 client resets a stream with a
         compressed response, only close that stream. Previously, writing the
         end of the compressed response to the reset stream closed the whole
@@ -313,6 +320,13 @@
         received, ignore the DATA frames the client has already sent rather
         than resetting the stream again for each one, which could result in the
         connection being closed. (abernal)
+      </fix>
+      <fix>
+        When using HTTP/2, do not process request trailer fields as request
+        headers. Previously, the merged <code>cookie</code> request header was
+        added a second time when trailer fields were received, and an allowed
+        <code>cookie</code> trailer field was merged into the request
+        <code>cookie</code> header. (abernal)
       </fix>
     </changelog>
   </subsection>

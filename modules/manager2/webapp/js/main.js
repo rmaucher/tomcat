@@ -18,7 +18,7 @@
 import { BASE, get } from './api.js';
 import { t, loadMessages } from './i18n.js';
 import { register, setNotFound, render, setNavUpdater } from './router.js';
-import { el, clear, icon, svgPath, toast, formatDuration } from './ui.js';
+import { el, clear, icon, svgPath, toast, formatDuration, focusPlace, focusAgain } from './ui.js';
 import { dashboard } from './pages/dashboard.js';
 import { apps, appDetail } from './pages/apps.js';
 import { hosts } from './pages/hosts.js';
@@ -62,11 +62,14 @@ function updateThemeIcon() {
   const theme = currentTheme();
   const dark = theme === 'dark'
       || (theme === 'auto' && window.matchMedia('(prefers-color-scheme: dark)').matches);
-  btn.innerHTML = '';
+  btn.replaceChildren();
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
   svg.setAttribute('width', '18');
   svg.setAttribute('height', '18');
+  // The button has its name; the picture in it is for the eye, and was one more picture without a name on every
+  // page for a screen reader.
+  svg.setAttribute('aria-hidden', 'true');
   const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
   path.setAttribute('d', dark ? svgPath('sun') : svgPath('moon'));
   svg.append(path);
@@ -99,7 +102,7 @@ function buildNav() {
   for (const item of NAV_ITEMS) {
     const label = t(item.labelKey);
     const btn = nav.querySelector('[data-nav="' + item.route + '"]');
-    btn.innerHTML = '';
+    btn.replaceChildren();
     // The per-tab class selects the accent hue of the active state (CSS);
     // the aria-label keeps the accessible name when the visible label is
     // hidden on narrow screens (bottom nav).
@@ -111,7 +114,11 @@ function buildNav() {
     labelNode.textContent = label;
     btn.append(labelNode);
     btn.addEventListener('click', () => {
-      window.history.pushState({}, '', BASE + item.route);
+      // The entry of the page that is shown adds nothing to the history of the browser: it added an entry for
+      // every click, and Back then led to the same page as many times.
+      if (window.location.pathname !== BASE + item.route) {
+        window.history.pushState({}, '', BASE + item.route);
+      }
       render();
     });
   }
@@ -120,34 +127,97 @@ function buildNav() {
 function updateNav(path) {
   document.querySelectorAll('.nav-item').forEach((btn) => {
     const route = btn.dataset.nav;
-    btn.classList.toggle('active', isActive(route, path));
+    const active = isActive(route, path);
+    btn.classList.toggle('active', active);
+    // Said to a screen reader as well: the colour alone says it to the eye only.
+    if (active) {
+      btn.setAttribute('aria-current', 'page');
+    } else {
+      btn.removeAttribute('aria-current');
+    }
   });
 }
 
 // ============================ Routing ==================================
 
+// A page handler works across several requests, and the user can navigate
+// again before it is done: a second click on the same item, two quick clicks
+// on different ones. Each navigation therefore has a number, and a handler
+// that finishes after a later navigation has started is the handler of a page
+// that is no longer shown. What it returns is not kept as the cleanup of the
+// current page (that would lose the cleanup of the page that is shown, or its
+// own, and with it a poller that then never stops); it is run at once.
+let navigation = 0;
+
+// Start a navigation: stop the page that is shown and hand out an empty view.
+// Every navigation gets a view element of its own: a copy of the current one,
+// without its content. A handler of an earlier navigation that is still at
+// work keeps the element it was given, which is no longer part of the page,
+// so whatever it still adds or replaces is not shown.
+function nextView() {
+  navigation++;
+  if (currentCleanup) {
+    currentCleanup();
+    currentCleanup = null;
+  }
+  const previous = document.getElementById('view');
+  const container = previous.cloneNode(false);
+  previous.replaceWith(container);
+  return container;
+}
+
+// The address of the page that is shown.
+let shownPath = null;
+
+// The title of the browser tab says which page is shown, in the form the login page and the error pages have
+// ("Log in \u00b7 Tomcat Manager"): it was "Tomcat Manager" on every page, so that tabs and the history of the
+// browser could not be told apart, and a screen reader, which reads the title first, said the same for all of them.
+// The page is called what its own heading calls it.
+function titlePage(container, fallback) {
+  const heading = container.querySelector('h1');
+  const name = heading && heading.textContent.trim() ? heading.textContent.trim() : fallback;
+  document.title = name
+      ? t('manager2.ui.shell.title', name, t('manager2.ui.brand.name'))
+      : t('manager2.ui.brand.name');
+}
+
 function pageRoute(pattern, handler) {
   register(pattern, async (params, path) => {
-    if (currentCleanup) {
-      currentCleanup();
-      currentCleanup = null;
-    }
-    const container = document.getElementById('view');
-    clear(container);
+    // A page is drawn again after an action on it (an application was stopped, for example). The keyboard keeps
+    // the place it had: put on the page as a whole, as it is after going to another page, it was back at the start
+    // after every action.
+    const place = path === shownPath ? focusPlace(document.getElementById('view')) : null;
+    const container = nextView();
+    shownPath = path;
+    const mine = navigation;
     container.append(el('div', { class: 'spinner', role: 'status', 'aria-label': t('manager2.ui.common.loading') }));
     try {
       clear(container);
       const cleanup = await handler(container, params, path);
+      if (mine !== navigation) {
+        if (typeof cleanup === 'function') {
+          cleanup();
+        }
+        return;
+      }
       if (typeof cleanup === 'function') {
         currentCleanup = cleanup;
       }
     } catch (err) {
+      if (mine !== navigation) {
+        return;
+      }
       clear(container);
       container.append(el('div', { class: 'card' },
           el('h3', {}, t('manager2.ui.common.errorTitle')),
           el('p', { style: 'color:var(--text-soft);' }, err.message)));
     }
-    container.focus({ preventScroll: true });
+    const nav = document.querySelector('.nav-item[data-nav="' + NAV_ITEMS.map((item) => item.route)
+        .filter((route) => isActive(route, path)).pop() + '"]');
+    titlePage(container, nav ? nav.getAttribute('aria-label') : null);
+    if (!focusAgain(container, place)) {
+      container.focus({ preventScroll: true });
+    }
   });
 }
 
@@ -168,6 +238,15 @@ async function boot() {
   logoutLabel.textContent = logoutBtn.textContent;
   logoutBtn.textContent = '';
   logoutBtn.append(icon('logout', 18), logoutLabel);
+
+  // A page that the browser brings back from its memory (Back, after a logout for example) is shown as it was,
+  // with what was on it, and the server is not asked. Asking for the page again lets the server decide: it shows
+  // the page to who is signed in, and the login to who is not.
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) {
+      window.location.reload();
+    }
+  });
 
   document.getElementById('logout').addEventListener('click', async () => {
     try {
@@ -191,10 +270,12 @@ async function boot() {
   pageRoute('/users', users);
 
   setNotFound((path) => {
-    const container = document.getElementById('view');
-    clear(container);
+    const container = nextView();
+    shownPath = path;
     container.append(el('div', { class: 'card empty' },
         el('p', {}, t('manager2.ui.common.notFoundPath', path))));
+    titlePage(container, t('manager2.ui.error.404.heading'));
+    container.focus({ preventScroll: true });
   });
 
   try {
@@ -211,10 +292,23 @@ async function boot() {
     version.title = serverInfo.server.info;
   }
   if (serverInfo.runtime && serverInfo.host) {
+    // The server said how long it has been up when the page was loaded. The time goes on, and the bar with it: it
+    // showed the figure of that moment for as long as the page stayed open.
+    const answered = Date.now();
+    const uptime = el('span', {});
+    const showUptime = () => {
+      const text = t('manager2.ui.shell.uptime',
+          formatDuration(serverInfo.runtime.uptimeMs + (Date.now() - answered)));
+      if (uptime.textContent !== text) {
+        uptime.textContent = text;
+      }
+    };
+    showUptime();
+    window.setInterval(showUptime, 1000);
     status.append(
         el('span', {}, serverInfo.host.name),
         el('span', { style: 'color:var(--text-faint);' }, '·'),
-        el('span', {}, t('manager2.ui.shell.uptime', formatDuration(serverInfo.runtime.uptimeMs))));
+        uptime);
   }
 
   document.getElementById('app').hidden = false;

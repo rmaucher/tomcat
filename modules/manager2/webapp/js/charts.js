@@ -103,14 +103,39 @@ export class LineChart {
     this.draw();
   }
 
+  /**
+   * What the chart shows, as figures: for every series the newest, the lowest and the highest value of its
+   * points, or null for a series without points. A chart is a picture, and this is what is said in its place to
+   * who cannot see it.
+   *
+   * @returns {Array<{last: number, min: number, max: number}|null>} one entry for each series
+   */
+  summary() {
+    return this.series.map((s, i) => {
+      const arr = this.points.get(i) || [];
+      if (arr.length === 0) return null;
+      let min = arr[0][1];
+      let max = arr[0][1];
+      for (const [, v] of arr) {
+        if (v < min) min = v;
+        if (v > max) max = v;
+      }
+      return { last: arr[arr.length - 1][1], min, max };
+    });
+  }
+
   draw() {
     const canvas = this.canvas;
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return;
-    if (canvas.width !== rect.width * dpr || canvas.height !== rect.height * dpr) {
-      canvas.width = rect.width * dpr;
-      canvas.height = rect.height * dpr;
+    // In whole pixels, which is what a canvas has: compared with a size that is not a whole number (a zoom of
+    // 125%), the canvas never had the size that was wanted and was made anew at every drawing.
+    const pixelWidth = Math.round(rect.width * dpr);
+    const pixelHeight = Math.round(rect.height * dpr);
+    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+      canvas.width = pixelWidth;
+      canvas.height = pixelHeight;
     }
     const ctx = canvas.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -219,9 +244,13 @@ export class Gauge {
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return;
-    if (canvas.width !== rect.width * dpr || canvas.height !== rect.height * dpr) {
-      canvas.width = rect.width * dpr;
-      canvas.height = rect.height * dpr;
+    // In whole pixels, which is what a canvas has: compared with a size that is not a whole number (a zoom of
+    // 125%), the canvas never had the size that was wanted and was made anew at every drawing.
+    const pixelWidth = Math.round(rect.width * dpr);
+    const pixelHeight = Math.round(rect.height * dpr);
+    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+      canvas.width = pixelWidth;
+      canvas.height = pixelHeight;
     }
     const ctx = canvas.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);

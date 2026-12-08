@@ -95,6 +95,12 @@
   <servlet>
     <servlet-name>ConfigApi</servlet-name>
     <servlet-class>org.apache.tomcat.manager2.ConfigApiServlet</servlet-class>
+    <!-- Loaded when the web application starts, not at its first request:
+         this servlet needs the jars of clustering and of the configuration
+         writer, which a Tomcat can be without. The server then finds out
+         here, and every request for the configuration, from the first one
+         on, is answered with what is missing (see ErrorServlet). -->
+    <load-on-startup>2</load-on-startup>
   </servlet>
   <!-- Serves the SPA entry point and the SPA deep-link routes. Unauthenticated
        visitors see the login page; authenticated users get the SPA shell. -->
@@ -120,9 +126,10 @@
   </servlet>
 
   <!-- Serves the client-side messages of the LocalStrings bundle, localized
-       with the locales sent by the browser. Not under /api/* on purpose: the
-       login page (unauthenticated) needs it, and it only exposes message
-       templates, never server data. -->
+       with the locales sent by the browser. It is not under /api/* and is
+       served without a login: it only exposes message templates, never
+       server data. (The pages that are shown before the login are rendered
+       on the server and do not ask for it.) -->
   <servlet>
     <servlet-name>I18n</servlet-name>
     <servlet-class>org.apache.tomcat.manager2.I18nServlet</servlet-class>
@@ -289,6 +296,36 @@
     <servlet-name>Home</servlet-name>
     <url-pattern>/users</url-pattern>
   </servlet-mapping>
+  <!-- The files that the pages are made from are templates: they have the
+       names of texts where the texts go, and no address of their own. Asked
+       for by its file name, the shell is the shell, as made by HomeServlet,
+       and the other three are not pages: "not found", as made by
+       ErrorServlet. They were served as the files they are. -->
+  <servlet-mapping>
+    <servlet-name>Home</servlet-name>
+    <url-pattern>/index.html</url-pattern>
+  </servlet-mapping>
+  <servlet-mapping>
+    <servlet-name>Error</servlet-name>
+    <url-pattern>/login.html</url-pattern>
+    <url-pattern>/error-403.html</url-pattern>
+    <url-pattern>/error-404.html</url-pattern>
+  </servlet-mapping>
+
+  <!-- The same pages with a solidus at the end of the address, which is how
+       an address is often typed or linked: HomeServlet sends the browser to
+       the address without it. (They were "not found".) -->
+  <servlet-mapping>
+    <servlet-name>Home</servlet-name>
+    <url-pattern>/hosts/</url-pattern>
+    <url-pattern>/configuration/</url-pattern>
+    <url-pattern>/monitoring/</url-pattern>
+    <url-pattern>/cluster/</url-pattern>
+    <url-pattern>/diagnostics/</url-pattern>
+    <url-pattern>/logs/</url-pattern>
+    <url-pattern>/access-log/</url-pattern>
+    <url-pattern>/users/</url-pattern>
+  </servlet-mapping>
   <servlet-mapping>
     <servlet-name>Login</servlet-name>
     <url-pattern>/login</url-pattern>
@@ -319,6 +356,32 @@
     <url-pattern>/*</url-pattern>
   </filter-mapping>
 
+  <!-- An answer of the API is JSON, also for what no servlet has an answer
+       to: an address that is nothing, a method that is not taken, an
+       exception that nothing caught. Before the other filters of the API,
+       so that what they refuse or throw is covered too. -->
+  <filter>
+    <filter-name>ApiErrors</filter-name>
+    <filter-class>org.apache.tomcat.manager2.ApiErrorFilter</filter-class>
+  </filter>
+  <filter-mapping>
+    <filter-name>ApiErrors</filter-name>
+    <url-pattern>/api/*</url-pattern>
+  </filter-mapping>
+
+  <!-- The audit log: one line for every request to the API that changes
+       something, with who made it, from where, what it was about and
+       how it ended. Before the CSRF filter, so that a request it turns
+       away is written as well. -->
+  <filter>
+    <filter-name>Audit</filter-name>
+    <filter-class>org.apache.tomcat.manager2.AuditFilter</filter-class>
+  </filter>
+  <filter-mapping>
+    <filter-name>Audit</filter-name>
+    <url-pattern>/api/*</url-pattern>
+  </filter-mapping>
+
   <!-- CSRF protection for the JSON API (synchronizer token pattern).
        The token is delivered in the X-CSRF-Token response header of
        every API response and must be echoed in the X-CSRF-Token request
@@ -332,22 +395,35 @@
     <url-pattern>/api/*</url-pattern>
   </filter-mapping>
 
-  <!-- Security headers: X-Frame-Options, X-Content-Type-Options, HSTS -->
+  <!-- Security headers: X-Frame-Options, X-Content-Type-Options.
+       HSTS is disabled, as in the other administration web applications: the
+       filter would send it with its default lifetime of zero, which tells a
+       browser to forget the HTTPS-only policy of the host, also one that
+       was set somewhere else. A policy for the host is the business of the
+       host (or of the proxy in front of it), not of one application. -->
   <filter>
     <filter-name>HTTP header security filter</filter-name>
     <filter-class>org.apache.catalina.filters.HttpHeaderSecurityFilter</filter-class>
     <init-param>
       <param-name>hstsEnabled</param-name>
-      <param-value>true</param-value>
+      <param-value>false</param-value>
     </init-param>
     <init-param>
       <param-name>antiClickJackingOption</param-name>
       <param-value>DENY</param-value>
     </init-param>
   </filter>
+  <!-- Also for what the server answers by a forward or as an error page,
+       without a filter having seen the request first: the login page that
+       the authenticator shows for a protected address, the page after a
+       failed login, the page for an account without the role. Without the
+       dispatchers these answers had none of the headers. -->
   <filter-mapping>
     <filter-name>HTTP header security filter</filter-name>
     <url-pattern>/*</url-pattern>
+    <dispatcher>REQUEST</dispatcher>
+    <dispatcher>FORWARD</dispatcher>
+    <dispatcher>ERROR</dispatcher>
   </filter-mapping>
 
   <!-- Content-Security-Policy and Referrer-Policy -->
@@ -358,6 +434,9 @@
   <filter-mapping>
     <filter-name>Headers</filter-name>
     <url-pattern>/*</url-pattern>
+    <dispatcher>REQUEST</dispatcher>
+    <dispatcher>FORWARD</dispatcher>
+    <dispatcher>ERROR</dispatcher>
   </filter-mapping>
 
   <!-- ===================== Security Constraints ================ -->
@@ -413,6 +492,15 @@
       <form-error-page>/login?error=1</form-error-page>
     </form-login-config>
   </login-config>
+
+  <!-- A session is named by its cookie only. With the default, the server
+       also takes the id of a session from an address (";jsessionid=..."),
+       and writes it into one for a browser that has sent no cookie yet: an
+       address is kept in the history of the browser and in logs, and goes
+       to other sites with a link. -->
+  <session-config>
+    <tracking-mode>COOKIE</tracking-mode>
+  </session-config>
 
   <!-- ======================== Security Roles ==================== -->
 

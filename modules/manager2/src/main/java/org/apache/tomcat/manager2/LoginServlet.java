@@ -18,6 +18,10 @@ package org.apache.tomcat.manager2;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.util.Enumeration;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServlet;
@@ -33,6 +37,8 @@ import org.apache.catalina.authenticator.FormAuthenticator;
 import org.apache.catalina.authenticator.SavedRequest;
 import org.apache.catalina.connector.Request;
 import org.apache.catalina.connector.RequestFacade;
+import org.apache.juli.logging.Log;
+import org.apache.juli.logging.LogFactory;
 
 
 /**
@@ -54,7 +60,21 @@ public class LoginServlet extends HttpServlet {
     private static final long serialVersionUID = 1L;
 
     private static final String TEMPLATE = "/login.html";
+
+    /**
+     * How long a session lives that is there for a login and has nobody signed in yet: what the authenticator of the
+     * server gives to the sessions that it starts for a login.
+     */
+    private static final int LOGIN_SESSION_SECONDS = 120;
     private static final String APP_ROOT = "/";
+
+    /**
+     * The headers of the request for the login page that the request after the login is given (see
+     * {@link #savedRequest}).
+     */
+    private static final List<String> KEPT_HEADERS = List.of("accept-language", "user-agent");
+
+    private static final Log log = LogFactory.getLog(LoginServlet.class);
 
     private volatile boolean landingConfigured = false;
 
@@ -69,7 +89,9 @@ public class LoginServlet extends HttpServlet {
             Field field = RequestFacade.class.getDeclaredField("request");
             field.setAccessible(true);
             return field;
-        } catch (NoSuchFieldException e) {
+        } catch (NoSuchFieldException | RuntimeException e) {
+            // The field is not there, or it may not be opened (a Tomcat this was not built for, or one on the module
+            // path). The login page then says so, see renderLogin.
             return null;
         }
     }
@@ -97,11 +119,18 @@ public class LoginServlet extends HttpServlet {
 
         Request containerRequest = unwrap(request);
 
-        if (containerRequest != null) {
-            pointSavedRequestAtAppRoot(containerRequest);
-            if (!landingConfigured) {
-                setLandingPage(containerRequest);
-            }
+        if (containerRequest == null) {
+            // Without the request of the container the session cannot be made ready for the login. The login form
+            // was shown all the same, and every login then ended in "the time allowed for the login process has
+            // been exceeded" (408), with nothing in the log that said why.
+            log.error(Strings.manager().getString("manager2.loginUnavailable"));
+            response.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR,
+                    Strings.manager(request).getString("manager2.loginUnavailable"));
+            return;
+        }
+        pointSavedRequestAtAppRoot(containerRequest);
+        if (!landingConfigured) {
+            setLandingPage(containerRequest);
         }
 
         String template = Html.readTemplate(getServletContext(), TEMPLATE);
@@ -112,6 +141,12 @@ public class LoginServlet extends HttpServlet {
         }
         if (request.getParameter("error") != null) {
             template = template.replace("id=\"login-error\" hidden", "id=\"login-error\"");
+            // The message is tied to the field that has the focus when the page is shown, so that a screen reader
+            // reads it with the field. A message that is on a page from the start is not read out by itself, and
+            // the focus is in the user name field at once: who does not see the page was back at the form without
+            // a word about why.
+            template = template.replace("id=\"j_username\" name=\"j_username\"",
+                    "id=\"j_username\" name=\"j_username\" aria-describedby=\"login-error\"");
         }
         Html.render(request, response, template);
     }
@@ -144,16 +179,36 @@ public class LoginServlet extends HttpServlet {
 
         String contextPath = request.getContextPath();
 
+        // The saved request also carries the regular lifetime of the session. For a request without a session the
+        // authenticator starts one that lives two minutes, the time it allows for the login, and puts the regular
+        // lifetime back from the saved request after the login. A saved request that replaces the one of the
+        // authenticator has to carry it over, or the session keeps the two minutes for good.
+        Object note = session.getNote(Constants.FORM_REQUEST_NOTE);
+        Integer lifetime = note instanceof SavedRequest previous ? previous.getOriginalMaxInactiveIntervalOptional()
+                : null;
+        // A session that this page has started itself, for a page of the application, gets the same: the time for
+        // a login, and the regular lifetime back after it. It had the regular lifetime from the start, so that every
+        // visitor of the login page left a session behind for half an hour.
+        if (lifetime == null && session.getPrincipal() == null &&
+                session.getMaxInactiveInterval() > LOGIN_SESSION_SECONDS) {
+            lifetime = Integer.valueOf(session.getMaxInactiveInterval());
+            session.setMaxInactiveInterval(LOGIN_SESSION_SECONDS);
+        }
+
         // This login page was rendered for a page route (deep-link gate by
         // HomeServlet): point the saved request at that route so that a
         // successful login lands the user back on that page.
         String requestUri = request.getRequestURI();
         if (requestUri.startsWith(contextPath) && isSpaRoute(requestUri.substring(contextPath.length()))) {
-            session.setNote(Constants.FORM_REQUEST_NOTE, savedRequest(requestUri));
+            // The address as it was asked for, whole: with what follows its question mark, and in both of its
+            // forms. The authenticator sends the browser to the encoded one after the login, and knows the request
+            // that then arrives by the decoded one; kept as the encoded one in both places, an address with an
+            // encoded character in it was never recognised, and stayed with the session.
+            session.setNote(Constants.FORM_REQUEST_NOTE, savedRequest(request, requestUri,
+                    request.getDecodedRequestURI(), request.getQueryString(), lifetime));
             return;
         }
 
-        Object note = session.getNote(Constants.FORM_REQUEST_NOTE);
         if (note instanceof SavedRequest saved && "GET".equals(saved.getMethod())) {
             String uri = saved.getRequestURI();
             if (uri != null && uri.startsWith(contextPath) && isSpaRoute(uri.substring(contextPath.length()))) {
@@ -164,32 +219,78 @@ public class LoginServlet extends HttpServlet {
             }
         }
 
-        session.setNote(Constants.FORM_REQUEST_NOTE, savedRequest(contextPath + APP_ROOT));
+        session.setNote(Constants.FORM_REQUEST_NOTE,
+                savedRequest(request, contextPath + APP_ROOT, contextPath + APP_ROOT, null, lifetime));
     }
 
 
-    private static SavedRequest savedRequest(String uri) {
+    /**
+     * The request that the authenticator is to make of the one that follows a login: a GET of a page of this
+     * application.
+     * <p>
+     * That request then has the headers and the languages that are put here, and no others. So it is given the
+     * languages of the browser and its name, from the request for the login page: without them the first page after
+     * a login was written in the language of the server and not of the browser, and had no user agent in the access
+     * log.
+     *
+     * @param request                     the request for the login page
+     * @param uri                         the address of the page, as it is sent
+     * @param decodedUri                  the same address, decoded
+     * @param queryString                 what follows the question mark, or {@code null}
+     * @param originalMaxInactiveInterval the lifetime the session gets back after the login, or {@code null}
+     *
+     * @return the saved request
+     */
+    static SavedRequest savedRequest(Request request, String uri, String decodedUri, String queryString,
+            Integer originalMaxInactiveInterval) {
         SavedRequest saved = new SavedRequest();
         saved.setMethod("GET");
         saved.setRequestURI(uri);
-        saved.setDecodedRequestURI(uri);
+        saved.setDecodedRequestURI(decodedUri);
+        saved.setQueryString(queryString);
+        for (String name : KEPT_HEADERS) {
+            Enumeration<String> values = request.getHeaders(name);
+            while (values.hasMoreElements()) {
+                saved.addHeader(name, values.nextElement());
+            }
+        }
+        Enumeration<Locale> locales = request.getLocales();
+        while (locales.hasMoreElements()) {
+            saved.addLocale(locales.nextElement());
+        }
+        if (originalMaxInactiveInterval != null) {
+            saved.setOriginalMaxInactiveInterval(originalMaxInactiveInterval.intValue());
+        }
         return saved;
     }
 
 
     /**
-     * The routes that the SPA renders client-side and that HomeServlet serves as the application shell.
+     * The pages of the SPA, as its router knows them.
+     */
+    private static final Set<String> SPA_PAGES = Set.of("", "/", "/apps", "/hosts", "/configuration", "/monitoring",
+            "/cluster", "/diagnostics", "/logs", "/access-log", "/users");
+
+
+    /**
+     * The routes that the SPA renders client-side and that HomeServlet serves as the application shell: its pages,
+     * and the page of one application, {@code /apps/{host}/{path}}. Only these are remembered as the page to return
+     * to after the login. HomeServlet answers everything below {@code /apps/}, so a request there that is not the
+     * page of an application (an image or a style sheet that a page asked for by a relative address) must not take
+     * that place: a successful login would lead to it.
      */
     private static boolean isSpaRoute(String path) {
         if (path == null) {
             return false;
         }
-        if (path.isEmpty() || "/".equals(path)) {
+        if (SPA_PAGES.contains(path)) {
             return true;
         }
-        return "/apps".equals(path) || path.startsWith("/apps/") || "/hosts".equals(path) ||
-                "/configuration".equals(path) || "/monitoring".equals(path) || "/diagnostics".equals(path) ||
-                "/logs".equals(path) || "/access-log".equals(path) || "/users".equals(path);
+        if (!path.startsWith("/apps/")) {
+            return false;
+        }
+        String[] segments = path.substring("/apps/".length()).split("/", -1);
+        return segments.length == 2 && !segments[0].isEmpty() && !segments[1].isEmpty();
     }
 
 

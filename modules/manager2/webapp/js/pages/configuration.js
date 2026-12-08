@@ -16,7 +16,8 @@
  */
 
 import { api } from '../api.js';
-import { el, clear, toast, modal, confirm, stateBadge, actionMenu } from '../ui.js';
+import { el, clear, toast, modal, confirm, stateBadge, actionMenu, labelFor, hintFor, wrongText, focusPlace,
+    focusAgain } from '../ui.js';
 import { t, has } from '../i18n.js';
 
 // Localized display name of a component type: falls back to the raw type
@@ -198,35 +199,116 @@ export async function configuration(container) {
           el('button', { type: 'button', class: 'btn btn-primary', onclick: () => saveToServerXml() }, t('manager2.ui.config.save'))));
   view.append(el('div', { class: 'config-split' },
       el('div', { class: 'card config-tree-card' }, el('div', { class: 'card-title-row' },
-          el('h3', {}, t('manager2.ui.config.components')))),
+          el('h3', { id: 'config-tree-title' }, t('manager2.ui.config.components')))),
       el('div', { class: 'card config-detail-card' })));
   container.append(view);
 
   const treeCard = view.querySelector('.config-tree-card');
   const detailCard = view.querySelector('.config-detail-card');
-  const treeWrap = el('div', { class: 'config-tree' });
+  const treeWrap = el('div', { class: 'config-tree', 'aria-labelledby': 'config-tree-title' });
   treeCard.append(treeWrap);
 
   // ============================ Tree ==================================
 
+  // A change that was not made. Valves, listeners and other parts without a name are addressed by their position,
+  // and the server refuses a change for a position that is another part than this page was shown (somebody else
+  // removed or added one before it). The tree of this page is out of date then: it is loaded again, and nothing
+  // stays selected, since what was selected may have moved.
+  async function failed(err) {
+    toast(err.message, 'error');
+    if (err.code === 'STALE_ID') {
+      selectedId = null;
+      selectedDetail = null;
+      clear(detailCard);
+      renderEmpty();
+      await loadTree();
+    }
+  }
+
+  // The tree as the server sent it last. A branch is opened and closed from it, without asking the server again:
+  // asked again for every branch, the rows were gone while the answer was on its way, and the keyboard with them.
+  let treeData = null;
+  // The parent of every node of the tree, by id (the root has none).
+  let parents = new Map();
+  // The row that the keyboard is on. The tree is one stop of the Tab key, and the arrow keys move inside it: this
+  // is the row that the stop leads to.
+  let focusId = 'server';
+
   async function loadTree() {
     const savedScroll = treeWrap.scrollTop;
+    const hadFocus = treeWrap.contains(document.activeElement);
     clear(treeWrap);
+    treeWrap.removeAttribute('role');
     treeWrap.append(el('div', { class: 'spinner', role: 'status', 'aria-label': t('manager2.ui.common.loading') }));
     let data;
     try {
       data = await api('GET', '/api/config/tree');
     } catch (err) {
+      treeData = null;
       clear(treeWrap);
       treeWrap.append(el('div', { class: 'empty' }, err.message));
       return;
     }
-    clear(treeWrap);
-    treeWrap.append(buildTree(data.tree, 0));
+    treeData = data.tree;
+    parents = new Map();
+    const index = (node, parent) => {
+      parents.set(node.id, parent);
+      (node.children || []).forEach((child) => index(child, node.id));
+    };
+    index(treeData, null);
+    renderTree(hadFocus);
     treeWrap.scrollTop = savedScroll;
   }
 
-  function buildTree(node, depth) {
+  // Draw the tree from what the server sent last. With `focus`, the keyboard is put on its row again: the rows
+  // are new ones, and the one it was on is gone.
+  function renderTree(focus) {
+    if (!treeData) return;
+    const savedScroll = treeWrap.scrollTop;
+    // A row that is not shown (its branch was closed, or it was removed) cannot be the stop of the Tab key: the
+    // closest row above it that is shown takes over.
+    while (focusId !== null && parents.has(focusId) && !shown(focusId)) {
+      focusId = parents.get(focusId);
+    }
+    if (focusId === null || !parents.has(focusId)) {
+      focusId = treeData.id;
+    }
+    clear(treeWrap);
+    // What the rows are is said to a screen reader as well: a tree, its rows, their level, and whether a row is
+    // open and whether it is the one whose settings are shown.
+    treeWrap.setAttribute('role', 'tree');
+    treeWrap.append(buildTree(treeData, 0, 1, 1));
+    treeWrap.scrollTop = savedScroll;
+    if (focus) {
+      // The tree is where it was, and so is the row: giving it the focus must not move the tree as well.
+      const row = rowOf(focusId);
+      if (row) row.focus({ preventScroll: true });
+    }
+  }
+
+  // Whether a node has a row: every node above it is open.
+  function shown(id) {
+    for (let parent = parents.get(id); parent !== null && parent !== undefined; parent = parents.get(parent)) {
+      if (!expanded.has(parent)) return false;
+    }
+    return true;
+  }
+
+  function rows() {
+    return Array.from(treeWrap.querySelectorAll('[role="treeitem"]'));
+  }
+
+  function rowOf(id) {
+    return rows().find((row) => row.dataset.id === id) || null;
+  }
+
+  function toggle(node, open) {
+    if (open) expanded.add(node.id); else expanded.delete(node.id);
+    focusId = node.id;
+    renderTree(true);
+  }
+
+  function buildTree(node, depth, position, siblings) {
     const kids = node.children || [];
     const hasKids = kids.length > 0;
     const isOpen = expanded.has(node.id);
@@ -234,17 +316,26 @@ export async function configuration(container) {
     // The indent is capped so that deeply nested branches still fit on
     // narrow screens.
     const row = el('div', { class: 'config-node', style: 'padding-left:' + (Math.min(depth, 6) * 16 + 4) + 'px' },
+        // The arrow is for the mouse. The keyboard opens and closes a branch with the arrow keys on the row, and a
+        // screen reader is told by the row whether it is open, so the arrow is neither a stop of the Tab key nor
+        // read out: it was both, for every row, also for the rows that have nothing to open.
         el('button', {
           type: 'button', class: 'config-node-toggle' + (hasKids ? '' : ' leaf'),
-          'aria-label': hasKids ? t('manager2.ui.config.toggle') : '',
+          tabindex: '-1', 'aria-hidden': 'true', disabled: !hasKids,
           onclick: (e) => {
             e.stopPropagation();
-            if (!hasKids) return;
-            if (isOpen) expanded.delete(node.id); else expanded.add(node.id);
-            loadTree();
+            toggle(node, !isOpen);
           },
-        }, hasKids ? (isOpen ? '\u25BC' : '\u25B6') : ''),
-        el('span', { class: 'config-node-label', onclick: () => selectNode(node.id), style: 'cursor:pointer' },
+        }, hasKids ? (isOpen ? '▼' : '▶') : ''),
+        el('span', {
+          class: 'config-node-label', style: 'cursor:pointer',
+          role: 'treeitem', tabindex: node.id === focusId ? '0' : '-1',
+          'aria-level': String(depth + 1), 'aria-posinset': String(position), 'aria-setsize': String(siblings),
+          'aria-expanded': hasKids ? String(isOpen) : null,
+          'aria-selected': String(node.id === selectedId),
+          dataset: { id: node.id },
+          onclick: () => selectNode(node.id),
+        },
             el('span', { class: 'config-type ' + node.type }, typeLabel(node.type)),
             el('span', { class: 'config-node-name' }, node.name || t('manager2.ui.config.unnamed')),
             node.self ? el('span', { class: 'badge plain', style: 'margin-left:6px' }, t('manager2.ui.config.thisApp')) : '',
@@ -256,30 +347,98 @@ export async function configuration(container) {
     const frag = document.createDocumentFragment();
     frag.append(row);
     if (hasKids && isOpen) {
-      for (const child of kids) {
-        frag.append(buildTree(child, depth + 1));
-      }
+      kids.forEach((child, i) => frag.append(buildTree(child, depth + 1, i + 1, kids.length)));
     }
     return frag;
   }
 
+  // The row that gets the focus, by the keyboard or by a click, is the stop of the Tab key from then on.
+  treeWrap.addEventListener('focusin', (e) => {
+    const row = e.target.closest('[role="treeitem"]');
+    if (!row || row.dataset.id === focusId) return;
+    const before = rowOf(focusId);
+    if (before) before.setAttribute('tabindex', '-1');
+    row.setAttribute('tabindex', '0');
+    focusId = row.dataset.id;
+  });
+
+  // The keys of a tree: up and down along the rows, right to open a branch or to go into it, left to close it or
+  // to go to the row it belongs to, Home and End, and Enter or the space bar to show the settings of the row.
+  treeWrap.addEventListener('keydown', (e) => {
+    const row = e.target.closest('[role="treeitem"]');
+    if (!row || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    const all = rows();
+    const at = all.indexOf(row);
+    const id = row.dataset.id;
+    const open = row.getAttribute('aria-expanded');
+    let target = null;
+    switch (e.key) {
+      case 'ArrowDown': target = all[at + 1]; break;
+      case 'ArrowUp': target = all[at - 1]; break;
+      case 'Home': target = all[0]; break;
+      case 'End': target = all[all.length - 1]; break;
+      case 'ArrowRight':
+        if (open === 'false') toggle({ id }, true);
+        else if (open === 'true') target = all[at + 1];
+        break;
+      case 'ArrowLeft':
+        if (open === 'true') toggle({ id }, false);
+        else target = rowOf(parents.get(id));
+        break;
+      case 'Enter':
+      case ' ':
+        selectNode(id);
+        break;
+      default:
+        return;
+    }
+    e.preventDefault();
+    if (target) target.focus();
+  });
+
+  // Say to a screen reader which row is the one whose settings are shown.
+  function markSelected() {
+    for (const row of rows()) {
+      row.setAttribute('aria-selected', String(row.dataset.id === selectedId));
+    }
+  }
+
   // ============================ Detail ===============================
 
+  let detailRequests = 0;
+
   async function selectNode(id) {
+    // The settings are drawn again after every change to the part that is shown: the keyboard stays on the field
+    // or the button it was on. When another part is shown from here (one of the parts below, by its button), the
+    // button is gone: the keyboard goes to the row of that part in the tree, or to the row the tree stops at.
+    const place = id === selectedId ? focusPlace(detailCard) : null;
+    const fromHere = detailCard.contains(document.activeElement);
     selectedId = id;
+    markSelected();
+    // The answer for a part that is not the selected one any more is dropped. Two parts chosen quickly one after
+    // the other are two requests, and when the first answer came last, the settings and the buttons of the first
+    // part were shown next to the tree that marks the second.
+    const mine = ++detailRequests;
     clear(detailCard);
     detailCard.append(el('div', { class: 'spinner', role: 'status', 'aria-label': t('manager2.ui.common.loading') }));
     let data;
     try {
       data = await api('GET', '/api/config/node/' + nodePath(id));
     } catch (err) {
+      if (mine !== detailRequests) return;
       clear(detailCard);
       detailCard.append(el('div', { class: 'empty' }, err.message));
       selectedDetail = null;
       return;
     }
+    if (mine !== detailRequests) return;
     selectedDetail = data;
     renderDetail();
+    if (!focusAgain(detailCard, place) && fromHere
+        && (document.activeElement === document.body || document.activeElement === null)) {
+      const row = rowOf(id) || rowOf(focusId);
+      if (row) row.focus();
+    }
     // On narrow screens the detail card is stacked below the tree; bring it
     // into view after a selection so the result is immediately visible.
     if (window.matchMedia('(max-width: 900px)').matches) {
@@ -330,7 +489,10 @@ export async function configuration(container) {
           : el('p', { class: 'muted' }, t('manager2.ui.config.noParameters'));
       detailCard.append(head, body);
     } else {
-      detailCard.append(el('p', { class: 'muted' }, t('manager2.ui.config.noProperties')));
+      // An alias is a name of its host, not a component, and the text says so: the one for a component without
+      // settings called it a component.
+      detailCard.append(el('p', { class: 'muted' },
+          t(d.type === 'alias' ? 'manager2.ui.config.aliasNote' : 'manager2.ui.config.noProperties')));
     }
 
     const kids = d.children || [];
@@ -343,9 +505,11 @@ export async function configuration(container) {
   }
 
   function propRow(node, p) {
+    const description = p.description
+        ? el('span', { class: 'config-prop-desc', title: p.description }, p.description) : null;
     const label = el('label', { class: 'config-prop-name' }, p.name,
         p.param ? el('span', { class: 'config-param-hint' }, t('manager2.ui.config.parameter')) : '',
-        p.description ? el('span', { class: 'config-prop-desc', title: p.description }, p.description) : '');
+        description);
     if (!p.writable) {
       return el('div', { class: 'config-prop readonly' },
           label,
@@ -353,6 +517,12 @@ export async function configuration(container) {
     }
     const input = buildInput(p);
     input.dataset.name = p.name;
+    // The name of the setting is the name of its field for a screen reader, and its description is read with it:
+    // the text next to the field named nothing, and every field of the list was "edit text".
+    input.setAttribute('aria-label', p.name);
+    if (description) {
+      hintFor(input, description);
+    }
     const edit = el('div', { class: 'config-prop-edit' },
         input,
         el('button', {
@@ -433,27 +603,31 @@ export async function configuration(container) {
     // parameter, and re-applying an already stored "false" is a no-op.
     const noOp = p.param && p.type === 'boolean'
         ? Boolean(value) === (p.value === 'true')
-        : sameValue(value, p.value);
+        : sameValue(value, p.value) || untouched(value, p.value);
     if (noOp) {
       toast(t('manager2.ui.config.noChanges'), 'info');
       return;
     }
+    // A change that can break routing or a lookup is confirmed by typing the name of the component, as the tree
+    // shows it and as a removal asks for it. The server checks the same text, so it travels with the request.
+    const change = { id: node.id, name: p.name, value, ref: node.ref };
     if (RISKY_ATTRIBUTES.has(p.name)) {
       const ok = await confirm({
         title: t('manager2.ui.config.changeTitle', p.name),
         message: t('manager2.ui.config.changeMessage', p.name, node.name || typeLabel(node.type)),
         confirmLabel: t('manager2.ui.config.change'),
         danger: true,
-        requireText: formatValue(p.value) || node.name,
+        requireText: node.name,
       });
       if (!ok) return;
+      change.confirm = node.name;
     }
     try {
-      const res = await api('POST', '/api/config/attribute', { id: node.id, name: p.name, value });
+      const res = await api('POST', '/api/config/attribute', change);
       toast(res.message, 'ok');
       selectNode(selectedId);
     } catch (err) {
-      toast(err.message, 'error');
+      await failed(err);
     }
   }
 
@@ -466,8 +640,15 @@ export async function configuration(container) {
       existing.remove();
       return;
     }
-    const nameInput = el('input', { type: 'text', class: 'config-input', placeholder: t('manager2.ui.config.paramNamePlaceholder') });
-    const valueInput = el('input', { type: 'text', class: 'config-input', placeholder: t('manager2.ui.config.valuePlaceholder') });
+    // The hints in the two fields are all that says what they are for: they are their names as well.
+    const nameInput = el('input', {
+      type: 'text', class: 'config-input', placeholder: t('manager2.ui.config.paramNamePlaceholder'),
+      'aria-label': t('manager2.ui.config.paramNamePlaceholder'),
+    });
+    const valueInput = el('input', {
+      type: 'text', class: 'config-input', placeholder: t('manager2.ui.config.valuePlaceholder'),
+      'aria-label': t('manager2.ui.config.valuePlaceholder'),
+    });
     const form = el('div', { class: 'config-param-form' },
         nameInput,
         valueInput,
@@ -489,11 +670,11 @@ export async function configuration(container) {
       return;
     }
     try {
-      const res = await api('POST', '/api/config/attribute', { id: node.id, name, value });
+      const res = await api('POST', '/api/config/attribute', { id: node.id, name, value, ref: node.ref });
       toast(res.message, 'ok');
       await selectNode(node.id);
     } catch (err) {
-      toast(err.message, 'error');
+      await failed(err);
     }
   }
 
@@ -505,12 +686,19 @@ export async function configuration(container) {
       return;
     }
     try {
-      const res = await api('POST', '/api/config/attribute', { id: node.id, name: p.name, value: '' });
+      const res = await api('POST', '/api/config/attribute', { id: node.id, name: p.name, value: '', ref: node.ref });
       toast(res.message, 'ok');
       await selectNode(node.id);
     } catch (err) {
-      toast(err.message, 'error');
+      await failed(err);
     }
+  }
+
+  // A field is empty when its setting has no value. Applied as it is, that is no change: it was sent as an empty
+  // text (an empty list for a list), which gave the setting a value that it did not have.
+  function untouched(value, stored) {
+    return (stored === null || stored === undefined)
+        && (value === '' || (Array.isArray(value) && value.length === 0));
   }
 
   function sameValue(a, b) {
@@ -574,8 +762,8 @@ export async function configuration(container) {
       clear(noteWrap);
       for (const [label, input, span2] of childFields(type, ctx)) {
         fieldsWrap.append(span2
-            ? el('div', { class: 'field span-2' }, el('label', {}, label), input)
-            : el('div', { class: 'field' }, el('label', {}, label), input));
+            ? el('div', { class: 'field span-2' }, labelFor(input, label), input)
+            : el('div', { class: 'field' }, labelFor(input, label), input));
       }
       for (const id in previous) {
         const node = document.getElementById(id);
@@ -613,7 +801,7 @@ export async function configuration(container) {
     renderFields();
 
     const body = el('div', {},
-        el('div', { class: 'field' }, el('label', {}, t('manager2.ui.config.componentType')), select),
+        el('div', { class: 'field' }, labelFor(select, t('manager2.ui.config.componentType')), select),
         fieldsWrap,
         noteWrap);
 
@@ -627,7 +815,7 @@ export async function configuration(container) {
           class: 'btn-primary',
           onClick: async (close) => {
             const type = select.value;
-            const bodyObj = { parent: parent.id, type };
+            const bodyObj = { parent: parent.id, type, parentRef: parent.ref };
             for (const [key, id] of childFieldIds(type, currentCtx(type))) {
               const node = document.getElementById(id);
               if (!node) continue;
@@ -635,9 +823,10 @@ export async function configuration(container) {
                 if (node.checked) assignField(bodyObj, key, true);
               } else {
                 const value = node.value.trim();
-                // Empty fields (and the "(default)" placeholder of the
-                // certificate type select) are omitted from the payload.
-                if (value === '' || value === '(default)') continue;
+                // Empty fields are omitted from the payload, and so is the
+                // choice of a list that stands for the default (its value
+                // is empty).
+                if (value === '') continue;
                 assignField(bodyObj, key, value);
               }
             }
@@ -648,7 +837,8 @@ export async function configuration(container) {
               await loadTree();
               selectNode(parent.id);
             } catch (err) {
-              toast(err.message, 'error');
+              if (err.code === 'STALE_ID') close();
+              await failed(err);
             }
           },
         },
@@ -656,7 +846,10 @@ export async function configuration(container) {
     });
   }
 
-  const CERT_TYPES = ['(default)', 'RSA', 'DSA', 'EC', 'MLDSA'];
+  // The first choice of a list that may be left alone: its value is empty, and its text comes from the messages.
+  const DEFAULT_CHOICE = { value: '', label: t('manager2.ui.config.defaultChoice') };
+
+  const CERT_TYPES = [DEFAULT_CHOICE, 'RSA', 'DSA', 'EC', 'MLDSA'];
 
   // The fields shared by a certificate: the type plus the keystore
   // location (and, for PEM files, the individual file paths).
@@ -696,7 +889,7 @@ export async function configuration(container) {
         fields.push([name, checkbox(id)]);
         ids.push(['params.' + name, id]);
       } else {
-        fields.push([name, input(id, 'text', kind === 'i' || kind === 'l' ? 'number' : '')]);
+        fields.push([name, input(id, 'text', kind === 'i' || kind === 'l' ? t('manager2.ui.config.numberPlaceholder') : '')]);
         ids.push(['params.' + name, id]);
       }
     }
@@ -837,7 +1030,7 @@ export async function configuration(container) {
         return [
           [t('manager2.ui.config.pskIdentity'), input('c-psk-identity', 'text', 'client-identity')],
           [t('manager2.ui.config.pskKey'), input('c-psk-key', 'text', t('manager2.ui.config.pskKeyPlaceholder')), true],
-          [t('manager2.ui.config.pskDigest'), select('c-psk-digest', ['(default)', 'SHA256', 'SHA384'])],
+          [t('manager2.ui.config.pskDigest'), select('c-psk-digest', [DEFAULT_CHOICE, 'SHA256', 'SHA384'])],
         ];
       case 'upgradeProtocol':
         return [[t('manager2.ui.config.className'), input('c-class', 'text', 'org.apache.coyote.http2.Http2Protocol'), true]];
@@ -921,8 +1114,11 @@ export async function configuration(container) {
 
   function select(id, options) {
     const node = el('select', { id, class: 'config-input' });
+    // A choice is its own text, or a value with the text that is shown for it.
     for (const option of options) {
-      node.append(el('option', { value: option }, option));
+      node.append(typeof option === 'string'
+          ? el('option', { value: option }, option)
+          : el('option', { value: option.value }, option.label));
     }
     return node;
   }
@@ -954,15 +1150,22 @@ export async function configuration(container) {
     });
     if (!ok) return;
     try {
-      const res = await api('DELETE', '/api/config/child', { id: d.id, confirm: label });
+      const res = await api('DELETE', '/api/config/child', { id: d.id, confirm: label, ref: d.ref });
       toast(res.message, 'ok');
       selectedId = null;
       selectedDetail = null;
       clear(detailCard);
       renderEmpty();
+      // The row of what was removed is gone, and so is the button that removed it: the keyboard goes to the row
+      // that it belonged to, where it would otherwise be nowhere on the page.
+      if (parents.get(d.id)) focusId = parents.get(d.id);
       await loadTree();
+      if (document.activeElement === document.body || document.activeElement === null) {
+        const row = rowOf(focusId);
+        if (row) row.focus();
+      }
     } catch (err) {
-      toast(err.message, 'error');
+      await failed(err);
     }
   }
 
@@ -1044,7 +1247,7 @@ export async function configuration(container) {
     if (!ok) return;
     let res;
     try {
-      res = await api('POST', '/api/config/lifecycle', { id: d.id, op });
+      res = await api('POST', '/api/config/lifecycle', { id: d.id, op, ref: d.ref });
     } catch (err) {
       // A network-level failure (fetch rejects with a TypeError) means
       // the connection was interrupted mid-operation: what is expected
@@ -1054,7 +1257,7 @@ export async function configuration(container) {
       if (err && err.name === 'TypeError') {
         await reconnectAfterLifecycle();
       } else {
-        toast(err.message, 'error');
+        await failed(err);
       }
       return;
     }
@@ -1068,9 +1271,10 @@ export async function configuration(container) {
   }
 
   // The connection was interrupted during a lifecycle operation (the
-  // component that serves this page - the server, a service, an engine,
-  // the host, the connector or this context - was restarted and its
-  // start phase has not necessarily finished yet). Wait for the server
+  // component that serves this page - a service, an engine, the host,
+  // the connector or this context - was restarted and its start phase
+  // has not necessarily finished yet; the server itself has no Restart,
+  // since that would end Tomcat). Wait for the server
   // to come back and reconnect: a read-only API call re-establishes the
   // CSRF token; when the admin session was reset by the restart, api()
   // navigates to the login page, and a successful login returns to this
@@ -1090,8 +1294,8 @@ export async function configuration(container) {
         }
         return;
       } catch (err) {
-        // api() has already navigated to the login page.
-        if (err && err.message === 'unauthenticated') return;
+        // The server is not back yet: the next attempt asks again. (When the session did not outlive the restart,
+        // api() goes to the login page and answers nothing more, so this loop ends there.)
       }
     }
     toast(t('manager2.ui.config.reconnectFailed'), 'error', 10000);
@@ -1124,11 +1328,13 @@ export async function configuration(container) {
     }
     body.append(
         el('div', { class: 'field', style: 'margin-bottom:12px' },
-            el('label', {}, ...codeNodes('manager2.ui.confirm.typeToConfirm', ['server.xml'])), input),
+            labelFor(input, ...codeNodes('manager2.ui.confirm.typeToConfirm', ['server.xml'])), input),
         pre);
     if (data.restartsManager) {
       body.append(el('div', { class: 'config-store-warning' },
           el('strong', {}, t('manager2.ui.config.warning')),
+          // The two texts are two words of one sentence: without the space they were shown as "Warning:the file".
+          ' ',
           t('manager2.ui.config.storeManagerWarning')));
     }
     modal({
@@ -1142,7 +1348,7 @@ export async function configuration(container) {
           class: 'btn-primary',
           onClick: async (close) => {
             if (input.value.trim() !== 'server.xml') {
-              input.focus();
+              wrongText(input);
               return;
             }
             try {

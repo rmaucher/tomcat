@@ -36,7 +36,7 @@ public class HeadersFilter implements Filter {
 
 
     private static final String CSP = "default-src 'self'; script-src 'self'; style-src 'self'; " +
-            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; " +
+            "img-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; " +
             "base-uri 'self'; form-action 'self'";
 
     private static final String REFERRER_POLICY = "no-referrer";
@@ -61,6 +61,12 @@ public class HeadersFilter implements Filter {
         HttpServletResponse resp = (HttpServletResponse) response;
         resp.setHeader("Content-Security-Policy", CSP);
         resp.setHeader("Referrer-Policy", REFERRER_POLICY);
+        // A browser keeps nothing of this web application without asking whether it has changed. A page is made of
+        // modules that have to be of one version; left to keep them for a time of its own choosing, a browser has
+        // the files of two versions after an upgrade, and a page that stays blank. "no-cache" lets it keep a file
+        // and makes it ask, which is answered without sending the file again. What is not to be kept at all (the
+        // answers of the API) says so itself, after this.
+        resp.setHeader("Cache-Control", "no-cache");
 
         chain.doFilter(request, response);
     }

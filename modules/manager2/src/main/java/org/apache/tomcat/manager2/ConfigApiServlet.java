@@ -23,18 +23,23 @@ import java.io.Serial;
 import java.io.StringWriter;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.net.InetAddress;
 import java.net.URL;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -43,14 +48,17 @@ import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
+import org.apache.catalina.Authenticator;
 import org.apache.catalina.Cluster;
 import org.apache.catalina.Container;
 import org.apache.catalina.ContainerServlet;
 import org.apache.catalina.Context;
 import org.apache.catalina.Engine;
 import org.apache.catalina.Executor;
+import org.apache.catalina.Globals;
 import org.apache.catalina.Host;
 import org.apache.catalina.Lifecycle;
+import org.apache.catalina.LifecycleException;
 import org.apache.catalina.LifecycleListener;
 import org.apache.catalina.Loader;
 import org.apache.catalina.Manager;
@@ -70,6 +78,7 @@ import org.apache.catalina.core.StandardServer;
 import org.apache.catalina.core.StandardService;
 import org.apache.catalina.core.StandardThreadExecutor;
 import org.apache.catalina.core.StandardWrapper;
+import org.apache.catalina.core.ThreadLocalLeakPreventionListener;
 import org.apache.catalina.deploy.NamingResourcesImpl;
 import org.apache.catalina.ha.CatalinaCluster;
 import org.apache.catalina.ha.ClusterDeployer;
@@ -84,6 +93,7 @@ import org.apache.catalina.realm.RealmBase;
 import org.apache.catalina.session.ManagerBase;
 import org.apache.catalina.startup.Bootstrap;
 import org.apache.catalina.startup.ContextConfig;
+import org.apache.catalina.startup.FailedContext;
 import org.apache.catalina.startup.HostConfig;
 import org.apache.catalina.storeconfig.IStoreFactory;
 import org.apache.catalina.storeconfig.StandardContextSF;
@@ -113,10 +123,14 @@ import org.apache.catalina.tribes.transport.ReplicationTransmitter;
 import org.apache.catalina.util.ContextName;
 import org.apache.catalina.util.LifecycleBase;
 import org.apache.catalina.util.SessionIdGeneratorBase;
+import org.apache.catalina.valves.RemoteCIDRValve;
+import org.apache.catalina.valves.RemoteHostValve;
+import org.apache.catalina.valves.RequestFilterValve;
 import org.apache.coyote.AbstractProtocol;
 import org.apache.coyote.UpgradeProtocol;
 import org.apache.coyote.http11.AbstractHttp11Protocol;
 import org.apache.coyote.http2.Http2Protocol;
+import org.apache.tomcat.util.IntrospectionUtils;
 import org.apache.tomcat.util.descriptor.web.ContextEjb;
 import org.apache.tomcat.util.descriptor.web.ContextEnvironment;
 import org.apache.tomcat.util.descriptor.web.ContextLocalEjb;
@@ -127,7 +141,6 @@ import org.apache.tomcat.util.descriptor.web.ContextService;
 import org.apache.tomcat.util.descriptor.web.ResourceBase;
 import org.apache.tomcat.util.http.CookieProcessor;
 import org.apache.tomcat.util.http.CookieProcessorBase;
-import org.apache.tomcat.util.json.JSONParser;
 import org.apache.tomcat.util.modeler.AttributeInfo;
 import org.apache.tomcat.util.modeler.ManagedBean;
 import org.apache.tomcat.util.modeler.Registry;
@@ -151,12 +164,14 @@ import org.apache.tomcat.util.net.SSLHostConfigPreSharedKey;
  * <p>
  * <b>Lifecycle operations.</b> Not every change takes effect until the affected component is restarted (which
  * attributes apply live is not documented), so the API offers explicit lifecycle operations: {@code start}, {@code
- * stop} and {@code restart} (a stop followed by a start) for every component that implements {@code Lifecycle}. A
- * {@code start} or {@code stop} of a component that would interrupt access to this web application (the server itself,
- * the service, engine, host or context that route it, the connector that serves it and the wrappers of the context it
- * runs in) is refused (403 {@code SELF_COMPONENT}): the request would lose its way back. A {@code restart} of such a
- * component is still allowed: the client's connection may be interrupted during the operation, but the component is
- * running again at the end and the client reconnects (re-logging in when the admin session was reset by the restart).
+ * stop} and {@code restart} (a stop followed by a start) for every component that implements {@code Lifecycle}, except
+ * the server: it cannot be restarted from inside, as stopping it ends a standalone Tomcat (400 {@code
+ * SERVER_COMPONENT}). A {@code start} or {@code stop} of a component that would interrupt access to this web
+ * application (the service, engine, host or context that route it, the connector that serves it and the wrappers of
+ * the context it runs in) is refused (403 {@code SELF_COMPONENT}): the request would lose its way back. A {@code
+ * restart} of such a component is still allowed: the client's connection may be interrupted during the operation, but
+ * the component is running again at the end and the client reconnects (re-logging in when the admin session was reset
+ * by the restart).
  * <p>
  * <b>Contexts keep their storage location</b> when the configuration is persisted, mirroring regular StoreConfig
  * behavior: a context that is backed by its own configuration file (its {@code META-INF/context.xml} or
@@ -167,8 +182,8 @@ import org.apache.tomcat.util.net.SSLHostConfigPreSharedKey;
  * would be rewritten, without touching the configuration on disk.
  * <p>
  * <b>Node addressing.</b> Every node of the tree carries a path based {@code id} made of named segments (URL encoded,
- * where a {@code /} inside a value - e.g. in a context path - is written as {@code +}) and, for components that have no
- * name (valves, connectors, listeners), a positional index:
+ * where a {@code /} inside a value - e.g. in the name of a context - is written as {@code +}) and, for components that
+ * have no name (valves, connectors, listeners), a positional index:
  *
  * <pre>
  *   server
@@ -176,15 +191,15 @@ import org.apache.tomcat.util.net.SSLHostConfigPreSharedKey;
  *   server/service/{s}/engine/{name}
  *   server/service/{s}/engine/{e}/host/{name}
  *   server/service/{s}/engine/{e}/host/{h}/alias/{alias}
- *   server/service/{s}/engine/{e}/host/{h}/context/{path}
- *   server/service/{s}/engine/{e}/host/{h}/context/{p}/wrapper/{name}
- *   server/service/{s}/engine/{e}/host/{h}/context/{p}/valve/{index}
- *   server/service/{s}/engine/{e}/host/{h}/context/{p}/manager/0
- *   server/service/{s}/engine/{e}/host/{h}/context/{p}/manager/0/sessionIdGenerator/0
- *   server/service/{s}/engine/{e}/host/{h}/context/{p}/resources/0
- *   server/service/{s}/engine/{e}/host/{h}/context/{p}/loader/0
- *   server/service/{s}/engine/{e}/host/{h}/context/{p}/cookieProcessor/0
- *   server/service/{s}/engine/{e}/host/{h}/context/{p}/namingResources/0
+ *   server/service/{s}/engine/{e}/host/{h}/context/{name}
+ *   server/service/{s}/engine/{e}/host/{h}/context/{c}/wrapper/{name}
+ *   server/service/{s}/engine/{e}/host/{h}/context/{c}/valve/{index}
+ *   server/service/{s}/engine/{e}/host/{h}/context/{c}/manager/0
+ *   server/service/{s}/engine/{e}/host/{h}/context/{c}/manager/0/sessionIdGenerator/0
+ *   server/service/{s}/engine/{e}/host/{h}/context/{c}/resources/0
+ *   server/service/{s}/engine/{e}/host/{h}/context/{c}/loader/0
+ *   server/service/{s}/engine/{e}/host/{h}/context/{c}/cookieProcessor/0
+ *   server/service/{s}/engine/{e}/host/{h}/context/{c}/namingResources/0
  *   server/namingResources/0
  *   server/namingResources/0/resource/{name}
  *   server/namingResources/0/resourceLink/{name}
@@ -193,7 +208,7 @@ import org.apache.tomcat.util.net.SSLHostConfigPreSharedKey;
  *   server/namingResources/0/ejb/{name}
  *   server/namingResources/0/localEjb/{name}
  *   server/namingResources/0/serviceRef/{name}
- *   server/service/{s}/engine/{e}/host/{h}/context/{p}/namingResources/0/resource/{name}
+ *   server/service/{s}/engine/{e}/host/{h}/context/{c}/namingResources/0/resource/{name}
  *   ...
  *   server/service/{s}/engine/{e}/host/{h}/valve/{index}
  *   server/service/{s}/engine/{e}/valve/{index}
@@ -204,13 +219,15 @@ import org.apache.tomcat.util.net.SSLHostConfigPreSharedKey;
  *   server/service/{s}/connector/{i}/sslHostConfig/{h}/preSharedKey/{index}
  *   server/service/{s}/connector/{i}/upgradeProtocol/{index}
  *   server/service/{s}/executor/{name}
- *   server/service/{s}/valve/{index}
  *   server/service/{s}/listener/{index}
- *   server/valve/{index}
  *   server/listener/{index}
  * </pre>
  *
- * The tree endpoint generates these ids; clients only echo them back.
+ * The tree endpoint generates these ids; clients only echo them back. A node has no other id than the one the tree
+ * gives it. The name of a context is the name its host holds
+ * it under: the context path, followed by {@code ##} and the version for a versioned web application ({@code /app##2},
+ * written as {@code +app%23%232}). The context path is not used: the versions of a web application that are deployed
+ * side by side share it.
  * <p>
  * <b>Attributes.</b> The property list of a node is derived from the modeler MBean descriptor of the component's class
  * (the same contract that defines the {@code Catalina:*} MBeans). The TLS components ({@code SSLHostConfig},
@@ -228,18 +245,20 @@ import org.apache.tomcat.util.net.SSLHostConfigPreSharedKey;
  * resources of a running context is refused (the context must be stopped first). The manager's session id generator is
  * replaced the same way.
  * <p>
- * <b>TLS.</b> Adding an {@code sslHostConfig} to a connector enables TLS on that connector. The TLS state of a running
- * connector only takes effect when the connector is restarted, so the operations that change it (add or remove an
- * {@code sslHostConfig}, add or remove a {@code certificate} or {@code preSharedKey}) restart the affected connector
- * and roll back the change
- * if the restart fails (for example because the keystore does not exist or the password is wrong). The connector that
- * hosts this web application itself is never touched.
+ * <b>TLS.</b> Adding an {@code sslHostConfig} to a connector enables TLS on that connector. On a connector that holds
+ * its port, the operations that change the TLS state (add or remove an {@code sslHostConfig}, add or remove a
+ * {@code certificate} or {@code preSharedKey}, change one of their attributes) are applied at once and without a
+ * restart of the connector: the TLS configuration of its endpoint is initialised, or the configuration of the host is
+ * loaded again, which is also what validates it, and the change is rolled back when that fails (for example because
+ * the keystore does not exist or the password is wrong). The connector that the request arrived on is never touched:
+ * the answer has to travel back on it.
  * <p>
  * <b>Upgrade protocols.</b> A connector whose protocol handler is the HTTP/1.1 variant can carry upgrade protocols (the
  * {@code UpgradeProtocol} interface; the only implementation shipped with Tomcat is the HTTP/2 one,
- * {@code org.apache.coyote.http2.Http2Protocol}). An upgrade protocol is only referenced when the connector is
- * initialised, so adding one does not change a running connector: it becomes active the next time the connector is
- * (re)started (see the lifecycle operations). No live activation is attempted.
+ * {@code org.apache.coyote.http2.Http2Protocol}). A connector reads its upgrade protocols once, when it is initialised,
+ * which is when Tomcat starts: adding one does not change a running connector, and stopping and starting the
+ * connector does not initialise it again. The new protocol is used from the next start of Tomcat, and the answer says
+ * so. No live activation is attempted.
  * <p>
  * <b>JNDI naming resources.</b> The server and every context have a {@code namingResources} node (a
  * {@code NamingResourcesImpl}) that holds the JNDI entries: {@code resource}, {@code resourceLink},
@@ -272,15 +291,40 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
     private static final Pattern SAFE_NAME = Pattern.compile("[A-Za-z0-9._-]+");
 
     /**
+     * The name of the host of a TLS configuration: a host name, or one that stands for the hosts of a domain
+     * ({@code *.example.com}), which is how Tomcat finds the configuration for a host that has none of its own.
+     */
+    private static final Pattern TLS_HOST_NAME = Pattern.compile("(\\*\\.)?[A-Za-z0-9._-]+");
+
+    /**
      * The attribute types that can be edited through the API.
      */
     private static final Set<String> EDITABLE_TYPES = Set.of("boolean", "int", "long", "short", "byte", "float",
             "double", "java.lang.String", "[Ljava.lang.String;");
 
     /**
+     * The attribute types whose values are written to the log with a change (see {@link #auditAttribute}).
+     */
+    private static final Set<String> AUDITED_VALUE_TYPES = Set.of("boolean", "int", "long", "short", "byte", "float",
+            "double");
+
+    /**
      * Attribute names whose update requires a type to confirm (renames and the like).
      */
     private static final Set<String> RISKY_ATTRIBUTES = Set.of("name", "path", "defaultHost");
+
+    /**
+     * The node types whose component implements {@code Lifecycle} without having a life of its own: it is started and
+     * stopped by the component it belongs to, and stopped alone it takes that component apart while it runs. A class
+     * loader that is stopped leaves the application without its classes, and one that is started again is a new class
+     * loader that the loaded servlets do not belong to. Stopped resources leave the application without its files.
+     * Stopping the naming resources of the server closes every shared resource (the database pools) and leaves the
+     * closed objects bound; those of a context would look for their resources in the naming context of this web
+     * application. A lifecycle listener that has a lifecycle is the listener that keeps the request mapping up to
+     * date: stopped, it misses every later deployment.
+     */
+    private static final Set<String> DEPENDENT_LIFECYCLE_TYPES = Set.of("loader", "resources", "namingResources",
+            "listener");
 
     /**
      * The cluster sub component types. They are excluded from the generic "accepts a lifecycle listener" flag: only the
@@ -291,10 +335,25 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             "transport", "interceptor", "deployer", "clusterManager", "clusterValve", "clusterListener", "member");
 
     /**
-     * The maximum number of nested Realm levels, the same bound the XML parser applies to Realm elements
-     * (org.apache.catalina.startup.RealmRuleSet).
+     * The parts a cluster is wired with when it starts. They are put in place, and taken out, by plain setters: the
+     * cluster and its channel only keep the reference, and start and connect what they hold when they are started.
+     * On a running cluster a part that is replaced goes on running (the old channel stays a member of the group)
+     * while the new one is never started and has none of the listeners of the cluster, an added interceptor or valve
+     * is never put to work, and a part that is removed leaves the cluster with nothing where it expects one:
+     * replication stops, without an error. These parts are only changed while the cluster is stopped. The template
+     * of the session managers and the listeners of the cluster are read when they are needed and can be changed at
+     * any time.
      */
-    private static final int MAX_NESTED_REALM_LEVELS = 3;
+    private static final Set<String> CLUSTER_WIRING_TYPES = Set.of("channel", "membership", "sender", "receiver",
+            "transport", "interceptor", "deployer", "clusterValve");
+
+    /**
+     * How many Realm elements inside each other server.xml is read with. It is the bound of
+     * org.apache.catalina.startup.RealmRuleSet, which keeps it to itself, so it is read from the system property
+     * that sets it there.
+     */
+    private static final int MAX_NESTED_REALM_LEVELS =
+            Integer.getInteger("org.apache.catalina.startup.RealmRuleSet.MAX_NESTED_REALM_LEVELS", 3).intValue();
 
 
     private transient Wrapper wrapper = null;
@@ -349,7 +408,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
                 Api.json(response, payload);
             } else if (path.startsWith("/api/config/node/")) {
                 NodeRef ref = resolve(path.substring("/api/config/node/".length()));
-                Api.json(response, node(ref));
+                Api.json(response, node(request, ref));
             } else if ("/api/config/store/preview".equals(path)) {
                 preview(response);
             } else {
@@ -369,25 +428,31 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             throws ServletException, IOException {
 
         String path = path(request);
-        Map<String, Object> body = readJson(request);
 
         try {
+            Map<String, Object> body = Api.readJson(request);
             requireServer();
             if ("/api/config/attribute".equals(path)) {
-                updateAttribute(response, body);
+                Context changed = enclosingContext(string(body.get("id")));
+                updateAttribute(request, response, body);
+                markModified(changed);
             } else if ("/api/config/child".equals(path)) {
-                addChild(response, body);
+                Context changed = enclosingContext(string(body.get("parent")));
+                addChild(request, response, body);
+                markModified(changed);
             } else if ("/api/config/store".equals(path)) {
                 store(response);
             } else if ("/api/config/lifecycle".equals(path)) {
-                lifecycle(response, body);
+                lifecycle(request, response, body);
             } else {
                 Api.notFound(response);
             }
         } catch (ConfigException e) {
             Api.error(response, e.status, e.code, e.getMessage());
         } catch (IllegalArgumentException e) {
-            Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "INVALID_JSON", e.getMessage());
+            // A body that is not JSON, or an argument that a component refused: the code says which
+            Api.error(response, HttpServletResponse.SC_BAD_REQUEST,
+                    e instanceof Api.InvalidJson ? "INVALID_JSON" : "INVALID_VALUE", e.getMessage());
         } catch (Exception e) {
             log(Strings.sm().getString("manager2.error.config"), e);
             throw new ServletException(e);
@@ -404,15 +469,19 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         try {
             requireServer();
             if ("/api/config/child".equals(path)) {
-                Map<String, Object> body = readJson(request);
-                removeChild(response, body);
+                Map<String, Object> body = Api.readJson(request);
+                Context changed = enclosingContext(string(body.get("id")));
+                removeChild(request, response, body);
+                markModified(changed);
             } else {
                 Api.notFound(response);
             }
         } catch (ConfigException e) {
             Api.error(response, e.status, e.code, e.getMessage());
         } catch (IllegalArgumentException e) {
-            Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "INVALID_JSON", e.getMessage());
+            // A body that is not JSON, or an argument that a component refused: the code says which
+            Api.error(response, HttpServletResponse.SC_BAD_REQUEST,
+                    e instanceof Api.InvalidJson ? "INVALID_JSON" : "INVALID_VALUE", e.getMessage());
         } catch (Exception e) {
             log(Strings.sm().getString("manager2.error.config"), e);
             throw new ServletException(e);
@@ -489,14 +558,16 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
                     Map<String, Object> entry = new LinkedHashMap<>();
                     entry.put("id", id + "/alias/" + enc(alias));
                     entry.put("type", "alias");
-                    entry.put("className", String.class.getName());
+                    // No class: an alias is a name, and the class of a name says nothing about the server.
                     entry.put("name", alias);
                     entry.put("children", new ArrayList<Map<String, Object>>());
                     children.add(entry);
                 }
                 for (Container child : host.findChildren()) {
                     if (child instanceof Context context) {
-                        children.add(build(context, id + "/context/" + encContextPath(context.getPath()), "context"));
+                        // The name is unique within the host, the path is not: the versions of a web application
+                        // that are deployed side by side share the path.
+                        children.add(build(context, id + "/context/" + encContextName(context.getName()), "context"));
                     }
                 }
                 children.addAll(childrenOfRealm(host, id));
@@ -506,17 +577,20 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             }
             case "context" -> {
                 Context context = (Context) component;
-                for (Container child : context.findChildren()) {
-                    if (child instanceof Wrapper wrapper) {
-                        children.add(build(wrapper, id + "/wrapper/" + enc(wrapper.getName()), "wrapper"));
+                // What stands in for an application that could not be deployed has none of the parts of one.
+                if (!isPlaceholder(context)) {
+                    for (Container child : context.findChildren()) {
+                        if (child instanceof Wrapper wrapper) {
+                            children.add(build(wrapper, id + "/wrapper/" + enc(wrapper.getName()), "wrapper"));
+                        }
                     }
+                    children.addAll(childrenOfRealm(context, id));
+                    children.addAll(childrenOfCluster(context, id));
+                    children.addAll(childrenOfContextComponents(context, id));
+                    children.add(build(context.getNamingResources(), id + "/namingResources/0", "namingResources"));
+                    children.addAll(childrenOfValves(context, id));
+                    children.addAll(childrenOfListeners((LifecycleBase) context, id));
                 }
-                children.addAll(childrenOfRealm(context, id));
-                children.addAll(childrenOfCluster(context, id));
-                children.addAll(childrenOfContextComponents(context, id));
-                children.add(build(context.getNamingResources(), id + "/namingResources/0", "namingResources"));
-                children.addAll(childrenOfValves(context, id));
-                children.addAll(childrenOfListeners((LifecycleBase) context, id));
             }
             case "connector" -> {
                 Connector connector = (Connector) component;
@@ -729,7 +803,33 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             int separator = handler != null ? handler.lastIndexOf('.') : -1;
             protocol = (separator >= 0) ? handler.substring(separator + 1) : "connector";
         }
-        return protocol + " (port " + connector.getPort() + ")";
+        // The port the connector listens on, when it does. The setting can be another one: a connector opens its
+        // port when Tomcat starts and keeps it (see bindNote).
+        int port = connector.getLocalPort();
+        return protocol + " (port " + (port > 0 ? port : connector.getPortWithOffset()) + ")";
+    }
+
+
+    /**
+     * The settings that say where a connector listens. It reads them when it opens its port, which is when Tomcat
+     * starts: stopping and starting the connector keeps the port open.
+     */
+    private static final Set<String> BIND_ATTRIBUTES = Set.of("port", "portOffset", "address");
+
+
+    /**
+     * What has to be said about a change of where a connector listens, when it is listening: the change is stored
+     * (and written by a save), and the connector stays where it is until Tomcat is started again. Without it the
+     * answer would read as if the connector had moved.
+     *
+     * @return the note, or {@code null} when the change needs none
+     */
+    private static String bindNote(Object component, String attribute) {
+        if (component instanceof Connector connector && BIND_ATTRIBUTES.contains(attribute) &&
+                connector.getLocalPort() > 0) {
+            return Strings.sm().getString("manager2.configConnectorStays", String.valueOf(connector.getLocalPort()));
+        }
+        return null;
     }
 
 
@@ -751,7 +851,10 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
 
     private List<Map<String, Object>> childrenOfValves(Container container, String parentId) {
         List<Map<String, Object>> result = new ArrayList<>();
-        Valve[] valves = container.getPipeline().getValves();
+        Pipeline pipeline = container.getPipeline();
+        Valve[] valves = pipeline.getValves();
+        // The valves are listed in the order of the pipeline, which ends with the basic valve.
+        Valve basic = pipeline.getBasic();
         for (int i = 0; i < valves.length; i++) {
             Valve valve = valves[i];
             Map<String, Object> entry = new LinkedHashMap<>();
@@ -759,7 +862,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             entry.put("type", "valve");
             entry.put("className", valve.getClass().getName());
             entry.put("name", valve.getClass().getSimpleName());
-            entry.put("basic", Boolean.valueOf(i == 0));
+            entry.put("basic", Boolean.valueOf(valve == basic));
             entry.put("children", new ArrayList<Map<String, Object>>());
             result.add(entry);
         }
@@ -1114,8 +1217,12 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             case "host" -> ((Host) component).getName();
             case "context" -> {
                 // The root context has the empty path; display it as "/".
-                String path = ((Context) component).getPath();
-                yield path.isEmpty() ? "/" : path;
+                Context context = (Context) component;
+                String path = context.getPath().isEmpty() ? "/" : context.getPath();
+                // The versions of a web application that are deployed side by side share the path. The version
+                // tells them apart, as in "/app##2".
+                String version = context.getWebappVersion();
+                yield version == null || version.isEmpty() ? path : path + "##" + version;
             }
             case "wrapper" -> ((Wrapper) component).getName();
             case "executor" -> ((Executor) component).getName();
@@ -1134,7 +1241,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
     // --------------------------------------------------------- Node details
 
 
-    private Map<String, Object> node(NodeRef ref) throws ConfigException {
+    private Map<String, Object> node(HttpServletRequest request, NodeRef ref) throws ConfigException {
 
         Object component = ref.component;
 
@@ -1142,7 +1249,12 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         out.put("id", ref.id);
         out.put("type", ref.type);
         out.put("name", ref.aliasValue != null ? ref.aliasValue : displayName(component, ref.type));
-        out.put("className", component.getClass().getName());
+        // An alias is a name of its host and not a component: it has no class to report (the class of the name
+        // itself, java.lang.String, was shown by the page as if it were one).
+        if (ref.aliasValue == null) {
+            out.put("className", component.getClass().getName());
+        }
+        out.put("ref", markOf(ref));
         if (component instanceof Lifecycle lifecycle) {
             out.put("state", lifecycle.getState().toString());
         }
@@ -1152,13 +1264,17 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         // Whether a lifecycle listener can be added to this component.
         // Not derivable on the client for a listener node, whose class may
         // or may not implement Lifecycle (e.g. a valve used as a listener).
-        // An alias is excluded: its component is the parent host (an alias
-        // is just a name, not a component that holds listeners).
-        out.put("acceptsListener",
-                !"alias".equals(ref.type) && !CLUSTER_SUB_TYPES.contains(ref.type) && component instanceof Lifecycle);
-        // Whether the component has a lifecycle (and therefore supports
-        // the start / stop / restart operations).
-        if (component instanceof Lifecycle) {
+        // An alias is excluded: it is just a name of its host, not a
+        // component that holds listeners.
+        out.put("acceptsListener", !"alias".equals(ref.type) && !CLUSTER_SUB_TYPES.contains(ref.type) &&
+                component instanceof Lifecycle && !isPlaceholder(component));
+        // Whether the component supports the start / stop / restart
+        // operations: it has a lifecycle, it is not the server, which
+        // cannot be restarted from inside, and it is not a part that is
+        // started and stopped by the component it belongs to (see the
+        // lifecycle operations).
+        if (component instanceof Lifecycle && !"server".equals(ref.type) &&
+                !DEPENDENT_LIFECYCLE_TYPES.contains(ref.type) && !isPlaceholder(component)) {
             out.put("lifecycle", Boolean.TRUE);
             // Whether a start or stop of the component would interrupt
             // access to this web application (only a restart is allowed
@@ -1166,7 +1282,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             // Not derivable on the client for the service, the engine
             // and the connector (which of them route the requests of
             // this web application is a server-side decision).
-            if (affectsSelf(ref)) {
+            if (affectsSelf(ref, request)) {
                 out.put("affectsSelf", Boolean.TRUE);
             }
         }
@@ -1230,6 +1346,11 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
                     if (!attribute.isReadable()) {
                         continue;
                     }
+                    // The descriptor of a connector lists the attributes of every protocol. The ones that the
+                    // protocol of this connector does not have are not its attributes.
+                    if (component instanceof Connector connector && !hasProperty(connector, attribute, "get", "is")) {
+                        continue;
+                    }
                     Map<String, Object> entry = new LinkedHashMap<>();
                     entry.put("name", attribute.getName());
                     entry.put("type", attribute.getType());
@@ -1244,8 +1365,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
                     if (description != null) {
                         entry.put("description", description);
                     }
-                    entry.put("writable",
-                            Boolean.valueOf(attribute.isWriteable() && EDITABLE_TYPES.contains(attribute.getType())));
+                    entry.put("writable", Boolean.valueOf(isWritable(component, attribute)));
                     entry.put("value", jsonSafe(readValue(component, attribute)));
                     properties.add(entry);
                 }
@@ -1261,9 +1381,23 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         }
         out.put("properties", properties);
 
-        // The direct children of this node (one level, no recursion)
-        Map<String, Object> built = build(component, ref.id, ref.type);
-        out.put("children", built.get("children"));
+        // The direct children of this node, each without what is below it: that is in the tree. (The whole part of
+        // the tree below the node was sent with it, so that the detail of the server was the tree once more.)
+        List<Map<String, Object>> children = new ArrayList<>();
+        if (build(component, ref.id, ref.type).get("children") instanceof List<?> below) {
+            for (Object child : below) {
+                if (child instanceof Map<?, ?> entry) {
+                    Map<String, Object> shallow = new LinkedHashMap<>();
+                    for (Map.Entry<?, ?> field : entry.entrySet()) {
+                        if (!"children".equals(field.getKey())) {
+                            shallow.put(String.valueOf(field.getKey()), field.getValue());
+                        }
+                    }
+                    children.add(shallow);
+                }
+            }
+        }
+        out.put("children", children);
         return out;
     }
 
@@ -1290,6 +1424,85 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
 
 
     private static Object readValue(Object component, AttributeInfo attribute) {
+        PreviousValue current = previousValue(component, attribute);
+        return current == null ? null : current.value();
+    }
+
+
+    /**
+     * Whether the attribute can be changed: the descriptor of the component says so, its type is one that can be
+     * edited, and the component has a way to set it. The descriptors list about a hundred attributes as writable for
+     * which the component has no setter (the MBean of the component answers them, or nothing does).
+     */
+    private static boolean isWritable(Object component, AttributeInfo attribute) {
+        if (!attribute.isWriteable() || !EDITABLE_TYPES.contains(attribute.getType())) {
+            return false;
+        }
+        // An engine, a host, an application and a servlet are known by the name they had when they were added: the
+        // parent keeps its children by that name, and so do the mapper and JMX. The setter only stores a new name
+        // (and a new path of an application): nothing would find the component under the name it then shows.
+        if (component instanceof Container && ("name".equals(attribute.getName()) ||
+                (component instanceof Context && "path".equals(attribute.getName())))) {
+            return false;
+        }
+        if (component instanceof Connector connector) {
+            return hasProperty(connector, attribute, "set");
+        }
+        return setter(component, attribute) != null;
+    }
+
+
+    /**
+     * Whether a connector has the attribute. A connector hands most of its attributes on to its protocol handler (the
+     * number of threads, the timeouts, the queue of waiting connections) and has no method of its own for them. Like
+     * the MBean of the connector, this servlet therefore reads and writes the attributes of a connector by name, on
+     * the connector and through it on the protocol handler, and an attribute exists when one of the two has a method
+     * for it.
+     */
+    private static boolean hasProperty(Connector connector, AttributeInfo attribute, String... prefixes) {
+        Object handler = connector.getProtocolHandler();
+        for (String prefix : prefixes) {
+            String method = prefix + capitalize(attribute.getName());
+            int parameters = "set".equals(prefix) ? 1 : 0;
+            if (hasMethod(connector.getClass(), method, parameters) ||
+                    (handler != null && hasMethod(handler.getClass(), method, parameters))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+
+    private static boolean hasMethod(Class<?> type, String name, int parameters) {
+        for (Method method : type.getMethods()) {
+            if (method.getName().equals(name) && method.getParameterCount() == parameters) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+
+    /**
+     * The method that sets the attribute, or {@code null} when the component has none.
+     */
+    private static Method setter(Object component, AttributeInfo attribute) {
+        String method = attribute.getSetMethod();
+        if (method == null) {
+            method = "set" + capitalize(attribute.getName());
+        }
+        try {
+            return component.getClass().getMethod(method, classForType(attribute.getType()));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+
+    /**
+     * The method that reads the attribute, or {@code null} when the component has none.
+     */
+    private static Method getter(Object component, AttributeInfo attribute) {
         String method = attribute.getGetMethod();
         if (method == null) {
             method = ("boolean".equals(attribute.getType()) || attribute.isIs())
@@ -1297,8 +1510,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
                     : "get" + capitalize(attribute.getName());
         }
         try {
-            Method m = component.getClass().getMethod(method);
-            return m.invoke(component);
+            return component.getClass().getMethod(method);
         } catch (Exception e) {
             return null;
         }
@@ -1420,6 +1632,17 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             new ExplicitAttribute("delegate", "boolean", true),
             new ExplicitAttribute("loaderClass", "java.lang.String", true),
             new ExplicitAttribute("jakartaConverter", "java.lang.String", true));
+
+
+    /**
+     * What is known about an application that could not be deployed (see {@link #isPlaceholder}): where it would be
+     * and where its files are. None of it can be changed here.
+     */
+    private static final List<ExplicitAttribute> FAILED_CONTEXT_ATTRIBUTES = List.of(
+            new ExplicitAttribute("path", "java.lang.String", false),
+            new ExplicitAttribute("webappVersion", "java.lang.String", false),
+            new ExplicitAttribute("docBase", "java.lang.String", false),
+            new ExplicitAttribute("configFile", "java.lang.String", false));
 
 
     private static final List<ExplicitAttribute> COOKIE_PROCESSOR_ATTRIBUTES = List.of(
@@ -1815,6 +2038,9 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
      * modeler descriptor (or is not one of the explicitly supported classes).
      */
     private static ExplicitSpec explicitAttributes(Object component, String type) {
+        if (isPlaceholder(component)) {
+            return new ExplicitSpec("failedContext", FAILED_CONTEXT_ATTRIBUTES);
+        }
         if ("sslHostConfig".equals(type)) {
             return new ExplicitSpec("sslHostConfig", SSL_HOST_CONFIG_ATTRIBUTES);
         }
@@ -1861,6 +2087,27 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             return new ExplicitSpec(type, namingEntryAttributes(component, type));
         }
         return new ExplicitSpec(type, List.of());
+    }
+
+
+    /**
+     * The names in the attribute list that this servlet keeps by hand for a component, each with whether the
+     * attribute can be changed. For the test that compares these lists with the classes of Tomcat they stand for
+     * ({@code TestManager2AttributeLists}): a list goes out of step with its class without anybody noticing.
+     *
+     * @param component the component
+     * @param type      the type of its node
+     *
+     * @return the names, in the order of the list; empty for a component whose attributes are not listed here
+     */
+    static Map<String, Boolean> explicitAttributeNames(Object component, String type) {
+        Map<String, Boolean> names = new LinkedHashMap<>();
+        for (ExplicitAttribute attribute : explicitAttributes(component, type).attributes()) {
+            if (!attribute.isParam()) {
+                names.put(attribute.getName(), Boolean.valueOf(attribute.isWritable()));
+            }
+        }
+        return names;
     }
 
 
@@ -2043,7 +2290,8 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
 
     /**
      * A resolved tree node: the component, its parent (if it has one), the node type and, for alias nodes, the alias
-     * value.
+     * value. An alias is a name and not a component, so the component of an alias node is that name and its parent is
+     * the host.
      */
     private static final class NodeRef {
 
@@ -2091,10 +2339,16 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             }
             String kind = segments[i];
             String value = dec(segments[i + 1]);
+            if (isPlaceholder(current)) {
+                // Nothing is below what stands in for an application that could not be deployed.
+                throw notFound();
+            }
 
             switch (kind) {
                 case "service" -> {
-                    Service service = server.findService(value);
+                    // Where the tree has it: directly below the server. It was accepted after anything, so that
+                    // "server/service/A/engine/A/service/B" was one more id of the service B.
+                    Service service = current == server ? server.findService(value) : null;
                     if (service == null) {
                         throw notFound();
                     }
@@ -2102,8 +2356,9 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
                     current = service;
                 }
                 case "engine" -> {
+                    // By its name, as the tree writes it: any text led to the engine of the service.
                     if (!(current instanceof StandardService service) ||
-                            !(service.getContainer() instanceof Engine engine)) {
+                            !(service.getContainer() instanceof Engine engine) || !engine.getName().equals(value)) {
                         throw notFound();
                     }
                     parent = current;
@@ -2139,10 +2394,16 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
                     if (!(current instanceof Host host)) {
                         throw notFound();
                     }
-                    if (!Arrays.asList(host.findAliases()).contains(value)) {
+                    // The name is the end of the id, there is nothing below an alias: whatever followed was not
+                    // looked at, so that an alias had as many ids as one cared to write.
+                    if (!Arrays.asList(host.findAliases()).contains(value) || i + 2 < segments.length) {
                         throw notFound();
                     }
-                    return new NodeRef(host, host, "alias", value, id);
+                    // An alias is one more name of its host, not a component of its own: the node is the name, and
+                    // the host is only its parent. If the node were the host, everything that is addressed to the
+                    // alias would reach the host: its attributes, its children, and a stop that the host refuses
+                    // when it is asked directly.
+                    return new NodeRef(value, host, "alias", value, id);
                 }
                 case "valve" -> {
                     if (!(current instanceof Container container)) {
@@ -2412,7 +2673,8 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
                     current = namingResources.findService(value);
                 }
                 case "cluster" -> {
-                    if (!(current instanceof Container container) || ownCluster(container) == null) {
+                    if (!(current instanceof Container container) || ownCluster(container) == null ||
+                            index(value) != 0) {
                         throw notFound();
                     }
                     parent = current;
@@ -2587,15 +2849,98 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
     }
 
 
+    /**
+     * A new object of a class of the server that a request names, when the class is of the kind that is asked for.
+     * The class is found without being made ready, and it is looked at before anything of it runs: made ready and
+     * constructed first and looked at afterwards, any class of the server with a constructor without parameters ran
+     * what it does at loading and at construction for a request that then was refused.
+     * <p>
+     * These are classes of the server: the class loader of this web application is never used for them.
+     *
+     * @param <T>       the kind of object
+     * @param className the name of the class
+     * @param kind      what the class has to be
+     *
+     * @return the new object
+     *
+     * @throws ReflectiveOperationException when there is no such class, it is of another kind, or it cannot be made
+     *                                          ready or constructed
+     */
+    private <T> T create(String className, Class<T> kind) throws ReflectiveOperationException {
+        try {
+            Class<?> found = Class.forName(className, false, server.getClass().getClassLoader());
+            if (!kind.isAssignableFrom(found)) {
+                throw new ClassNotFoundException(className);
+            }
+            return kind.cast(found.getConstructor().newInstance());
+        } catch (LinkageError e) {
+            throw new ReflectiveOperationException(e);
+        }
+    }
+
+
     private static ConfigException notFound() {
         return new ConfigException(HttpServletResponse.SC_NOT_FOUND, "NOT_FOUND",
                 Strings.sm().getString("manager2.configNotFound"));
     }
 
 
+    /**
+     * A mark of the component that a node stands for at this moment. Valves, listeners, connectors, certificates and
+     * other parts that have no name are addressed by their position, and a position is another component after one
+     * before it was removed or added: by a second administrator, in another tab, or by the server itself. A page
+     * that still shows the old tree would stop, change or remove something else than what it shows. The detail of a
+     * node therefore carries this mark, and a change that sends it back ({@code ref}, or {@code parentRef} for the
+     * parent of a new child) is only made when the id still leads to the component the mark was taken from. The mark
+     * says nothing about the component: it tells two objects apart.
+     */
+    private static String markOf(NodeRef ref) {
+        // An alias is a name of its host and has no object of its own.
+        Object marked = ref.aliasValue != null ? ref.parent : ref.component;
+        String mark = Integer.toHexString(System.identityHashCode(marked));
+        return ref.aliasValue != null ? mark + '-' + Integer.toHexString(ref.aliasValue.hashCode()) : mark;
+    }
+
+
+    /**
+     * Refuse a change when the node is not the component any more that the request was made for (see
+     * {@link #markOf}). A request without a mark is made as it is.
+     */
+    private static void requireSame(NodeRef ref, Object mark) throws ConfigException {
+        if (mark instanceof String expected && !expected.isEmpty() && !expected.equals(markOf(ref))) {
+            throw new ConfigException(HttpServletResponse.SC_CONFLICT, "STALE_ID",
+                    Strings.sm().getString("manager2.configStale", ref.id));
+        }
+    }
+
+
+    /**
+     * Whether the component stands in for an application that could not be deployed. When the context file of an
+     * application cannot be read, the deployer of the host keeps a placeholder for it, so that the application is
+     * listed and can be removed or deployed again. The placeholder has a name, a path, a version, the place of its
+     * files and a state (FAILED), and none of the parts of an application: no pipeline, no JNDI resources, no
+     * manager, loader or resources. It cannot be started. It is listed as it is, with what is known about it, and
+     * can be removed; it is not started, stopped, changed or given parts.
+     */
+    private static boolean isPlaceholder(Object component) {
+        return component instanceof FailedContext;
+    }
+
+
+    private static ConfigException notDeployed(Object placeholder) {
+        return new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "NOT_DEPLOYED",
+                Strings.sm().getString("manager2.configNotDeployed", displayName(placeholder, "context")));
+    }
+
+
+    /**
+     * The position that a part of an id names, or -1 when it names none. A position is written in one way, the way
+     * the tree writes it: "0", and not "00" or "+0".
+     */
     private static int index(String value) {
         try {
-            return Integer.parseInt(value);
+            int index = Integer.parseInt(value);
+            return String.valueOf(index).equals(value) ? index : -1;
         } catch (NumberFormatException e) {
             return -1;
         }
@@ -2605,44 +2950,54 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
     // ------------------------------------------------- Attribute updating
 
 
-    private void updateAttribute(HttpServletResponse response, Map<String, Object> body) throws Exception {
+    /**
+     * Change one attribute of a component. A change that is refused changes nothing: the value is tried on a fresh
+     * instance first where that is possible (see {@link #tryOnFreshInstance}), and when the component itself refuses
+     * it, or when the change would shut out the caller (see {@link #deniesCaller}), the previous value is put back.
+     */
+    private void updateAttribute(HttpServletRequest request, HttpServletResponse response, Map<String, Object> body)
+            throws Exception {
 
         String id = string(body.get("id"));
         String name = string(body.get("name"));
+        Audit.detail("id", id);
+        Audit.detail("attribute", name);
         if (id == null || name == null || name.isEmpty()) {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_ID",
                     Strings.sm().getString("manager2.configInvalidId"));
         }
 
         NodeRef ref = resolve(id);
+        requireSame(ref, body.get("ref"));
         if (!"server".equals(ref.type) && ref.component == selfContext &&
                 ("name".equals(name) || "path".equals(name))) {
             throw new ConfigException(HttpServletResponse.SC_FORBIDDEN, "SELF_COMPONENT",
                     Strings.sm().getString("manager2.configSelfComponent"));
         }
+        // What this web application needs as it is: without the privileged flag its servlets do not load at its next
+        // start, with another document base it is another application then, and a servlet that is marked as
+        // unavailable answers no request.
+        if ((ref.component == selfContext && ("privileged".equals(name) || "docBase".equals(name))) ||
+                ("available".equals(name) && ref.component instanceof Wrapper wrapper &&
+                        wrapper.getParent() == selfContext)) {
+            throw new ConfigException(HttpServletResponse.SC_FORBIDDEN, "SELF_COMPONENT",
+                    Strings.sm().getString("manager2.configSelfAttribute", name));
+        }
 
         // Components without a modeler descriptor take their attributes
         // from the explicit list.
         if (!explicitAttributes(ref.component, ref.type).attributes().isEmpty()) {
-            updateExplicitAttribute(response, ref, name, body);
+            updateExplicitAttribute(request, response, ref, name, body);
             return;
         }
 
-        ManagedBean descriptor = descriptor(ref.component);
-        AttributeInfo attribute = findAttribute(descriptor, name);
-        if (attribute == null) {
-            throw new ConfigException(HttpServletResponse.SC_NOT_FOUND, "ATTRIBUTE_NOT_FOUND",
-                    Strings.sm().getString("manager2.configAttributeNotFound", name));
-        }
-        if (!attribute.isWriteable() || !EDITABLE_TYPES.contains(attribute.getType())) {
-            throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "READ_ONLY",
-                    Strings.sm().getString("manager2.configReadOnly", name));
-        }
+        AttributeInfo attribute = writableAttribute(ref.component, name);
 
         if (RISKY_ATTRIBUTES.contains(name)) {
             String confirm = string(body.get("confirm"));
             // For a context the display name is the (possibly normalized)
-            // context path, which is also what the UI asks to be confirmed.
+            // context path, followed by "##" and the version when the web
+            // application has one.
             String expected = displayName(ref.component, ref.type);
             if (!expected.equals(confirm)) {
                 throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "CONFIRM_REQUIRED",
@@ -2651,11 +3006,240 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         }
 
         Object value = convert(attribute.getType(), body.get("value"));
-        setValue(ref.component, attribute, value);
+        if (ref.component instanceof Valve valve) {
+            tryOnFreshInstance(valve, attribute, value);
+        }
+        // Whether the change could shut out the caller: a valve on the way to this web application that lets him in.
+        boolean guardsCaller = ref.component instanceof Valve valve && onOwnRequestPath(ref.parent) &&
+                !deniesCaller(valve, request);
+        PreviousValue previous = previousValue(ref.component, attribute);
+        try {
+            setValue(ref.component, attribute, value);
+        } catch (ConfigException e) {
+            // A setter may change the component before it notices that the value is not valid (an executor takes a
+            // new thread limit and then hands it to its pool, which may refuse it).
+            if ("SET_FAILED".equals(e.code)) {
+                restoreValue(ref.component, attribute, previous);
+            }
+            throw e;
+        }
+        if (guardsCaller && deniesCaller((Valve) ref.component, request)) {
+            restoreValue(ref.component, attribute, previous);
+            throw new ConfigException(HttpServletResponse.SC_FORBIDDEN, "SELF_LOCKOUT",
+                    Strings.sm().getString("manager2.configSelfLockout", name, request.getRemoteAddr()));
+        }
+        PreviousValue now = previous == null ? null : previousValue(ref.component, attribute);
+        if (now != null) {
+            requireTaken(name, previous.value(), now.value(), value);
+        }
 
-        log(Strings.sm().getString("manager2.configAuditAttribute", name, displayName(ref.component, ref.type),
-                String.valueOf(value)));
-        Api.ok(response, Strings.sm().getString("manager2.configAttributeUpdated", name, displayName(ref.component, ref.type)));
+        auditAttribute(ref, name, attribute.getType(), value);
+        String message = Strings.sm().getString("manager2.configAttributeUpdated", name,
+                displayName(ref.component, ref.type));
+        String note = bindNote(ref.component, name);
+        Api.ok(response, note == null ? message : message + " " + note);
+    }
+
+
+    /**
+     * Check that a component took a new value. A setter that does not take a value does not always say so: the length
+     * of a session id below two is answered with a line in the log, a queue length of zero for a connector with
+     * nothing, and the thread limit of a connector that uses a shared thread pool is kept and never used. The answer
+     * said "updated" all the same. So the value is read again after the change: when it is what it was before, and
+     * that is not what was asked for, the component did not take it.
+     * <p>
+     * What is compared is the text of the values, without regard to case and to the order of a list: a getter does not
+     * always return what its setter takes (an enum for its name, a set for a list).
+     *
+     * @param name   the name of the attribute
+     * @param before the value before the change
+     * @param after  the value after it
+     * @param asked  the value that was asked for
+     *
+     * @throws ConfigException when the component kept its value
+     */
+    private static void requireTaken(String name, Object before, Object after, Object asked) throws ConfigException {
+        if (comparable(after).equals(comparable(before)) && !comparable(after).equals(comparable(asked))) {
+            throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "VALUE_NOT_TAKEN",
+                    Strings.sm().getString("manager2.configSetFailed", name,
+                            Strings.sm().getString("manager2.configValueKept")));
+        }
+    }
+
+
+    private static List<String> comparable(Object value) {
+        String text;
+        if (value == null) {
+            text = "";
+        } else if (value instanceof Object[] array) {
+            text = Arrays.toString(array);
+        } else {
+            text = String.valueOf(value);
+        }
+        List<String> parts = new ArrayList<>();
+        for (String part : text.toLowerCase(Locale.ENGLISH).split("[\\s,+\\[\\]]+")) {
+            if (!part.isEmpty()) {
+                parts.add(part);
+            }
+        }
+        Collections.sort(parts);
+        return parts;
+    }
+
+
+    /**
+     * Write the change of an attribute to the log. The log has more readers than this web application has
+     * administrators, and a value that is text may be a secret: the password of a keystore, of a database or of a
+     * directory, a shared key, the shutdown command, a connection URL with credentials in it. Nothing tells such a
+     * value from other text, and a list of the names that secrets go by is never complete, so the value of an
+     * attribute is only logged when its type cannot hold a secret: a number or a boolean.
+     */
+    private void auditAttribute(NodeRef ref, String name, String type, Object value) {
+        String label = displayName(ref.component, ref.type);
+        if (AUDITED_VALUE_TYPES.contains(type)) {
+            log(Strings.sm().getString("manager2.configAuditAttribute", name, label, String.valueOf(value)));
+        } else {
+            log(Strings.sm().getString("manager2.configAuditAttributeText", name, label));
+        }
+    }
+
+
+    /**
+     * The attribute of the given name in the modeler descriptor of the component, when it can be changed.
+     */
+    private static AttributeInfo writableAttribute(Object component, String name) throws ConfigException {
+        AttributeInfo attribute = findAttribute(descriptor(component), name);
+        if (attribute == null) {
+            throw new ConfigException(HttpServletResponse.SC_NOT_FOUND, "ATTRIBUTE_NOT_FOUND",
+                    Strings.sm().getString("manager2.configAttributeNotFound", name));
+        }
+        if (!isWritable(component, attribute)) {
+            throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "READ_ONLY",
+                    Strings.sm().getString("manager2.configReadOnly", name));
+        }
+        return attribute;
+    }
+
+
+    /**
+     * Try a new attribute value on a fresh instance of the class of a valve. A valve stands in the way of requests
+     * while it is being changed, and its setter may change it before it notices that the value is not valid. The
+     * address filter that takes networks ({@code RemoteCIDRValve}) empties its list first: it then denies every
+     * request, and it remembers the failure, so that it does not start again even after a valid list has been set. A
+     * value that a fresh instance refuses therefore never reaches the valve that is in use. A fresh instance is what
+     * the parser of {@code server.xml} sets the same value on, so a value it accepts is one the valve accepts.
+     */
+    private static void tryOnFreshInstance(Valve valve, AttributeInfo attribute, Object value)
+            throws ConfigException {
+        Object fresh;
+        try {
+            fresh = valve.getClass().getConstructor().newInstance();
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            // Not a class that can be created like this: the value goes to the valve itself.
+            return;
+        }
+        setValue(fresh, attribute, value);
+    }
+
+
+    /**
+     * The value of an attribute before a change, to put it back when the change is not kept.
+     */
+    private record PreviousValue(Object value) {
+    }
+
+
+    /**
+     * The current value of the attribute, or {@code null} when it cannot be read (a value that cannot be read cannot
+     * be put back either).
+     */
+    private static PreviousValue previousValue(Object component, AttributeInfo attribute) {
+        if (component instanceof Connector connector) {
+            return hasProperty(connector, attribute, "get", "is")
+                    ? new PreviousValue(IntrospectionUtils.getProperty(connector, attribute.getName()))
+                    : null;
+        }
+        Method getter = getter(component, attribute);
+        if (getter == null) {
+            return null;
+        }
+        try {
+            return new PreviousValue(getter.invoke(component));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+
+    /**
+     * Put back the value an attribute had before a change that is not kept. Best effort: a failure is logged, and the
+     * request is answered with the reason the change was not kept.
+     */
+    private void restoreValue(Object component, AttributeInfo attribute, PreviousValue previous) {
+        if (previous == null) {
+            return;
+        }
+        try {
+            setValue(component, attribute, previous.value());
+        } catch (Exception e) {
+            log(Strings.sm().getString("manager2.configRestoreFailed", attribute.getName(), e.getMessage()), e);
+        }
+    }
+
+
+    /**
+     * Whether the valves of the given container see the requests to this web application: its context, the host and
+     * the engine above it, and its servlets.
+     */
+    private boolean onOwnRequestPath(Object holder) {
+        if (!(holder instanceof Container container) || selfContext == null) {
+            return false;
+        }
+        for (Container current = selfContext; current != null; current = current.getParent()) {
+            if (current == container) {
+                return true;
+            }
+        }
+        return container.getParent() == selfContext;
+    }
+
+
+    /**
+     * Whether an address filter valve denies the request that is being served. Such a valve on the way to this web
+     * application would deny every later request of the caller as well, including the one that corrects the valve or
+     * removes it. An unconfigured filter denies every request.
+     * <p>
+     * The check asks the valve, with the address the valve itself would look at. It knows the two address filters of
+     * Tomcat. For any other valve the answer is no, and so it is where the filter looks at the address of the
+     * connection instead of the address of the client ({@code usePeerAddress}), which a servlet cannot see.
+     */
+    private boolean deniesCaller(Valve valve, HttpServletRequest request) {
+        String property;
+        if (valve instanceof RemoteCIDRValve byNetwork) {
+            if (byNetwork.getUsePeerAddress()) {
+                return false;
+            }
+            property = request.getRemoteAddr();
+        } else if (valve instanceof RemoteHostValve) {
+            property = request.getRemoteHost();
+        } else {
+            return false;
+        }
+        RequestFilterValve filter = (RequestFilterValve) valve;
+        if (filter.getAddConnectorPort()) {
+            property = property + ";" + connectorPort(request);
+        }
+        return !filter.isAllowed(property);
+    }
+
+
+    /**
+     * The port of the connector that received the request, as the address filters see it: the configured port, which
+     * is not the port in use when the connector picks a free one.
+     */
+    private int connectorPort(HttpServletRequest request) {
+        Connector serving = servingConnector(request);
+        return serving == null ? request.getLocalPort() : serving.getPortWithOffset();
     }
 
 
@@ -2664,8 +3248,8 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
      * and {@code preSharedKey} node types, and the {@code loader}, {@code cookieProcessor} and {@code sessionIdGenerator}
      * node types of the standard implementations).
      */
-    private void updateExplicitAttribute(HttpServletResponse response, NodeRef ref, String name,
-            Map<String, Object> body) throws Exception {
+    private void updateExplicitAttribute(HttpServletRequest request, HttpServletResponse response, NodeRef ref,
+            String name, Map<String, Object> body) throws Exception {
 
         Object component = ref.component;
         boolean namingEntry = isNamingEntry(ref.type);
@@ -2719,8 +3303,40 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         } else {
             value = convert(attribute.getType(), body.get("value"));
         }
+        // A connector that asks every client for a certificate turns away who has none. On the connector the
+        // request arrived on, for a request that comes without one, that shuts out who makes the change: no later
+        // request gets through, also not the one that would take the setting back.
+        if (component instanceof SSLHostConfig && "certificateVerification".equals(name) &&
+                ref.parent instanceof Connector tls && isSelfConnector(tls, request) &&
+                demandsCertificate(String.valueOf(value)) &&
+                request.getAttribute(Globals.CERTIFICATES_ATTR) == null) {
+            throw new ConfigException(HttpServletResponse.SC_FORBIDDEN, "SELF_LOCKOUT",
+                    Strings.sm().getString("manager2.configSelfLockoutTls"));
+        }
+        if (component instanceof ContextEnvironment environment && value instanceof String text) {
+            // The value and the type of an environment entry have to fit each other (see validateEnvironmentValue).
+            if ("value".equals(name)) {
+                validateEnvironmentValue(environment.getName(), environment.getType(), text);
+            } else if ("type".equals(name)) {
+                validateEnvironmentValue(environment.getName(), text, environment.getValue());
+            }
+        }
         Object oldValue = param ? null : readExplicitValue(component, attribute);
-        setExplicitValue(component, attribute, value);
+        try {
+            setExplicitValue(component, attribute, value);
+        } catch (ConfigException e) {
+            // A setter may change the component before it refuses the value. The setting that says whether a client
+            // is asked for a certificate takes a value it does not know as "required", the strictest one, and then
+            // throws: after a typo every new TLS connection to that host would have to present a certificate.
+            if (!param && "SET_FAILED".equals(e.code)) {
+                restoreExplicitValue(component, attribute, oldValue);
+            }
+            throw e;
+        }
+        // Only where the value before is known: one that is not set and one that cannot be read look the same
+        if (!param && oldValue != null) {
+            requireTaken(name, oldValue, readExplicitValue(component, attribute), value);
+        }
 
         // A JNDI entry update is only visible to the live JNDI
         // environment (the NamingContextListener reacts to the property
@@ -2767,7 +3383,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             sslHostConfig = parent;
             connector = connectorOfSsl(sslHostConfig);
         }
-        if (connector != null && connector.getState().isAvailable() && isSslEnabled(connector)) {
+        if (connector != null && holdsItsPort(connector) && isSslEnabled(connector)) {
             try {
                 endpointOf(connector).reloadSslHostConfig(sslHostConfig.getHostName());
             } catch (Exception e) {
@@ -2777,9 +3393,41 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             }
         }
 
-        log(Strings.sm().getString("manager2.configAuditAttribute", name, displayName(ref.component, ref.type),
-                String.valueOf(value)));
+        auditAttribute(ref, name, attribute.getType(), value);
         Api.ok(response, Strings.sm().getString("manager2.configAttributeUpdated", name, displayName(ref.component, ref.type)));
+    }
+
+
+    /**
+     * Whether the value makes a client certificate a requirement. A value that is none is left to the setter, which
+     * refuses it.
+     */
+    private static boolean demandsCertificate(String value) {
+        try {
+            return SSLHostConfig.CertificateVerification.fromString(value) ==
+                    SSLHostConfig.CertificateVerification.REQUIRED;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+
+    /**
+     * Put back the value that an explicitly listed attribute had before its setter refused a new one, when the
+     * refusal left another value behind. A getter does not always return what its setter takes (an enum, for a
+     * setter that takes its name), so the value goes back the way a new one comes in: in the form it is shown in,
+     * converted to the type of the attribute. A value that was not set or could not be read is left alone: there is
+     * nothing that could be put back with certainty.
+     */
+    private void restoreExplicitValue(Object component, ExplicitAttribute attribute, Object oldValue) {
+        if (oldValue == null || Objects.deepEquals(oldValue, readExplicitValue(component, attribute))) {
+            return;
+        }
+        try {
+            setExplicitValue(component, attribute, convert(attribute.getType(), jsonSafe(oldValue)));
+        } catch (ConfigException | RuntimeException e) {
+            log(Strings.sm().getString("manager2.configRestoreFailed", attribute.getName(), e.getMessage()), e);
+        }
     }
 
 
@@ -2812,6 +3460,57 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         // by another entry; detect that so the caller can roll back.
         if (findNamingEntry(namingResources, ref.type, newName) != entry) {
             throw new IllegalStateException(Strings.sm().getString("manager2.configJndiNameTaken", newName));
+        }
+    }
+
+
+    /**
+     * Whether a JNDI name is in use in the given naming resources, by an entry of any type. The entries of all types
+     * share their names, and an entry whose name is in use is left out by the naming resources without an error
+     * (the rule that lets the entries of a context file win over those of a web.xml): the add of an environment entry
+     * with the name of a resource would be answered as done, and nothing would be added.
+     */
+    private static boolean namingNameInUse(NamingResourcesImpl namingResources, String name) {
+        return namingResources.findResource(name) != null || namingResources.findResourceLink(name) != null ||
+                namingResources.findResourceEnvRef(name) != null || namingResources.findEnvironment(name) != null ||
+                namingResources.findEjb(name) != null || namingResources.findLocalEjb(name) != null ||
+                namingResources.findService(name) != null || namingResources.findMessageDestinationRef(name) != null;
+    }
+
+
+    /**
+     * Check that the value of an environment entry can be turned into the type of the entry. The listener that binds
+     * the entries converts the text. A value that does not convert is written to the log there and the entry is not
+     * bound, without an error for who added it: the entry is listed, and no application can look it up. The
+     * conversions are those of the listener ({@code NamingContextListener.addEnvironment}) for the types of the
+     * specification. An entry of another type is made by the listener from a constructor of its class, which only
+     * the application has. An entry without a value is fine: the listener binds the default of the type for it (and
+     * nothing for text, as the specification says).
+     */
+    private static void validateEnvironmentValue(String name, String type, String value) throws ConfigException {
+        if (type == null || value == null) {
+            return;
+        }
+        try {
+            switch (type) {
+                case "java.lang.Byte" -> Byte.decode(value);
+                case "java.lang.Short" -> Short.decode(value);
+                case "java.lang.Integer" -> Integer.decode(value);
+                case "java.lang.Long" -> Long.decode(value);
+                case "java.lang.Float" -> Float.valueOf(value);
+                case "java.lang.Double" -> Double.valueOf(value);
+                case "java.lang.Character" -> {
+                    if (value.length() != 1) {
+                        throw new IllegalArgumentException();
+                    }
+                }
+                default -> {
+                    // Text and a boolean take any value.
+                }
+            }
+        } catch (IllegalArgumentException e) {
+            throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_VALUE",
+                    Strings.sm().getString("manager2.configEnvironmentValue", name, type));
         }
     }
 
@@ -2871,7 +3570,15 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
                     if (json instanceof Boolean b) {
                         return b;
                     }
-                    return Boolean.valueOf(Boolean.parseBoolean(String.valueOf(json)));
+                    // "true" or "false", as text as well, and nothing else: whatever was not "true" used to be
+                    // false, a slip of the pen included.
+                    if (json instanceof String text && "true".equalsIgnoreCase(text.strip())) {
+                        return Boolean.TRUE;
+                    }
+                    if (json instanceof String text && "false".equalsIgnoreCase(text.strip())) {
+                        return Boolean.FALSE;
+                    }
+                    throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_VALUE", message);
                 case "int":
                     return Integer.valueOf(Integer.parseInt(String.valueOf(json).strip()));
                 case "long":
@@ -2885,8 +3592,12 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
                 case "double":
                     return Double.valueOf(Double.parseDouble(String.valueOf(json).strip()));
                 case "java.lang.String":
-                    return String.valueOf(json);
+                    // Nothing is no text, not the text "null"
+                    return json == null ? null : String.valueOf(json);
                 case "[Ljava.lang.String;":
+                    if (json == null) {
+                        return null;
+                    }
                     if (json instanceof List<?> list) {
                         String[] result = new String[list.size()];
                         for (int i = 0; i < list.size(); i++) {
@@ -2894,7 +3605,8 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
                         }
                         return result;
                     }
-                    return String.valueOf(json).split(",");
+                    // No text is no entries, not one entry that is empty
+                    return String.valueOf(json).isEmpty() ? new String[0] : String.valueOf(json).split(",");
                 default:
                     throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "UNSUPPORTED_TYPE", message);
             }
@@ -2906,16 +3618,26 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
 
     private static void setValue(Object component, AttributeInfo attribute, Object value) throws ConfigException {
 
-        String method = attribute.getSetMethod();
-        if (method == null) {
-            method = "set" + capitalize(attribute.getName());
+        if (component instanceof Connector connector) {
+            // By name, on the connector or its protocol handler (see hasProperty). The value travels as text, as
+            // it does from server.xml.
+            String text = value instanceof String[] array ? String.join(",", array)
+                    : (value == null ? null : String.valueOf(value));
+            if (!IntrospectionUtils.setProperty(connector, attribute.getName(), text)) {
+                throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "SET_FAILED",
+                        Strings.sm().getString("manager2.configSetFailed", attribute.getName(),
+                                Strings.sm().getString("manager2.configValueRefused")));
+            }
+            return;
         }
+        Method m = setter(component, attribute);
+        if (m == null) {
+            throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "READ_ONLY",
+                    Strings.sm().getString("manager2.configReadOnly", attribute.getName()));
+        }
+        String method = m.getName();
         try {
-            Method m = component.getClass().getMethod(method, classForType(attribute.getType()));
             m.invoke(component, value);
-        } catch (NoSuchMethodException e) {
-            throw new ConfigException(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, "NO_SETTER",
-                    Strings.sm().getString("manager2.configNoSetter", method));
         } catch (InvocationTargetException e) {
             Throwable t = e.getTargetException();
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "SET_FAILED",
@@ -2962,13 +3684,42 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
 
 
     /**
+     * Take away the folder that was made for a host or an application that then was not added. Left behind, it is a
+     * folder that nobody asked for, and in the application folder of a host it is an application: the host deploys
+     * it the next time it looks there. Only a folder that this request made, and that is still empty, goes.
+     */
+    private static void removeFolderOfWhatWasNotAdded(boolean madeHere, File folder) {
+        if (!madeHere || folder == null || !folder.isDirectory()) {
+            return;
+        }
+        String[] content = folder.list();
+        if (content != null && content.length == 0) {
+            // A folder that cannot be taken away stays: the next request for the same name finds it and uses it.
+            folder.delete();
+        }
+    }
+
+
+    /**
      * Register a new component (the {@code add} operation) and verify that it actually started. The register operations
      * of the core components report a failed start inconsistently: some throw, some log and leave a failed component
      * behind, the valve pipeline even cleans up silently. All cases are handled here: on a failed start the
      * {@code undo} operation is attempted and a controlled error is raised, so that no broken component is left
      * registered.
+     * <p>
+     * A component is started by what it is added to when that is running. Below something that is stopped it is added
+     * and left as it is, to be started with it, and that is no failure. (It was taken for one: nothing could be added
+     * below a component that was stopped, and the answer said that the new component did not start.)
+     *
+     * @param label     the name of the new component, for messages
+     * @param component the new component
+     * @param parent    what it is added to
+     * @param add       the operation that adds it
+     * @param undo      the operation that takes it out again
      */
-    private void addChecked(String label, Object component, Runnable add, Runnable undo) throws ConfigException {
+    private void addChecked(String label, Object component, Lifecycle parent, Runnable add, Runnable undo)
+            throws ConfigException {
+        boolean starts = parent.getState().isAvailable();
         try {
             add.run();
         } catch (Exception e) {
@@ -2977,7 +3728,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "START_FAILED",
                     Strings.sm().getString("manager2.configStartFailed", label, rootMessage(e)));
         }
-        if (component instanceof Lifecycle lifecycle && !lifecycle.getState().isAvailable()) {
+        if (starts && component instanceof Lifecycle lifecycle && !lifecycle.getState().isAvailable()) {
             rollback(label, undo);
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "START_FAILED",
                     Strings.sm().getString("manager2.configStartFailed", label, Strings.sm().getString("manager2.configNotStarted")));
@@ -2996,6 +3747,19 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
 
 
     /**
+     * Undo the addition of a child container. A container removes a child by its name, whichever component it holds
+     * under that name. When the addition was refused because the name is taken, that component is another one (added
+     * in the meantime by the automatic deployment or by another request) and it has to stay: the child is only removed
+     * when the container holds this very child.
+     */
+    private static void removeAdded(Container parent, Container child) {
+        if (parent.findChild(child.getName()) == child) {
+            parent.removeChild(child);
+        }
+    }
+
+
+    /**
      * The message of the deepest cause of the given exception.
      */
     private static String rootMessage(Throwable t) {
@@ -3008,15 +3772,23 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
     }
 
 
-    private void addChild(HttpServletResponse response, Map<String, Object> body) throws Exception {
+    private void addChild(HttpServletRequest request, HttpServletResponse response, Map<String, Object> body)
+            throws Exception {
 
         String parentId = string(body.get("parent"));
         String type = string(body.get("type"));
+        Audit.detail("parent", parentId);
+        Audit.detail("type", type);
         if (parentId == null || type == null) {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_ID",
                     Strings.sm().getString("manager2.configInvalidId"));
         }
         NodeRef parent = resolve(parentId);
+        requireSame(parent, body.get("parentRef"));
+        if (isPlaceholder(parent.component)) {
+            throw notDeployed(parent.component);
+        }
+        requireStoppedCluster(parentId, type);
 
         // The children of an SSL host configuration are a certificate or a
         // pre-shared key. For a certificate the request body carries the
@@ -3038,7 +3810,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             case "host" -> addHost(response, parent, body);
             case "context" -> addContext(response, parent, body);
             case "wrapper" -> addWrapper(response, parent, body);
-            case "valve" -> addValve(response, parent, body);
+            case "valve" -> addValve(request, response, parent, body);
             case "connector" -> addConnector(response, parent, body);
             case "executor" -> addExecutor(response, parent, body);
             case "alias" -> addAlias(response, parent, body);
@@ -3056,7 +3828,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             case "ejb" -> addNamingEntry(response, parent, body, "ejb");
             case "localEjb" -> addNamingEntry(response, parent, body, "localEjb");
             case "serviceRef" -> addNamingEntry(response, parent, body, "serviceRef");
-            case "sslHostConfig" -> addSslHostConfig(response, parent, body);
+            case "sslHostConfig" -> addSslHostConfig(request, response, parent, body);
             case "upgradeProtocol" -> addUpgradeProtocol(response, parent, body);
             case "certificate" -> addCertificate(response, parent, body);
             case "preSharedKey" -> addPreSharedKey(response, parent, body);
@@ -3087,12 +3859,44 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_NAME",
                     Strings.sm().getString("manager2.configInvalidName", alias));
         }
-        if (Arrays.asList(host.findAliases()).contains(alias)) {
-            throw duplicate(alias);
-        }
+        requireFreeHostName(host.getParent(), alias);
         host.addAlias(alias);
-        log(Strings.sm().getString("manager2.configAuditAdd", "alias", alias));
-        Api.ok(response, Strings.sm().getString("manager2.configAdded", alias));
+        // The host keeps the alias in lower case, which is also how its row is addressed.
+        String stored = alias.toLowerCase(Locale.ENGLISH);
+        log(Strings.sm().getString("manager2.configAuditAdd", "alias", stored));
+        Api.ok(response, Strings.sm().getString("manager2.configAdded", stored));
+    }
+
+
+    /**
+     * Check that a name is free to become the name or an alias of a host of the engine (see
+     * {@link Api#hostWithName}). An alias that was added to a second host would be shown there without ever leading
+     * to it, and removing it would take the name away from the host that has it.
+     */
+    private static void requireFreeHostName(Container engine, String name) throws ConfigException {
+        Host owner = Api.hostWithName(engine, name);
+        if (owner != null) {
+            throw new ConfigException(HttpServletResponse.SC_CONFLICT, "DUPLICATE", Strings.sm()
+                    .getString("manager2.hostNameTaken", name.toLowerCase(Locale.ENGLISH), owner.getName()));
+        }
+    }
+
+
+    /**
+     * Remove an alias from a host. The mapper removes an alias by its name, whichever host the name leads to. Two
+     * hosts can list the same alias when a configuration file says so (this API refuses it): the name then leads to
+     * one of them, and removing it from either takes that away. A host that still lists the alias is given it again,
+     * so that the name leads where the configuration says it does.
+     */
+    private static void removeAlias(Host host, String alias) {
+        host.removeAlias(alias);
+        for (Container child : host.getParent().findChildren()) {
+            if (child instanceof Host other && other != host && Arrays.asList(other.findAliases()).contains(alias)) {
+                other.removeAlias(alias);
+                other.addAlias(alias);
+                return;
+            }
+        }
     }
 
 
@@ -3116,7 +3920,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         engine.setRealm(new MemoryRealm());
         service.setContainer(engine);
         Server serverComponent = (Server) parent.component;
-        addChecked(name, service, () -> serverComponent.addService(service),
+        addChecked(name, service, serverComponent, () -> serverComponent.addService(service),
                 () -> serverComponent.removeService(service));
         log(Strings.sm().getString("manager2.configAuditAdd", "service", name));
         Api.ok(response, Strings.sm().getString("manager2.configAdded", name));
@@ -3128,9 +3932,21 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         if (!(parent.component instanceof StandardEngine engine)) {
             throw badParent("host");
         }
-        String name = requiredName(body.get("name"));
+        // An engine knows a host by the name the host stores, which is the given name in lower case. The host is
+        // asked for that name and it is used from here on: to look for an existing host, as the default appBase and
+        // in the messages.
+        StandardHost host = new StandardHost();
+        host.setName(requiredName(body.get("name")));
+        String name = host.getName();
         if (engine.findChild(name) instanceof Host) {
             throw duplicate(name);
+        }
+        // The name and the aliases of the new host must not be names of the hosts that are there. Checked before
+        // anything is created.
+        requireFreeHostName(engine, name);
+        List<String> aliases = stringList(body.get("aliases"));
+        for (String alias : aliases) {
+            requireFreeHostName(engine, alias);
         }
 
         String appBase = string(body.get("appBase"));
@@ -3147,16 +3963,15 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_PATH",
                     Strings.sm().getString("manager2.configInvalidPath", appBase));
         }
+        boolean madeHere = !appBaseFile.isDirectory();
         if (!appBaseFile.mkdirs() && !appBaseFile.isDirectory()) {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_PATH",
                     Strings.sm().getString("manager2.configInvalidPath", appBase));
         }
 
-        StandardHost host = new StandardHost();
-        host.setName(name);
         host.setAppBase(appBase);
         host.addLifecycleListener(new HostConfig());
-        for (String alias : stringList(body.get("aliases"))) {
+        for (String alias : aliases) {
             host.addAlias(alias);
         }
         host.setAutoDeploy(bool(body.get("autoDeploy"), true));
@@ -3164,7 +3979,12 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         host.setDeployXML(bool(body.get("deployXML"), true));
         host.setUnpackWARs(bool(body.get("unpackWARs"), true));
         host.setCopyXML(bool(body.get("copyXML"), false));
-        addChecked(name, host, () -> engine.addChild(host), () -> engine.removeChild(host));
+        try {
+            addChecked(name, host, engine, () -> engine.addChild(host), () -> removeAdded(engine, host));
+        } catch (ConfigException e) {
+            removeFolderOfWhatWasNotAdded(madeHere, appBaseFile);
+            throw e;
+        }
         log(Strings.sm().getString("manager2.configAuditAdd", "host", name));
         Api.ok(response, Strings.sm().getString("manager2.configAdded", name));
     }
@@ -3176,29 +3996,42 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             throw badParent("context");
         }
         Host host = (Host) parent.component;
-        String path = string(body.get("path"));
-        if (path == null || !path.startsWith("/") || path.length() < 2 || path.contains("..") || path.contains(" ")) {
+        String requested = string(body.get("path"));
+        // A "#" stands for a slash in the name of the folder of an application, and two of them mark its version.
+        if (requested == null || !requested.startsWith("/") || requested.contains("..") || requested.contains(" ") ||
+                requested.contains("#") || requested.replaceAll("/+$", "").contains("//")) {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_PATH",
-                    Strings.sm().getString("manager2.configInvalidPath", path));
+                    Strings.sm().getString("manager2.configInvalidPath", requested));
         }
-        if (host.findChild(path) instanceof Context) {
+        // Tomcat knows an application by the name it derives from the path: without the slashes at the end, and
+        // with the empty path for the root application, which is shown as "/" and can also be written "/ROOT". The
+        // context takes the path as it is given, but the host holds it by its name, and the mapper replaces the
+        // application that is mapped to the same path. Added under the path as it was typed, "/shop/" would be a
+        // second application next to "/shop" that the check below does not see and that takes its requests.
+        ContextName contextName = new ContextName(requested, null);
+        String path = contextName.getDisplayName();
+        if (host.findChild(contextName.getName()) instanceof Context) {
             throw duplicate(path);
         }
 
         StandardContext context = new StandardContext();
-        context.setPath(path);
-        context.setName(path);
+        context.setPath(contextName.getPath());
+        context.setName(contextName.getName());
         // A docBase is interpreted exactly like in server.xml: a relative
         // value is resolved against the appBase of the host. The default
-        // (as for HostConfig) is the context path below the appBase.
+        // is the folder the automatic deployment of the host would deploy
+        // this application from: "ROOT" for the root application, and
+        // "api#v1" for the path "/api/v1" (a folder "api/v1" would make it
+        // deploy a second application, "/api").
         String docBase = string(body.get("docBase"));
         if (docBase != null && !docBase.isEmpty()) {
             context.setDocBase(docBase);
         } else {
-            context.setDocBase(path.length() > 1 ? path.substring(1) : "ROOT");
+            context.setDocBase(contextName.getBaseName());
         }
         context.setParent(host);
         File docBaseFile = contextDocBaseFile(context);
+        boolean madeHere = docBaseFile != null && !docBaseFile.exists();
         if (docBaseFile != null && !docBaseFile.getName().endsWith(".war") && !docBaseFile.isDirectory() &&
                 !docBaseFile.mkdirs()) {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_PATH",
@@ -3209,7 +4042,14 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             context.setDisplayName(displayName);
         }
         context.addLifecycleListener(new ContextConfig());
-        addChecked(path, context, () -> host.addChild(context), () -> host.removeChild(context));
+        try {
+            addChecked(path, context, host, () -> host.addChild(context), () -> removeAdded(host, context));
+        } catch (ConfigException e) {
+            removeFolderOfWhatWasNotAdded(madeHere, docBaseFile);
+            throw e;
+        }
+        // A web application that was added here exists nowhere else until it is saved.
+        markModified(context);
         log(Strings.sm().getString("manager2.configAuditAdd", "context", path));
         Api.ok(response, Strings.sm().getString("manager2.configAdded", path));
     }
@@ -3251,20 +4091,73 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             throw duplicate(name);
         }
 
+        // A URL pattern leads to one servlet. Tomcat gives a pattern that is in use to the newcomer without a word
+        // (the rule that lets a web.xml replace a default), which is not what an add may do to a running
+        // application.
+        List<String> patterns = stringList(body.get("urlPatterns"));
+        for (String pattern : patterns) {
+            String owner = context.findServletMapping(pattern);
+            if (owner != null && context.findChild(owner) != null) {
+                throw new ConfigException(HttpServletResponse.SC_CONFLICT, "DUPLICATE",
+                        Strings.sm().getString("manager2.configPatternTaken", pattern, owner));
+            }
+        }
+
         StandardWrapper wrapper = new StandardWrapper();
         wrapper.setName(name);
         wrapper.setServletClass(servletClass);
         wrapper.setLoadOnStartup(intValue(body.get("loadOnStartup"), 0));
-        addChecked(name, wrapper, () -> context.addChild(wrapper), () -> context.removeChild(wrapper));
-        for (String pattern : stringList(body.get("urlPatterns"))) {
-            context.addServletMapping(pattern, name);
+        addChecked(name, wrapper, context, () -> context.addChild(wrapper), () -> removeAdded(context, wrapper));
+        // The context says what a URL pattern is. When it refuses one, the servlet goes again, with the patterns it
+        // was given before that one: an add that is answered as failed has added nothing.
+        List<String> mapped = new ArrayList<>();
+        try {
+            for (String pattern : patterns) {
+                if (context.findServletMapping(pattern) != null) {
+                    // Still listed for a servlet that is gone: a context keeps the patterns of a servlet that is
+                    // removed from it, and stumbles over them when the pattern is given to another servlet.
+                    context.removeServletMapping(pattern);
+                }
+                context.addServletMapping(pattern, name);
+                mapped.add(pattern);
+            }
+        } catch (RuntimeException e) {
+            for (String pattern : mapped) {
+                context.removeServletMapping(pattern);
+            }
+            removeAdded(context, wrapper);
+            throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_VALUE",
+                    Strings.sm().getString("manager2.configAddFailed", name, rootMessage(e)));
         }
         log(Strings.sm().getString("manager2.configAuditAdd", "wrapper", name));
-        Api.ok(response, Strings.sm().getString("manager2.configAdded", name));
+        Api.ok(response, Strings.sm().getString("manager2.configWrapperAdded", name));
     }
 
 
-    private void addValve(HttpServletResponse response, NodeRef parent, Map<String, Object> body) throws Exception {
+    /**
+     * Remove a servlet together with the URL patterns that lead to it. The context keeps the patterns of a servlet
+     * that is removed from it: they would lead nowhere, and the next servlet that is given one of them would make
+     * the context look for the servlet that is gone.
+     */
+    private static void removeWrapper(Context context, Wrapper wrapper) {
+        String[] patterns = wrapper.findMappings();
+        context.removeChild(wrapper);
+        for (String pattern : patterns) {
+            if (wrapper.getName().equals(context.findServletMapping(pattern))) {
+                context.removeServletMapping(pattern);
+            }
+        }
+    }
+
+
+    /**
+     * Add a valve to the pipeline of a container. A valve works from the moment it is added, so the settings it needs
+     * to work as intended can come with the request ({@code attributes}, by the names of the node detail) and are
+     * applied before the valve sees a request. An address filter denies every request it is not told to allow: on the
+     * way to this web application it is only added when it lets the caller in (see {@link #deniesCaller}).
+     */
+    private void addValve(HttpServletRequest request, HttpServletResponse response, NodeRef parent,
+            Map<String, Object> body) throws Exception {
 
         if (!(parent.component instanceof Container)) {
             throw badParent("valve");
@@ -3278,14 +4171,28 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         try {
             // Valves are server level classes: never use the webapp class
             // loader.
-            valve = (Valve) Class.forName(className, true, server.getClass().getClassLoader()).getConstructor()
-                    .newInstance();
+            valve = create(className, Valve.class);
         } catch (Exception e) {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_CLASS",
                     Strings.sm().getString("manager2.configInvalidClass", className));
         }
+        Object attributes = body.get("attributes");
+        if (attributes instanceof Map<?,?> map) {
+            for (Map.Entry<?,?> entry : map.entrySet()) {
+                AttributeInfo attribute = writableAttribute(valve, String.valueOf(entry.getKey()));
+                setValue(valve, attribute, convert(attribute.getType(), entry.getValue()));
+            }
+        } else if (attributes != null) {
+            throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_VALUE",
+                    Strings.sm().getString("manager2.configInvalidValue", "attributes"));
+        }
+        if (onOwnRequestPath(parent.component) && deniesCaller(valve, request)) {
+            throw new ConfigException(HttpServletResponse.SC_FORBIDDEN, "SELF_LOCKOUT",
+                    Strings.sm().getString("manager2.configSelfLockoutAdd", className, request.getRemoteAddr()));
+        }
         Pipeline pipeline = ((Container) parent.component).getPipeline();
-        addChecked(className, valve, () -> pipeline.addValve(valve), () -> pipeline.removeValve(valve));
+        addChecked(className, valve, (Container) parent.component, () -> pipeline.addValve(valve),
+                () -> pipeline.removeValve(valve));
         log(Strings.sm().getString("manager2.configAuditAdd", "valve", className));
         Api.ok(response, Strings.sm().getString("manager2.configAdded", className));
     }
@@ -3309,8 +4216,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         try {
             // Listeners are server level classes: never use the webapp
             // class loader.
-            listener = (LifecycleListener) Class.forName(className, true, server.getClass().getClassLoader())
-                    .getConstructor().newInstance();
+            listener = create(className, LifecycleListener.class);
         } catch (Exception e) {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_CLASS",
                     Strings.sm().getString("manager2.configInvalidClass", className));
@@ -3340,8 +4246,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
     private <T> T newClusterComponent(String className, String defaultClassName, Class<T> type) throws ConfigException {
         String name = (className == null || className.isEmpty()) ? defaultClassName : className;
         try {
-            return type
-                    .cast(Class.forName(name, true, server.getClass().getClassLoader()).getConstructor().newInstance());
+            return create(name, type);
         } catch (Exception e) {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_CLASS",
                     Strings.sm().getString("manager2.configInvalidClass", name));
@@ -3360,9 +4265,15 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         }
         String className = string(body.get("className"));
         String label = (className == null || className.isEmpty()) ? SimpleTcpCluster.class.getName() : className;
+        // A container has one cluster. The setter would put the new one in the place of a cluster that is there,
+        // without a word, and when the new one did not start the container would end with none.
+        if (ownCluster(container) != null) {
+            throw new ConfigException(HttpServletResponse.SC_CONFLICT, "DUPLICATE",
+                    Strings.sm().getString("manager2.configClusterExists"));
+        }
         CatalinaCluster cluster = newClusterComponent(className, SimpleTcpCluster.class.getName(),
                 CatalinaCluster.class);
-        addChecked(label, cluster, () -> container.setCluster(cluster), () -> container.setCluster(null));
+        addChecked(label, cluster, container, () -> container.setCluster(cluster), () -> container.setCluster(null));
         log(Strings.sm().getString("manager2.configAuditAdd", "cluster", label));
         Api.ok(response, Strings.sm().getString("manager2.configAdded", label));
     }
@@ -3383,8 +4294,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         }
         Valve valve;
         try {
-            valve = (Valve) Class.forName(className, true, server.getClass().getClassLoader()).getConstructor()
-                    .newInstance();
+            valve = create(className, Valve.class);
         } catch (Exception e) {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_CLASS",
                     Strings.sm().getString("manager2.configInvalidClass", className));
@@ -3649,8 +4559,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         try {
             // Realms are server level classes: never use the webapp class
             // loader.
-            realm = (Realm) Class.forName(className, true, server.getClass().getClassLoader()).getConstructor()
-                    .newInstance();
+            realm = create(className, Realm.class);
         } catch (Exception e) {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_CLASS",
                     Strings.sm().getString("manager2.configInvalidClass", className));
@@ -3672,7 +4581,6 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         if (ownRealm(container) != null) {
             throw duplicate(className);
         }
-        Realm oldRealm = container.getRealm();
         boolean running = container.getState().isAvailable();
         try {
             // setRealm wires the realm to the container and, on a running
@@ -3686,8 +4594,13 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         // A realm that does not start on a running container is not
         // useful; roll the change back. On a stopped container the realm
         // is started when the container starts, so no check is needed.
+        // The container had no realm of its own (the realm it used was
+        // the one of the container above it), so it goes back to having
+        // none. Handing it the realm it used before would make it the
+        // holder of its parent's realm, which it would then stop and
+        // destroy with itself.
         if (running && realm instanceof Lifecycle lifecycle && !lifecycle.getState().isAvailable()) {
-            container.setRealm(oldRealm);
+            container.setRealm(null);
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "START_FAILED",
                     Strings.sm().getString("manager2.configStartFailed", className, Strings.sm().getString("manager2.configNotStarted")));
         }
@@ -3699,10 +4612,12 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
     private void addSubRealm(HttpServletResponse response, CombinedRealm combined, Realm realm, String className)
             throws Exception {
 
-        // The XML parser accepts at most this many nested Realm elements;
-        // keep runtime additions within the same bound so that the state
-        // still round trips through server.xml.
-        if (nestedRealmDepth(combined) >= MAX_NESTED_REALM_LEVELS) {
+        // server.xml is read with at most this many Realm elements inside each other: a realm that is added deeper
+        // is written by a save and left out at the next start. What counts is where the realm is that gets the new
+        // one, counted from the realm of the container, because the new one is one level below it. (The levels
+        // below it were counted, along its first sub realm: a realm at the last level was given a realm, and a
+        // realm at the first level was refused one when its first sub realm had a realm of its own.)
+        if (realmLevel(combined) >= MAX_NESTED_REALM_LEVELS) {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_VALUE",
                     Strings.sm().getString("manager2.configMaxNestedRealms"));
         }
@@ -3744,24 +4659,28 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
 
 
     /**
-     * The number of realm levels in the chain starting at the given realm (the realm itself counts as one), following
-     * the first sub realm of each combined realm.
+     * The level of a realm among the realms of its container: 1 for the realm of the container, 2 for the realms in
+     * it, and so on. A realm that is not found there counts as the first.
      */
-    private static int nestedRealmDepth(Realm realm) {
-        int depth = 0;
-        for (Realm current = realm; current != null; current = firstSubRealm(current)) {
-            depth++;
-        }
-        return depth;
+    private static int realmLevel(Realm realm) {
+        Container owner = realm.getContainer();
+        return Math.max(1, realmLevel(owner == null ? null : ownRealm(owner), realm));
     }
 
 
-    private static Realm firstSubRealm(Realm realm) {
-        if (!(realm instanceof CombinedRealm combined)) {
-            return null;
+    private static int realmLevel(Realm from, Realm wanted) {
+        if (from == wanted) {
+            return 1;
         }
-        Realm[] nested = combined.getNestedRealms();
-        return nested.length > 0 ? nested[0] : null;
+        if (from instanceof CombinedRealm combined) {
+            for (Realm nested : combined.getNestedRealms()) {
+                int level = realmLevel(nested, wanted);
+                if (level > 0) {
+                    return level + 1;
+                }
+            }
+        }
+        return 0;
     }
 
 
@@ -3769,7 +4688,8 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
      * Add (replace) one of the sub components that a context holds exactly one of: the manager, the resources, the
      * loader or the cookie processor. A context always has one of each (the defaults are created at context start), so
      * the current instance is replaced by a new instance of the given class. The component class is a server level
-     * class and is identified by its class name.
+     * class and is identified by its class name. The manager, the loader and the resources are only replaced while
+     * the context is stopped (400 {@code CONTEXT_RUNNING} otherwise).
      */
     private void addContextComponent(HttpServletResponse response, NodeRef parent, Map<String, Object> body,
             String type) throws Exception {
@@ -3792,89 +4712,38 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         try {
             // These are server level classes: never use the webapp class
             // loader.
-            Object instance = Class.forName(className, true, server.getClass().getClassLoader()).getConstructor()
-                    .newInstance();
             switch (type) {
-                case "manager" -> component = (Manager) instance;
-                case "resources" -> component = (WebResourceRoot) instance;
-                case "loader" -> component = (Loader) instance;
-                default -> component = (CookieProcessor) instance;
+                case "manager" -> component = create(className, Manager.class);
+                case "resources" -> component = create(className, WebResourceRoot.class);
+                case "loader" -> component = create(className, Loader.class);
+                default -> component = create(className, CookieProcessor.class);
             }
         } catch (Exception e) {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_CLASS",
                     Strings.sm().getString("manager2.configInvalidClass", className));
         }
 
-        boolean running = context.getState().isAvailable();
-        switch (type) {
-            case "manager" -> {
-                Manager oldManager = context.getManager();
-                try {
-                    // setManager wires the manager to the context and, on
-                    // a running context, stops the old manager and starts
-                    // the new one.
-                    context.setManager((Manager) component);
-                } catch (Exception e) {
-                    log(Strings.sm().getString("manager2.error.config"), e);
-                    throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "ADD_FAILED",
-                            Strings.sm().getString("manager2.configAddFailed", className, rootMessage(e)));
-                }
-                // A manager that does not start on a running context is
-                // not useful; roll the change back. On a stopped context
-                // the manager is started when the context starts.
-                if (running && component instanceof Lifecycle lifecycle && !lifecycle.getState().isAvailable()) {
-                    context.setManager(oldManager);
-                    throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "START_FAILED",
-                            Strings.sm().getString("manager2.configStartFailed", className, Strings.sm().getString("manager2.configNotStarted")));
-                }
+        // The session manager, the class loader and the resources are what a running application runs on, and a
+        // context has no way back from replacing them. It destroys the manager it gives up, so when the new one
+        // does not start there is nothing to return to, and the application runs on with a destroyed manager until
+        // it fails at its next start. A new class loader does not hold the classes of the servlets that are
+        // already loaded. They are therefore replaced while the application is stopped, and started with it.
+        if (context.getState().isAvailable() && !"cookieProcessor".equals(type)) {
+            throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "CONTEXT_RUNNING", Strings.sm().getString(
+                    "manager2.configContextMustBeStopped", displayName(context, "context"), type));
+        }
+        try {
+            switch (type) {
+                case "manager" -> context.setManager((Manager) component);
+                case "loader" -> context.setLoader((Loader) component);
+                case "resources" -> context.setResources((WebResourceRoot) component);
+                // The cookie processor has no lifecycle; the context uses it from the moment it is set.
+                default -> context.setCookieProcessor((CookieProcessor) component);
             }
-            case "loader" -> {
-                Loader oldLoader = context.getLoader();
-                try {
-                    // setLoader wires the loader to the context and, on a
-                    // running context, stops the old loader and starts
-                    // the new one.
-                    context.setLoader((Loader) component);
-                } catch (Exception e) {
-                    log(Strings.sm().getString("manager2.error.config"), e);
-                    throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "ADD_FAILED",
-                            Strings.sm().getString("manager2.configAddFailed", className, rootMessage(e)));
-                }
-                if (running && component instanceof Lifecycle lifecycle && !lifecycle.getState().isAvailable()) {
-                    context.setLoader(oldLoader);
-                    throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "START_FAILED",
-                            Strings.sm().getString("manager2.configStartFailed", className, Strings.sm().getString("manager2.configNotStarted")));
-                }
-            }
-            case "resources" -> {
-                // The context refuses to change its resources while it
-                // is running: the resource tree of a live web
-                // application cannot be swapped out from under it.
-                if (running) {
-                    throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "CONTEXT_RUNNING",
-                            Strings.sm().getString("manager2.configContextMustBeStopped", displayName(context, "context")));
-                }
-                try {
-                    // setResources wires the resources to the context.
-                    // Their lifecycle is driven by the context (start).
-                    context.setResources((WebResourceRoot) component);
-                } catch (Exception e) {
-                    log(Strings.sm().getString("manager2.error.config"), e);
-                    throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "ADD_FAILED",
-                            Strings.sm().getString("manager2.configAddFailed", className, rootMessage(e)));
-                }
-            }
-            default -> {
-                // The cookie processor has no lifecycle; the context
-                // uses it from the moment it is set.
-                try {
-                    context.setCookieProcessor((CookieProcessor) component);
-                } catch (Exception e) {
-                    log(Strings.sm().getString("manager2.error.config"), e);
-                    throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "ADD_FAILED",
-                            Strings.sm().getString("manager2.configAddFailed", className, rootMessage(e)));
-                }
-            }
+        } catch (Exception e) {
+            log(Strings.sm().getString("manager2.error.config"), e);
+            throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "ADD_FAILED",
+                    Strings.sm().getString("manager2.configAddFailed", className, rootMessage(e)));
         }
         log(Strings.sm().getString("manager2.configAuditAdd", type, className));
         Api.ok(response, Strings.sm().getString("manager2.configAdded", className));
@@ -3900,8 +4769,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         try {
             // Session id generators are server level classes: never use
             // the webapp class loader.
-            generator = (SessionIdGenerator) Class.forName(className, true, server.getClass().getClassLoader())
-                    .getConstructor().newInstance();
+            generator = create(className, SessionIdGenerator.class);
         } catch (Exception e) {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_CLASS",
                     Strings.sm().getString("manager2.configInvalidClass", className));
@@ -3974,11 +4842,16 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         }
         String name = string(body.get("name"));
         if (name == null || name.isEmpty()) {
-            throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_ID",
-                    Strings.sm().getString("manager2.configInvalidId"));
+            // The name is what is missing, not the id of a component
+            throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_NAME",
+                    Strings.sm().getString("manager2.configInvalidName", ""));
         }
         if (findNamingEntry(namingResources, type, name) != null) {
             throw duplicate(name);
+        }
+        if (namingNameInUse(namingResources, name)) {
+            throw new ConfigException(HttpServletResponse.SC_CONFLICT, "DUPLICATE",
+                    Strings.sm().getString("manager2.configJndiNameTaken", name));
         }
         String jndiType = string(body.get("jndiType"));
         if (jndiType == null || jndiType.isEmpty()) {
@@ -4043,6 +4916,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
                 environment.setName(name);
                 environment.setType(jndiType);
                 String value = string(body.get("value"));
+                validateEnvironmentValue(name, jndiType, value);
                 if (value != null) {
                     environment.setValue(value);
                 }
@@ -4137,13 +5011,22 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         // party factories with a closed set of options the values are
         // validated against that set; for the others (and for open set
         // factories) they are stored as-is.
-        applyNamingParams(entry, factory, body.get("params"));
+        // The factory that will be used, which for a data source is the one of Tomcat when the request names none:
+        // its options were then stored unchecked, to fail when the resource is first asked for.
+        applyNamingParams(entry, entry instanceof ContextResource resource ? effectiveFactory(resource) : factory,
+                body.get("params"));
 
         try {
             addNamingEntryTo(namingResources, type, entry);
         } catch (Exception e) {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "ADD_FAILED",
                     Strings.sm().getString("manager2.configAddFailed", name, rootMessage(e)));
+        }
+        // Tomcat leaves out an entry it does not take without an error, as it does for a name that came into use
+        // since the check above.
+        if (findNamingEntry(namingResources, type, name) != entry) {
+            throw new ConfigException(HttpServletResponse.SC_CONFLICT, "DUPLICATE",
+                    Strings.sm().getString("manager2.configJndiNameTaken", name));
         }
         log(Strings.sm().getString("manager2.configAuditAdd", type, name));
         Api.ok(response, Strings.sm().getString("manager2.configAdded", name));
@@ -4230,10 +5113,25 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         }
         Connector connector = new Connector(protocol);
         connector.setPort(port);
-        addChecked(connectorLabel(connector), connector, () -> service.addConnector(connector),
-                () -> service.removeConnector(connector));
+        addChecked(connectorLabel(connector), connector, service, () -> service.addConnector(connector),
+                () -> removeConnector(service, connector));
         log(Strings.sm().getString("manager2.configAuditAdd", "connector", protocol + " (port " + port + ")"));
         Api.ok(response, Strings.sm().getString("manager2.configAdded", protocol + " (port " + port + ")"));
+    }
+
+
+    /**
+     * Remove a connector from its service for good. The service only stops the connector, and a stopped connector keeps
+     * the port it bound when it was initialized: nothing answers there any more, but connections to the port are still
+     * accepted and no other connector can use it. The port is released when the connector is destroyed.
+     */
+    private static void removeConnector(StandardService service, Connector connector) {
+        service.removeConnector(connector);
+        try {
+            connector.destroy();
+        } catch (LifecycleException e) {
+            throw new IllegalStateException(e.getMessage(), e);
+        }
     }
 
 
@@ -4265,9 +5163,23 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_VALUE",
                     Strings.sm().getString("manager2.configExecutorInvalid"));
         }
-        addChecked(name, executor, () -> service.addExecutor(executor), () -> service.removeExecutor(executor));
+        addChecked(name, executor, service, () -> service.addExecutor(executor),
+                () -> service.removeExecutor(executor));
         log(Strings.sm().getString("manager2.configAuditAdd", "executor", name));
         Api.ok(response, Strings.sm().getString("manager2.configAdded", name));
+    }
+
+
+    /**
+     * Whether what is changed about the TLS configuration of a connector has to be loaded at once, because nothing
+     * loads it later. A connector loads its TLS configuration (the keystores) when it opens its port. It keeps the
+     * port while it is stopped, and starting it again loads nothing. A change to a stopped connector would never be
+     * used, and a connector that is given its first TLS configuration while it is stopped would start as a TLS
+     * connector that has loaded no certificate. So a stopped connector that still has its port is handled like a
+     * running one: the change is loaded, and refused when it cannot be.
+     */
+    private static boolean holdsItsPort(Connector connector) {
+        return connector.getState().isAvailable() || connector.getLocalPort() > 0;
     }
 
 
@@ -4278,8 +5190,8 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
      * connector is left running as it was.
      */
     @SuppressWarnings({ "unchecked", "rawtypes" })
-    private void addSslHostConfig(HttpServletResponse response, NodeRef parent, Map<String, Object> body)
-            throws Exception {
+    private void addSslHostConfig(HttpServletRequest request, HttpServletResponse response, NodeRef parent,
+            Map<String, Object> body) throws Exception {
 
         if (!(parent.component instanceof Connector connector)) {
             throw badParent("sslHostConfig");
@@ -4289,7 +5201,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "BAD_PARENT",
                     Strings.sm().getString("manager2.configSslUnsupported", connector.getProtocolHandlerClassName()));
         }
-        if (isSelfConnector(connector)) {
+        if (isSelfConnector(connector, request)) {
             throw self();
         }
         String hostName = string(body.get("hostName"));
@@ -4298,7 +5210,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             // exposed by a public constant.
             hostName = "_default_";
         }
-        if (!SAFE_NAME.matcher(hostName).matches()) {
+        if (!TLS_HOST_NAME.matcher(hostName).matches()) {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_NAME",
                     Strings.sm().getString("manager2.configInvalidName", hostName));
         }
@@ -4313,7 +5225,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         }
 
         boolean wasSslEnabled = http11.isSSLEnabled();
-        boolean wasRunning = connector.getState().isAvailable();
+        boolean wasRunning = holdsItsPort(connector);
 
         SSLHostConfig sslHostConfig = new SSLHostConfig();
         sslHostConfig.setHostName(hostNameLower);
@@ -4374,9 +5286,9 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
 
     /**
      * Add an upgrade protocol (e.g. the HTTP/2 one) to a connector through {@code AbstractHttp11Protocol
-     * .addUpgradeProtocol}. An upgrade protocol is only referenced when the connector is initialised, so the new
-     * instance does not take effect on a running connector: it becomes active the next time the connector is
-     * (re)started (see the lifecycle operations). No live activation is attempted.
+     * .addUpgradeProtocol}. A connector reads its upgrade protocols once, when it is initialised, which is when Tomcat
+     * starts: the new instance is used from the next start of Tomcat. Stopping and starting the connector does not
+     * initialise it again, and no live activation is attempted. The answer says so.
      */
     private void addUpgradeProtocol(HttpServletResponse response, NodeRef parent, Map<String, Object> body)
             throws Exception {
@@ -4397,8 +5309,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         try {
             // Upgrade protocols are server level classes: never use the webapp
             // class loader.
-            upgradeProtocol = (UpgradeProtocol) Class.forName(className, true, server.getClass().getClassLoader())
-                    .getConstructor().newInstance();
+            upgradeProtocol = create(className, UpgradeProtocol.class);
         } catch (Exception e) {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_CLASS",
                     Strings.sm().getString("manager2.configInvalidClass", className));
@@ -4431,7 +5342,16 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         if (!(parent.component instanceof SSLHostConfig sslHostConfig)) {
             throw badParent("certificate");
         }
-        SSLHostConfigCertificate certificate = buildCertificate(sslHostConfig, body);
+        // Here the "type" of the request is the type of the certificate (RSA, EC, ...). A request that says
+        // "certificate" there, as one says "preSharedKey" for the other kind of child, names no such type: it asks
+        // for a certificate of the default type. It was read as a type of certificate, which it is not, and the
+        // page sends exactly this when the type is left as it is.
+        Map<String, Object> fields = body;
+        if ("certificate".equals(string(body.get("type")))) {
+            fields = new LinkedHashMap<>(body);
+            fields.remove("type");
+        }
+        SSLHostConfigCertificate certificate = buildCertificate(sslHostConfig, fields);
         try {
             sslHostConfig.addCertificate(certificate);
         } catch (IllegalArgumentException e) {
@@ -4441,7 +5361,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
 
         Connector connector = connectorOfSsl(sslHostConfig);
         AbstractHttp11Protocol http11 = (connector != null) ? sslProtocolHandler(connector) : null;
-        if (connector != null && connector.getState().isAvailable() && http11 != null && http11.isSSLEnabled()) {
+        if (connector != null && holdsItsPort(connector) && http11 != null && http11.isSSLEnabled()) {
             try {
                 endpointOf(connector).reloadSslHostConfig(sslHostConfig.getHostName());
             } catch (Exception e) {
@@ -4516,7 +5436,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
 
         Connector connector = connectorOfSsl(sslHostConfig);
         AbstractHttp11Protocol<?> http11 = (connector != null) ? sslProtocolHandler(connector) : null;
-        if (connector != null && connector.getState().isAvailable() && http11 != null && http11.isSSLEnabled()) {
+        if (connector != null && holdsItsPort(connector) && http11 != null && http11.isSSLEnabled()) {
             try {
                 endpointOf(connector).reloadSslHostConfig(sslHostConfig.getHostName());
             } catch (Exception e) {
@@ -4653,24 +5573,71 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
 
 
     /**
-     * Whether the connector routes requests for the host that deploys this web application (the connector must never be
-     * stopped or restarted, as that would destroy the admin session mid-request).
+     * Whether the connector is the one the request arrived on: stopping it, or changing its TLS configuration, cuts
+     * the connection the answer has to travel back on. The other connectors of the service are not in the way of this
+     * request. When the connector of the request cannot be told, every connector of the service that leads to this web
+     * application counts.
      */
-    private boolean isSelfConnector(Connector connector) {
+    private boolean isSelfConnector(Connector connector, HttpServletRequest request) {
         Service service = connector.getService();
-        return service != null && service.getContainer() != null && selfHost.getParent() == service.getContainer();
+        if (service == null || service.getContainer() == null || selfHost.getParent() != service.getContainer()) {
+            return false;
+        }
+        Connector serving = servingConnector(request);
+        return serving == null || serving == connector;
+    }
+
+
+    /**
+     * The connector the request arrived on, or {@code null} when it cannot be told. It is one of the connectors of the
+     * service that leads to this web application, and it listens on the port, and on the address, that the request
+     * was received on.
+     */
+    private Connector servingConnector(HttpServletRequest request) {
+        if (!(selfHost.getParent() instanceof Engine engine) || engine.getService() == null) {
+            return null;
+        }
+        Connector serving = null;
+        for (Connector connector : engine.getService().findConnectors()) {
+            if (listensOn(connector, request)) {
+                if (serving != null) {
+                    return null;
+                }
+                serving = connector;
+            }
+        }
+        return serving;
+    }
+
+
+    private static boolean listensOn(Connector connector, HttpServletRequest request) {
+        if (!connector.getState().isAvailable() || connector.getLocalPort() != request.getLocalPort()) {
+            return false;
+        }
+        // Two connectors can share a port when each is bound to an address of its own.
+        if (!(connector.getProperty("address") instanceof InetAddress bound) || bound.isAnyLocalAddress()) {
+            return true;
+        }
+        try {
+            return bound.equals(InetAddress.getByName(request.getLocalAddr()));
+        } catch (UnknownHostException e) {
+            return true;
+        }
     }
 
 
     @SuppressWarnings("rawtypes")
-    private void removeChild(HttpServletResponse response, Map<String, Object> body) throws Exception {
+    private void removeChild(HttpServletRequest request, HttpServletResponse response, Map<String, Object> body)
+            throws Exception {
 
         String id = string(body.get("id"));
+        Audit.detail("id", id);
         if (id == null) {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_ID",
                     Strings.sm().getString("manager2.configInvalidId"));
         }
         NodeRef ref = resolve(id);
+        requireSame(ref, body.get("ref"));
 
         // Guards against removing the components that host this web
         // application (the session would be destroyed mid-request). An
@@ -4693,14 +5660,33 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         if (ref.type.equals("service") && containsSelf((StandardService) ref.component)) {
             throw self();
         }
-        if (ref.type.equals("engine") && ref.component instanceof Engine engine &&
-                engine.findChild(selfHost.getName()) instanceof Host) {
+        if (ref.type.equals("engine") && ref.component == selfHost.getParent()) {
             throw self();
+        }
+        // A removal stops the component first, so what a stop is refused for is refused here as well: the connector
+        // the request arrived on, a thread pool that connector shares, and the servlets of this web application.
+        if (Set.of("connector", "executor", "wrapper").contains(ref.type) && affectsSelf(ref, request)) {
+            throw self();
+        }
+        // The listeners that Tomcat installs itself are part of how their component works: the one that configures
+        // a web application, the one that deploys the applications of a host, the one that keeps the request
+        // mapping up to date. Without them the component fails, or goes unnoticed, at its next start.
+        if (ref.type.equals("listener") && isInternalListener(ref.parent, (LifecycleListener) ref.component)) {
+            throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "REQUIRED_COMPONENT",
+                    Strings.sm().getString("manager2.configInternalListener",
+                            displayName(ref.component, ref.type)));
         }
 
         if (ref.type.equals("valve") && isBasicValve(ref)) {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "BASIC_COMPONENT",
                     Strings.sm().getString("manager2.configBasicValve"));
+        }
+        // The authenticator of a context is installed by the container from the login configuration of the web
+        // application and is the only component that enforces its security constraints. Without it every
+        // protected resource of the application is open to anyone: for this web application, the whole API.
+        if (ref.type.equals("valve") && ref.component instanceof Authenticator) {
+            throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "REQUIRED_COMPONENT",
+                    Strings.sm().getString("manager2.configAuthenticatorValve"));
         }
         // The sub components a context holds exactly one of (and the
         // manager's session id generator) are required: they cannot be
@@ -4723,11 +5709,15 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "REMOVE_NOT_SUPPORTED",
                     Strings.sm().getString("manager2.configRemoveNotSupported", ref.type));
         }
-        // A service holds exactly one engine (its container); it cannot be
-        // removed while it still contains hosts.
-        if (ref.type.equals("engine") && ref.component instanceof Engine engine && countHosts(engine) > 0) {
-            throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "NOT_EMPTY",
-                    Strings.sm().getString("manager2.configNotEmpty", "engine"));
+        // The single-valued parts of a cluster are taken out by a setter, which leaves a running cluster with
+        // nothing where it expects one.
+        requireStoppedCluster(id, ref.type);
+        // A service has one engine and does not work without it: its connectors fail at every request, it is saved
+        // without an Engine element, and there is nothing that gives it an engine again. (An engine without hosts
+        // could be taken out.) What can be removed is the service.
+        if (ref.type.equals("engine")) {
+            throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "REQUIRED_COMPONENT",
+                    Strings.sm().getString("manager2.configRequiredEngine"));
         }
         // A directly attached realm can only be removed when the container
         // falls back to a parent realm afterwards; otherwise the container
@@ -4736,20 +5726,28 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "LAST_REALM",
                     Strings.sm().getString("manager2.configLastRealm"));
         }
+        // A combined realm knows no user itself: it asks its sub realms. Without one it authenticates nobody and
+        // grants no role, so everything it protects is closed from the next request on, also to the user who
+        // removed the sub realm. A replacement is added first.
+        if (ref.type.equals("realm") && ref.parent instanceof CombinedRealm combined &&
+                combined.getNestedRealms().length <= 1) {
+            throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "LAST_REALM",
+                    Strings.sm().getString("manager2.configLastSubRealm"));
+        }
 
+        // What is removed is named, at every removal: the request repeats the name that the tree shows for the node,
+        // or its type where it has none (a listener of a class without a name). Many parts are found by their
+        // position, and a position is another part after one before it has gone. (An alias, a listener, a
+        // certificate, a pre-shared key and the parts of a cluster were removed without the name.)
         String label = ref.aliasValue != null ? ref.aliasValue : displayName(ref.component, ref.type);
-        if (Set.of("host", "context", "service", "engine", "connector", "executor", "wrapper", "valve", "sslHostConfig",
-                "upgradeProtocol", "realm", "cluster", "resource", "resourceLink", "resourceEnvRef", "environment",
-                "ejb", "localEjb", "serviceRef").contains(ref.type)) {
-            String confirm = string(body.get("confirm"));
-            if (!label.equals(confirm)) {
-                throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "CONFIRM_REQUIRED",
-                        Strings.sm().getString("manager2.configConfirmRequired", label));
-            }
+        String expected = label.isEmpty() ? ref.type : label;
+        if (!expected.equals(string(body.get("confirm")))) {
+            throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "CONFIRM_REQUIRED",
+                    Strings.sm().getString("manager2.configConfirmRequired", expected));
         }
 
         if ("sslHostConfig".equals(ref.type)) {
-            removeSslHostConfig(response, ref, label);
+            removeSslHostConfig(request, response, ref, label);
             return;
         }
         if ("certificate".equals(ref.type)) {
@@ -4765,11 +5763,11 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             switch (ref.type) {
                 case "host" -> ((Container) ref.parent).removeChild((Host) ref.component);
                 case "context" -> ((Container) ref.parent).removeChild((Context) ref.component);
-                case "wrapper" -> ((Container) ref.parent).removeChild((Wrapper) ref.component);
+                case "wrapper" -> removeWrapper((Context) ref.parent, (Wrapper) ref.component);
                 case "valve" -> ((Container) ref.parent).getPipeline().removeValve((Valve) ref.component);
-                case "connector" -> ((StandardService) ref.parent).removeConnector((Connector) ref.component);
+                case "connector" -> removeConnector((StandardService) ref.parent, (Connector) ref.component);
                 case "executor" -> ((StandardService) ref.parent).removeExecutor((Executor) ref.component);
-                case "alias" -> ((Host) ref.component).removeAlias(ref.aliasValue);
+                case "alias" -> removeAlias((Host) ref.parent, ref.aliasValue);
                 case "listener" ->
                         ((LifecycleBase) ref.parent).removeLifecycleListener((LifecycleListener) ref.component);
                 case "upgradeProtocol" -> {
@@ -4780,8 +5778,13 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
                     http11.removeUpgradeProtocol((UpgradeProtocol) ref.component);
                 }
                 case "realm" -> removeRealm((Realm) ref.component, ref.parent);
-                case "engine" -> ((StandardService) ref.parent).setContainer(null);
-                case "service" -> server.removeService((Service) ref.component);
+                case "service" -> {
+                    // The server only stops the service. Its connectors keep their ports until they are destroyed,
+                    // which happens when the service is.
+                    Service service = (Service) ref.component;
+                    server.removeService(service);
+                    service.destroy();
+                }
                 case "resource" -> removeNamingEntry((NamingResourcesImpl) ref.parent, "resource",
                         ((ResourceBase) ref.component).getName());
                 case "resourceLink" -> removeNamingEntry((NamingResourcesImpl) ref.parent, "resourceLink",
@@ -4818,7 +5821,10 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         }
 
         log(Strings.sm().getString("manager2.configAuditRemove", ref.type, label));
-        Api.ok(response, Strings.sm().getString("manager2.configRemoved", label));
+        // A connector reads its upgrade protocols when Tomcat starts and goes on using what it read.
+        Api.ok(response, Strings.sm().getString(
+                "upgradeProtocol".equals(ref.type) ? "manager2.configUpgradeProtocolRemoved" : "manager2.configRemoved",
+                label));
     }
 
 
@@ -4845,7 +5851,8 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
 
     /**
      * Remove a realm. A directly attached realm is detached from its container (the container then falls back to the
-     * parent realm) and a sub realm is removed from its combined realm and stopped.
+     * parent realm) and a sub realm is removed from its combined realm and stopped. The caller has checked that a
+     * realm is left afterwards: for the container, and inside the combined realm.
      */
     private static void removeRealm(Realm realm, Object parent) throws Exception {
         if (parent instanceof CombinedRealm combined) {
@@ -4870,17 +5877,18 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
      * restores the configuration.
      */
     @SuppressWarnings("rawtypes")
-    private void removeSslHostConfig(HttpServletResponse response, NodeRef ref, String label) throws Exception {
+    private void removeSslHostConfig(HttpServletRequest request, HttpServletResponse response, NodeRef ref,
+            String label) throws Exception {
 
         if (!(ref.component instanceof SSLHostConfig sslHostConfig) || !(ref.parent instanceof Connector connector)) {
             throw notFound();
         }
-        if (isSelfConnector(connector)) {
+        if (isSelfConnector(connector, request)) {
             throw self();
         }
         AbstractHttp11Protocol http11 = sslProtocolHandler(connector);
         boolean sslEnabled = isSslEnabled(connector);
-        boolean running = connector.getState().isAvailable();
+        boolean running = holdsItsPort(connector);
         int remaining = (connector.findSslHostConfigs() == null) ? 0 : connector.findSslHostConfigs().length - 1;
         if (sslEnabled && running && remaining > 0 &&
                 sslHostConfig.getHostName().equalsIgnoreCase(endpointOf(connector).getDefaultSSLHostConfigName())) {
@@ -4929,7 +5937,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             throw notFound();
         }
         Connector connector = connectorOfSsl(sslHostConfig);
-        boolean live = connector != null && connector.getState().isAvailable() && isSslEnabled(connector);
+        boolean live = connector != null && holdsItsPort(connector) && isSslEnabled(connector);
         if (live && sslHostConfig.getCertificates().size() <= 1) {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "SSL_LAST_CERTIFICATE",
                     Strings.sm().getString("manager2.configSslLastCertificate", connectorLabel(connector)));
@@ -4966,7 +5974,7 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             throw notFound();
         }
         Connector connector = connectorOfSsl(sslHostConfig);
-        boolean live = connector != null && connector.getState().isAvailable() && isSslEnabled(connector);
+        boolean live = connector != null && holdsItsPort(connector) && isSslEnabled(connector);
 
         Set<SSLHostConfigPreSharedKey> preSharedKeys = sslHostConfig.getPreSharedKeys();
         preSharedKeys.remove(preSharedKey);
@@ -4986,31 +5994,55 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
     }
 
 
+    /**
+     * Whether the service is the one that leads to this web application: its engine is the engine of the host that
+     * deploys it. Another service whose engine has a host of the same name is not.
+     */
     private boolean containsSelf(StandardService service) {
-        Engine engine = service.getContainer();
-        return engine != null && engine.findChild(selfHost.getName()) instanceof Host;
+        return service.getContainer() != null && service.getContainer() == selfHost.getParent();
     }
 
 
-    private static int countHosts(Engine engine) {
-        int count = 0;
-        for (Container child : engine.findChildren()) {
-            if (child instanceof Host) {
-                count++;
+    /**
+     * Whether the executor is the thread pool of the connector the request arrived on. A connector without a shared
+     * executor has a pool of its own, which is not a component of the tree.
+     */
+    private boolean runsSelfConnector(Executor executor, HttpServletRequest request) {
+        if (!(selfHost.getParent() instanceof Engine engine) || engine.getService() == null) {
+            return false;
+        }
+        for (Connector connector : engine.getService().findConnectors()) {
+            if (isSelfConnector(connector, request) && connector.getProtocolHandler() != null &&
+                    connector.getProtocolHandler().getExecutor() == executor) {
+                return true;
             }
         }
-        return count;
+        return false;
+    }
+
+
+    /**
+     * Whether a lifecycle listener was installed by Tomcat itself and not by the configuration. The writer of the
+     * configuration files knows these listeners: it never writes them, because Tomcat installs them again at the next
+     * start. The listener that guards against thread local leaks is one of them below the server, where it is
+     * configured: it adds itself to every context.
+     */
+    private static boolean isInternalListener(Object parent, LifecycleListener listener) throws Exception {
+        if (parent instanceof Context && listener instanceof ThreadLocalLeakPreventionListener) {
+            return true;
+        }
+        StoreLoader loader = new StoreLoader();
+        loader.load(null);
+        StoreDescription description = loader.getRegistry().findDescription(LifecycleListener.class);
+        return description != null && description.isTransientChild(listener.getClass().getName());
     }
 
 
     private boolean isBasicValve(NodeRef ref) {
-        // The first valve of a pipeline is the basic valve and cannot be
-        // removed.
-        if (ref.parent instanceof Container container) {
-            Valve[] valves = container.getPipeline().getValves();
-            return valves.length > 0 && valves[0] == ref.component;
-        }
-        return false;
+        // The basic valve of a container does the work of the container (a host passes the request on to the
+        // context with it) and cannot be removed. The pipeline runs it last, after the valves that were added to
+        // the container, so it is not found by position: the pipeline is asked.
+        return ref.parent instanceof Container container && container.getPipeline().getBasic() == ref.component;
     }
 
 
@@ -5043,11 +6075,22 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
      * {@code restart} (a stop, when the component is running, followed by a start) remains possible for those
      * components: the client's connection may be interrupted during the operation, but the component is running again
      * at the end and the client reconnects (re-logging in when the admin session was reset by the restart).
+     * <p>
+     * A part that is started and stopped by the component it belongs to offers none of the three operations (400
+     * {@code DEPENDENT_COMPONENT}, see {@link #DEPENDENT_LIFECYCLE_TYPES}): that component is restarted instead.
+     * <p>
+     * The server itself offers none of the three operations (400 {@code SERVER_COMPONENT}). It cannot be restarted from
+     * inside: stopping the server is what the thread that keeps a standalone Tomcat alive waits for. That thread then
+     * removes the shutdown hook and returns, and the process ends instead of coming back. If something else keeps the
+     * process alive, Tomcat comes back without its shutdown hook and without the listener on its shutdown port.
      */
-    private void lifecycle(HttpServletResponse response, Map<String, Object> body) throws Exception {
+    private void lifecycle(HttpServletRequest request, HttpServletResponse response, Map<String, Object> body)
+            throws Exception {
 
         String id = string(body.get("id"));
         String op = string(body.get("op"));
+        Audit.detail("id", id);
+        Audit.detail("op", op);
         if (id == null || op == null || op.isEmpty()) {
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "INVALID_ID",
                     Strings.sm().getString("manager2.configInvalidId"));
@@ -5061,15 +6104,26 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         }
 
         NodeRef ref = resolve(id);
+        requireSame(ref, body.get("ref"));
+        if ("server".equals(ref.type)) {
+            throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "SERVER_COMPONENT",
+                    Strings.sm().getString("manager2.configServerComponent"));
+        }
+        String label = ref.aliasValue != null ? ref.aliasValue : displayName(ref.component, ref.type);
         if (!(ref.component instanceof Lifecycle lifecycle)) {
-            String label = ref.aliasValue != null ? ref.aliasValue : displayName(ref.component, ref.type);
             throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "NOT_A_LIFECYCLE",
                     Strings.sm().getString("manager2.configNotALifecycle", label));
         }
-        if (!restart && affectsSelf(ref)) {
+        if (DEPENDENT_LIFECYCLE_TYPES.contains(ref.type)) {
+            throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "DEPENDENT_COMPONENT",
+                    Strings.sm().getString("manager2.configDependentComponent", label));
+        }
+        if (isPlaceholder(ref.component)) {
+            throw notDeployed(ref.component);
+        }
+        if (!restart && affectsSelf(ref, request)) {
             throw self();
         }
-        String label = ref.aliasValue != null ? ref.aliasValue : displayName(ref.component, ref.type);
 
         if (stop) {
             if (!lifecycle.getState().isAvailable()) {
@@ -5133,19 +6187,25 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
 
     /**
      * Whether stopping or starting this component would interrupt access to this web application: the component is the
-     * server itself, or the service, engine, host, context, connector or wrapper that route or host the requests of
-     * this web application. A {@code restart} of such a component remains possible (the client reconnects at the end of
-     * the operation).
+     * server itself, or one that the request passes through, which are the connector it arrived on, the service,
+     * engine, host and context that lead to this web application, and the servlets of this web application. They are
+     * told by what they are, not by their names. Two more components do not carry the request but are needed for it:
+     * a thread pool that is shared by the connector the request arrived on (stopped, the connector accepts
+     * connections and answers none), and the session manager of this web application (stopped, it ends every session
+     * and takes no new one, so nobody can sign in). A {@code restart} of such a component remains possible (the client
+     * reconnects at the end of the operation), except for the server, which offers no lifecycle operation at all.
      */
-    private boolean affectsSelf(NodeRef ref) {
+    private boolean affectsSelf(NodeRef ref, HttpServletRequest request) {
         Object component = ref.component;
         return switch (ref.type) {
             case "server" -> true;
             case "service" -> component instanceof StandardService service && containsSelf(service);
-            case "engine" -> component instanceof Engine engine && engine.findChild(selfHost.getName()) instanceof Host;
+            case "engine" -> component == selfHost.getParent();
             case "host" -> component == selfHost;
             case "context" -> component == selfContext;
-            case "connector" -> component instanceof Connector connector && isSelfConnector(connector);
+            case "connector" -> component instanceof Connector connector && isSelfConnector(connector, request);
+            case "executor" -> component instanceof Executor executor && runsSelfConnector(executor, request);
+            case "manager" -> ref.parent == selfContext;
             case "wrapper" -> component instanceof Wrapper wrapper && wrapper.getParent() == selfContext;
             default -> false;
         };
@@ -5153,6 +6213,137 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
 
 
     // ------------------------------------------------------------- Store
+
+
+    /**
+     * The system property that remembers which web applications were changed through this API and not saved yet.
+     * <p>
+     * A save writes {@code server.xml}. A web application that is not defined in {@code server.xml} is written to a
+     * file of its own, and that is only done for an application that was changed here: Tomcat watches these files and
+     * deploys an application again when its file changes, and an application that had no file gets one, which then
+     * overrides the one in its archive (see {@link #leftAlone}).
+     * <p>
+     * What was changed has to be remembered for as long as the change is in memory only, which can be longer than
+     * this servlet lives: a restart of the host, the engine or the service restarts this web application too, with a
+     * new class loader, and a restart is what makes many changes take effect before they are saved. A field, even a
+     * static one, would be gone with it. A system property lasts as long as the JVM, which is exactly as long as an
+     * unsaved change does.
+     * <p>
+     * An application is remembered by the identity of its context object, not by its name: an application that is
+     * deployed again is a new object that was read from its file and has no unsaved change, and one that was renamed
+     * here still has.
+     */
+    private static final String MODIFIED_CONTEXTS = "org.apache.tomcat.manager2.modifiedContexts";
+
+
+    private static String modifiedKey(Context context) {
+        return Integer.toString(System.identityHashCode(context));
+    }
+
+
+    private static boolean isListed(Object list, String key) {
+        return list != null && ("," + list + ",").contains("," + key + ",");
+    }
+
+
+    private static void markModified(Context context) {
+        if (context == null) {
+            return;
+        }
+        String key = modifiedKey(context);
+        System.getProperties().merge(MODIFIED_CONTEXTS, key,
+                (current, added) -> isListed(current, key) ? current : current + "," + added);
+    }
+
+
+    private static boolean isModified(Context context) {
+        return isListed(System.getProperty(MODIFIED_CONTEXTS), modifiedKey(context));
+    }
+
+
+    /**
+     * Forget the contexts that have just been saved, and with them the ones that no longer exist.
+     */
+    private void forgetModified(List<Context> saved) {
+        Set<String> remaining = new HashSet<>();
+        for (Service service : server.findServices()) {
+            if (service.getContainer() == null) {
+                continue;
+            }
+            for (Container host : service.getContainer().findChildren()) {
+                for (Container context : host.findChildren()) {
+                    if (context instanceof Context existing && !saved.contains(existing)) {
+                        remaining.add(modifiedKey(existing));
+                    }
+                }
+            }
+        }
+        System.getProperties().computeIfPresent(MODIFIED_CONTEXTS, (name, current) -> {
+            List<String> keys = new ArrayList<>(Arrays.asList(String.valueOf(current).split(",")));
+            keys.retainAll(remaining);
+            return keys.isEmpty() ? null : String.join(",", keys);
+        });
+    }
+
+
+    /**
+     * Refuse a change to the wiring of a cluster that runs (see {@link #CLUSTER_WIRING_TYPES}).
+     *
+     * @param id   the id of the part, or of the component it is added to
+     * @param type the type of the part
+     */
+    private void requireStoppedCluster(String id, String type) throws ConfigException {
+        if (!CLUSTER_WIRING_TYPES.contains(type) || id == null) {
+            return;
+        }
+        // An id is "server", followed by pairs of a type and a name.
+        String[] segments = id.split("/");
+        for (int i = 1; i + 1 < segments.length; i += 2) {
+            if ("cluster".equals(segments[i])) {
+                Object cluster = resolve(String.join("/", Arrays.copyOf(segments, i + 2))).component;
+                if (cluster instanceof Lifecycle lifecycle && lifecycle.getState().isAvailable()) {
+                    throw new ConfigException(HttpServletResponse.SC_BAD_REQUEST, "CLUSTER_RUNNING", Strings.sm()
+                            .getString("manager2.configClusterRunning", type, displayName(cluster, "cluster")));
+                }
+                return;
+            }
+        }
+    }
+
+
+    /**
+     * The web application that the node of the given id belongs to: the context itself, or the one above it.
+     * {@code null} for a node that is in no context, and for an id that does not resolve.
+     */
+    private Context enclosingContext(String id) {
+        if (id == null) {
+            return null;
+        }
+        // An id is "server", followed by pairs of a type and a name.
+        String[] segments = id.split("/");
+        for (int i = 1; i + 1 < segments.length; i += 2) {
+            if ("context".equals(segments[i])) {
+                try {
+                    return resolve(String.join("/", Arrays.copyOf(segments, i + 2))).component instanceof Context context
+                            ? context
+                            : null;
+                } catch (Exception e) {
+                    return null;
+                }
+            }
+        }
+        return null;
+    }
+
+
+    /**
+     * Whether a save leaves the context alone: it is not part of {@code server.xml} (it has a file of its own, or was
+     * deployed without one), and it was not changed through this API.
+     */
+    private static boolean leftAlone(StandardContext context) {
+        boolean inServerXml = context.getConfigFile() == null && context.getDeployedFromServerXml();
+        return !inServerXml && !isModified(context);
+    }
 
 
     /**
@@ -5173,26 +6364,37 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
     private void store(HttpServletResponse response) throws Exception {
 
         File confDir = new File(storeBase(), "conf");
-        Set<String> before = serverXmlBackups(confDir);
-
         StoreConfig storeConfig = buildStoreConfig();
-        // Same sequence as StoreConfig.store(Server), but keeping each
-        // context in its current storage location (see
-        // storeServerPreservingContexts).
-        StoreFileMover mover = new StoreFileMover(storeBase(), storeConfig.getServerFilename(),
-                storeConfig.getRegistry().getEncoding());
-        try (PrintWriter writer = mover.getWriter()) {
-            storeServerPreservingContexts(storeConfig, writer);
-        } catch (Exception e) {
-            log(Strings.sm().getString("manager2.error.config"), e);
-            throw new ConfigException(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, "STORE_FAILED",
-                    Strings.sm().getString("manager2.configStoreFailed"));
-        }
-        mover.move();
+        ChangedContextSF contexts = new ChangedContextSF();
+        String backup;
+        // One save at a time in this JVM, whichever copy of this web application is asked. Two saves at the same
+        // time would write the same temporary file and choose the same name for the backup: one of them fails, and
+        // what is put in place as server.xml can be the output of both, or of neither. The class of the
+        // configuration writer is loaded once per server, which makes it the lock for writing the configuration.
+        synchronized (StoreConfig.class) {
+            Set<String> before = serverXmlBackups(confDir);
+            try {
+                // Same sequence as StoreConfig.store(Server), but keeping each context in its current storage
+                // location (see storeServer). The whole of server.xml is generated before its temporary file is
+                // opened, so that a failure on the way leaves no half-written file behind.
+                StringWriter generated = new StringWriter();
+                PrintWriter generatedWriter = new PrintWriter(generated);
+                storeServer(storeConfig, generatedWriter, contexts);
+                generatedWriter.flush();
+                // The names of the temporary file and of the backup are chosen here, inside the lock.
+                writeAndMove(new StoreFileMover(storeBase(), storeConfig.getServerFilename(),
+                        storeConfig.getRegistry().getEncoding()), generated.toString());
+            } catch (Exception e) {
+                log(Strings.sm().getString("manager2.error.config"), e);
+                throw new ConfigException(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, "STORE_FAILED",
+                        Strings.sm().getString("manager2.configStoreFailed"));
+            }
+            forgetModified(contexts.getStored());
 
-        Set<String> after = serverXmlBackups(confDir);
-        after.removeAll(before);
-        String backup = after.isEmpty() ? null : after.iterator().next();
+            Set<String> after = serverXmlBackups(confDir);
+            after.removeAll(before);
+            backup = after.isEmpty() ? null : after.iterator().next();
+        }
 
         log(Strings.sm().getString("manager2.configAuditStore", backup));
         Map<String, Object> payload = new LinkedHashMap<>();
@@ -5205,13 +6407,54 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
 
 
     /**
-     * The Catalina base directory that the store writes to. Normally the base of the running server. The
-     * {@code manager2.store.base} system property overrides it (used by the integration tests to redirect the write to
-     * a throw-away directory).
+     * Write a configuration file in the way that cannot leave a damaged one behind: the content goes to a new file
+     * next to it, which is put in its place by one move, after a copy of the file that is replaced has been made (the
+     * mover does the last two). On the way:
+     * <ul>
+     * <li>the writer is asked whether it met an error. It is a {@code PrintWriter}, which keeps its errors to itself:
+     * with a full disk the new file would be cut short and still be put in place;</li>
+     * <li>the new file takes the permissions of the file it replaces. It is created with the default permissions of
+     * the process, so a file that an administrator has closed to everybody else (it holds passwords) would be opened
+     * up by a save;</li>
+     * <li>when anything fails, the new file is removed and the file that was there stays.</li>
+     * </ul>
      */
-    private static String storeBase() {
-        String base = System.getProperty("manager2.store.base");
-        return (base != null && !base.isEmpty()) ? base : Bootstrap.getCatalinaBase();
+    private static void writeAndMove(StoreFileMover mover, String content) throws IOException {
+        File unfinished = mover.getConfigNew();
+        boolean created = false;
+        try {
+            try (PrintWriter writer = mover.getWriter()) {
+                created = true;
+                writer.write(content);
+                if (writer.checkError()) {
+                    throw new IOException(Strings.sm().getString("manager2.configWriteFailed", unfinished.getPath()));
+                }
+            }
+            File replaced = mover.getConfigOld();
+            if (replaced.isFile()) {
+                try {
+                    Files.setPosixFilePermissions(unfinished.toPath(), Files.getPosixFilePermissions(replaced.toPath()));
+                } catch (UnsupportedOperationException e) {
+                    // Not a file system with permissions of this kind.
+                }
+            }
+            mover.move();
+        } catch (IOException | RuntimeException e) {
+            if (created) {
+                Files.deleteIfExists(unfinished.toPath());
+            }
+            throw e;
+        }
+    }
+
+
+    /**
+     * The Catalina base directory that the store writes to: the one of the server that this web application runs
+     * in. (It was the directory that the start-up class of Tomcat has worked out for the JVM, which is another one
+     * for a server that is embedded in a program, and a system property that only the tests set could name a third.)
+     */
+    private String storeBase() {
+        return server.getCatalinaBase().getPath();
     }
 
 
@@ -5235,54 +6478,35 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
     private void preview(HttpServletResponse response) throws Exception {
         StoreConfig storeConfig = buildStoreConfig();
         StringWriter writer = new StringWriter();
-        CapturingContextSF capturing = previewServerPreservingContexts(storeConfig, writer);
+        CapturingContextSF capturing = new CapturingContextSF();
+        storeServer(storeConfig, new PrintWriter(writer), capturing);
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("xml", writer.toString());
         payload.put("files", new ArrayList<String>(capturing.getCaptured().keySet()));
         // The save restarts the manager (and resets the admin session) only
-        // when the file of the context this manager runs in is rewritten.
-        payload.put("restartsManager", selfContext != null && selfContext.getConfigFile() != null);
+        // when the file of the context this manager runs in is written,
+        // which it is when that context was changed here.
+        payload.put("restartsManager", Boolean.valueOf(capturing.getStored().contains(selfContext)));
         Api.json(response, payload);
-    }
-
-
-    /**
-     * Store the live server state to the given writer, keeping every context in its current storage location, as
-     * regular StoreConfig does. The external context files are written to disk.
-     */
-    private void storeServerPreservingContexts(StoreConfig storeConfig, PrintWriter writer) throws Exception {
-        storeServer(storeConfig, writer, null);
-    }
-
-
-    /**
-     * Read-only variant of {@link #storeServerPreservingContexts} used by the store preview: the external context files
-     * are captured in memory (see {@link CapturingContextSF}) instead of being written to disk, so the preview never
-     * modifies the configuration on disk.
-     */
-    private CapturingContextSF previewServerPreservingContexts(StoreConfig storeConfig, StringWriter writer)
-            throws Exception {
-        CapturingContextSF capturing = new CapturingContextSF();
-        storeServer(storeConfig, new PrintWriter(writer), capturing);
-        return capturing;
     }
 
 
     /**
      * Store the live server state to the given writer, keeping each context in the location it currently lives in, as
      * regular StoreConfig does: a context backed by its own configuration file is written back to that file, a context
-     * defined inline stays inline in {@code server.xml}.
+     * defined inline stays inline in {@code server.xml}. Unlike regular StoreConfig, a context outside of
+     * {@code server.xml} is only written when it was changed through this API (see {@link #leftAlone}).
      * <p>
      * The flags are set so that external contexts are written to their file ({@code storeSeparate=true},
      * {@code externalAllowed=true}) while inline contexts are not turned into new external files
-     * ({@code externalOnly=false}). The previous flag values (and the store factory, when {@code capturing} is used)
-     * are restored afterwards. When {@code capturing} is non-null (the read-only preview), the external files are
-     * captured in memory by that factory instead of being written.
+     * ({@code externalOnly=false}). The previous flag values and the store factory are restored afterwards. The given
+     * factory decides what happens to an external context: it is written to its file (the save), or captured in
+     * memory (the read-only preview, see {@link CapturingContextSF}).
      */
-    private void storeServer(StoreConfig storeConfig, PrintWriter writer, CapturingContextSF capturing)
+    private void storeServer(StoreConfig storeConfig, PrintWriter writer, ChangedContextSF contexts)
             throws Exception {
         StoreFileMover mover =
-                new StoreFileMover(Bootstrap.getCatalinaBase(), storeConfig.getServerFilename(), storeConfig.getRegistry().getEncoding());
+                new StoreFileMover(storeBase(), storeConfig.getServerFilename(), storeConfig.getRegistry().getEncoding());
 
         StoreDescription desc = storeConfig.getRegistry().findDescription(StandardContext.class);
         boolean oldSeparate = desc.isStoreSeparate();
@@ -5293,13 +6517,11 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             desc.setStoreSeparate(true);
             desc.setExternalAllowed(true);
             desc.setExternalOnly(false);
-            if (capturing != null) {
-                capturing.setRegistry(storeConfig.getRegistry());
-                if (oldFactory != null) {
-                    capturing.setStoreAppender(oldFactory.getStoreAppender());
-                }
-                desc.setStoreFactory(capturing);
+            contexts.setRegistry(storeConfig.getRegistry());
+            if (oldFactory != null) {
+                contexts.setStoreAppender(oldFactory.getStoreAppender());
             }
+            desc.setStoreFactory(contexts);
             StringWriter buffer = new StringWriter();
             storeConfig.store(new PrintWriter(buffer), -2, server);
             writer.write(XMLFormatPreserver.preserve(mover.getConfigOld(), buffer.toString(),
@@ -5314,11 +6536,92 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
 
 
     /**
-     * A {@link StandardContextSF} that stores external context files into in-memory buffers instead of on disk, for the
-     * read-only store preview. Writing the (watched) context files would restart the running contexts, so during a
-     * preview they are only captured.
+     * A {@link StandardContextSF} that decides itself what happens to a context that is not part of
+     * {@code server.xml}, instead of leaving it to the flags of the store description: the context is left alone when
+     * it was not changed through this API (see {@link #leftAlone}), and written to a file otherwise. It remembers the
+     * contexts it wrote.
+     * <p>
+     * The file is the configuration file of the context, when that is a file. A context that was deployed without
+     * one gets one in the configuration directory of its host, and so does a context whose configuration file is
+     * inside the archive it was deployed from, where nothing can be written: Tomcat reads the file in the
+     * configuration directory first when it deploys the application.
      */
-    private static final class CapturingContextSF extends StandardContextSF {
+    private static class ChangedContextSF extends StandardContextSF {
+
+        private final List<Context> stored = new ArrayList<>();
+
+        public List<Context> getStored() {
+            return stored;
+        }
+
+        @Override
+        public void store(PrintWriter aWriter, int indent, Object aContext) throws Exception {
+            if (!(aContext instanceof StandardContext context) ||
+                    (context.getConfigFile() == null && context.getDeployedFromServerXml())) {
+                // A context that is defined in server.xml is written there, with the rest of the server.
+                super.store(aWriter, indent, aContext);
+                return;
+            }
+            if (leftAlone(context)) {
+                return;
+            }
+            stored.add(context);
+            write(context, fileFor(context));
+        }
+
+        /**
+         * The file a context that is not part of {@code server.xml} is written to.
+         */
+        private static File fileFor(StandardContext context) throws Exception {
+            URL configFile = context.getConfigFile();
+            if (configFile != null && "file".equals(configFile.getProtocol())) {
+                File file = new File(configFile.toURI());
+                return file.isAbsolute() ? file : new File(Bootstrap.getCatalinaBase(), file.getPath());
+            }
+            Host host = (Host) context.getParent();
+            return new File(host.getConfigBaseFile(), new ContextName(context.getName(), false).getBaseName() + ".xml");
+        }
+
+        /**
+         * The content of the file of a context: the element as it would stand in {@code server.xml}, as a document
+         * of its own. The store description is switched to "not separate" for the moment, so that the superclass
+         * writes the element to the given writer.
+         */
+        String generate(StandardContext context) throws Exception {
+            StoreDescription desc = getRegistry().findDescription(context.getClass());
+            StringWriter buffer = new StringWriter();
+            PrintWriter writer = new PrintWriter(buffer);
+            storeXMLHead(writer);
+            boolean separate = desc.isStoreSeparate();
+            desc.setStoreSeparate(false);
+            try {
+                super.store(writer, -2, context);
+            } finally {
+                desc.setStoreSeparate(separate);
+            }
+            writer.flush();
+            return buffer.toString();
+        }
+
+        /**
+         * Write the context to its file, keeping the layout of the file that is there and a backup of it. From then
+         * on that file is the configuration file of the context.
+         */
+        void write(StandardContext context, File file) throws Exception {
+            context.setConfigFile(file.toURI().toURL());
+            StoreFileMover mover = new StoreFileMover("", file.getCanonicalPath(), getRegistry().getEncoding());
+            writeAndMove(mover, XMLFormatPreserver.preserve(mover.getConfigOld(), generate(context),
+                    getRegistry().getEncoding()));
+        }
+    }
+
+
+    /**
+     * A {@link ChangedContextSF} that stores external context files into in-memory buffers instead of on disk, for the
+     * read-only store preview. Writing the (watched) context files would restart the running contexts, so during a
+     * preview they are only captured, and the contexts keep the configuration files they have.
+     */
+    private static final class CapturingContextSF extends ChangedContextSF {
 
         private final Map<String, String> captured = new LinkedHashMap<>();
 
@@ -5327,40 +6630,8 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
         }
 
         @Override
-        public void store(PrintWriter aWriter, int indent, Object aContext) throws Exception {
-            if (aContext instanceof StandardContext context && getRegistry() != null) {
-                StoreDescription desc = getRegistry().findDescription(context.getClass());
-                if (desc != null && desc.isStoreSeparate() && desc.isExternalAllowed()) {
-                    URL configFile = context.getConfigFile();
-                    if (configFile == null && !desc.isExternalOnly() && !context.getDeployedFromServerXml()) {
-                        // The store creates a new configuration file for a context that was not deployed from
-                        // server.xml. Compute the path that file would get, without setting it on the context.
-                        Host host = (Host) context.getParent();
-                        ContextName cn = new ContextName(context.getName(), false);
-                        File config = new File(host.getConfigBaseFile(), cn.getBaseName() + ".xml");
-                        configFile = config.toURI().toURL();
-                    }
-                    if (configFile != null) {
-                        // Capture the (new) external context file in memory instead of writing it. The element is
-                        // written inline (storeSeparate is temporarily off) so the separate-file branch of
-                        // StandardContextSF.store is not re-entered.
-                        StringWriter buffer = new StringWriter();
-                        PrintWriter w = new PrintWriter(buffer);
-                        storeXMLHead(w);
-                        boolean savedSeparate = desc.isStoreSeparate();
-                        desc.setStoreSeparate(false);
-                        try {
-                            super.store(w, -2, aContext);
-                        } finally {
-                            desc.setStoreSeparate(savedSeparate);
-                        }
-                        w.flush();
-                        captured.put(displayPath(configFile), buffer.toString());
-                        return;
-                    }
-                }
-            }
-            super.store(aWriter, indent, aContext);
+        void write(StandardContext context, File file) throws Exception {
+            captured.put(displayPath(file.toURI().toURL()), generate(context));
         }
     }
 
@@ -5407,19 +6678,6 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
             path = "/api/config";
         }
         return path;
-    }
-
-
-    private static Map<String, Object> readJson(HttpServletRequest request) throws IOException {
-        String body = new String(request.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        if (body.isBlank()) {
-            return new LinkedHashMap<>();
-        }
-        try {
-            return new JSONParser(body).parseObject();
-        } catch (Exception e) {
-            throw new IllegalArgumentException(Strings.sm().getString("manager2.invalidJson", e.getMessage()), e);
-        }
     }
 
 
@@ -5493,32 +6751,38 @@ public class ConfigApiServlet extends HttpServlet implements ContainerServlet {
     /**
      * Encode a value for use as a node id segment. The value is URL encoded and the {@code %2F} sequences (originating
      * from {@code /} characters, e.g. in context paths) are replaced with a bare {@code +}, since Tomcat rejects
-     * {@code %2F} in the request URI. A literal {@code +} in the value is percent encoded, so the replacement is
-     * unambiguous.
+     * {@code %2F} in the request URI. A literal {@code +} in the value is percent encoded, and so is a space, which
+     * the encoder writes as a {@code +} of its own: left like that it would be read back as a slash, and a servlet
+     * named "Faces Servlet" would be looked for as "Faces/Servlet". So the replacement is unambiguous.
      */
     private static String enc(String value) {
-        return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("%2F", "+");
+        return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20").replace("%2F", "+");
     }
 
 
     /**
-     * Encode a context path for use as a node id segment. The root context (whose path is the empty string) is encoded
-     * as a bare {@code +}, the same segment that a path of {@code /} would produce, since {@link #dec(String)} turns a
-     * bare {@code +} back into a context path.
+     * Encode the name of a context for use as a node id segment. The root context (whose name is the empty string) is
+     * encoded as a bare {@code +}, the same segment that a name of {@code /} would produce: {@link #resolve(String)}
+     * turns a bare {@code +} back into the empty name.
      */
-    private static String encContextPath(String path) {
-        if (path.isEmpty()) {
+    private static String encContextName(String name) {
+        if (name.isEmpty()) {
             return "+";
         }
-        return enc(path);
+        return enc(name);
     }
 
 
     /**
-     * The inverse of {@link #enc(String)}.
+     * The inverse of {@link #enc(String)}. A segment that is not something {@code enc} writes (a percent sign that
+     * no two hexadecimal digits follow) is the id of nothing.
      */
-    private static String dec(String value) {
-        return URLDecoder.decode(value.replace("+", "%2F"), StandardCharsets.UTF_8);
+    private static String dec(String value) throws ConfigException {
+        try {
+            return URLDecoder.decode(value.replace("+", "%2F"), StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            throw notFound();
+        }
     }
 
 

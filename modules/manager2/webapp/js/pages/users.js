@@ -16,7 +16,8 @@
  */
 
 import { api, get } from '../api.js';
-import { el, clear, toast, table, modal, confirm, icon, actionMenu } from '../ui.js';
+import { el, clear, toast, table, modal, confirm, icon, actionMenu, labelled, hintFor, focusPlace,
+    focusAgain } from '../ui.js';
 import { t } from '../i18n.js';
 
 // Build a localized message with inline code spans: the {0}, {1}, ...
@@ -50,19 +51,50 @@ export async function users(container) {
 
   const canEdit = () => data && !data.readonly && data.writable;
 
+  // Every change names the user database that is shown. Without the name the
+  // server would have to guess, and with several databases the default one is
+  // not the one the administrator is looking at.
+  function change(method, path, body) {
+    if (method === 'DELETE') {
+      return api(method, path + '?name=' + encodeURIComponent(data.name));
+    }
+    return api(method, path, Object.assign({}, body, { name: data.name }));
+  }
+
+  // One request for the list at a time. A list that is asked for while another one is on its way is not dropped:
+  // it is asked for once more when that one is there. Dropped, the table showed the state before the change that
+  // had asked for it.
+  let again = false;
+
   async function load() {
-    if (loading) return;
+    if (loading) {
+      again = true;
+      return;
+    }
     loading = true;
     try {
-      const query = dbName ? '?name=' + encodeURIComponent(dbName) : '';
-      data = await get('/api/users' + query);
-      render();
+      do {
+        again = false;
+        const query = dbName ? '?name=' + encodeURIComponent(dbName) : '';
+        data = await get('/api/users' + query);
+        render();
+      } while (again);
     } finally {
       loading = false;
     }
   }
 
+  // Show the lists as they are now, after a change and after a change that failed: what failed may have failed
+  // because the page was out of date (a user that somebody else removed stayed in the table). A list that cannot
+  // be loaded says so, where it failed without a word.
+  function reload() {
+    load().catch((err) => toast(err.message, 'error'));
+  }
+
   function render() {
+    // The page is drawn again after every change: the keyboard stays on the row and the button it was on, and
+    // goes to the row that takes the place of one that was removed.
+    const place = focusPlace(view);
     clear(view);
 
     view.append(header());
@@ -74,6 +106,7 @@ export async function users(container) {
     view.append(usersCard());
     view.append(groupsCard());
     view.append(rolesCard());
+    focusAgain(view, place);
   }
 
   function header() {
@@ -97,7 +130,7 @@ export async function users(container) {
         'aria-label': t('manager2.ui.users.dbSelect'),
         onchange: () => {
           dbName = select.value;
-          load();
+          reload();
         },
       }, data.databases.map((d) => el('option', { value: d.name, selected: d.name === data.name || null },
           d.name)));
@@ -158,6 +191,7 @@ export async function users(container) {
         },
       ],
       rows: data.users || [],
+      rowKey: (u) => 'user ' + u.username,
       empty: t('manager2.ui.users.noUsers'),
       stackable: true,
     });
@@ -191,6 +225,7 @@ export async function users(container) {
         },
       ],
       rows: data.groups || [],
+      rowKey: (g) => 'group ' + g.groupname,
       empty: t('manager2.ui.users.noGroups'),
       stackable: true,
     });
@@ -227,6 +262,7 @@ export async function users(container) {
         },
       ],
       rows: data.roles || [],
+      rowKey: (r) => 'role ' + r.rolename,
       empty: t('manager2.ui.users.noRoles'),
       stackable: true,
     });
@@ -246,7 +282,7 @@ export async function users(container) {
     }
     const input = el('input', { type: 'text', list: id, placeholder: placeholder || '' });
     input.value = (values || []).join(', ');
-    return el('div', { class: 'field' }, el('label', {}, label), input, list);
+    return el('div', { class: 'field' }, labelled(label, input), list);
   }
 
   function parseList(value) {
@@ -274,9 +310,9 @@ export async function users(container) {
     modal({
       title: t('manager2.ui.users.addUser'),
       content: el('div', {},
-          el('div', { class: 'field' }, el('label', {}, t('manager2.ui.col.username')), username),
-          el('div', { class: 'field' }, el('label', {}, t('manager2.ui.col.password')), password),
-          el('div', { class: 'field' }, el('label', {}, t('manager2.ui.users.fullNameField')), fullName),
+          el('div', { class: 'field' }, labelled(t('manager2.ui.col.username'), username)),
+          el('div', { class: 'field' }, labelled(t('manager2.ui.col.password'), password)),
+          el('div', { class: 'field' }, labelled(t('manager2.ui.users.fullNameField'), fullName)),
           roles),
       actions: [
         { label: t('manager2.ui.common.cancel') },
@@ -292,12 +328,13 @@ export async function users(container) {
             const r = parseList(rolesInput.value);
             if (r.length) body.roles = r;
             try {
-              const res = await api('POST', '/api/users', body);
+              const res = await change('POST', '/api/users', body);
               close();
               toast(res.message || t('manager2.ui.users.userAdded'));
-              load();
+              reload();
             } catch (err) {
               toast(err.message, 'error');
+              reload();
             }
           },
         },
@@ -322,12 +359,13 @@ export async function users(container) {
           class: 'btn-primary',
           onClick: async (close) => {
             try {
-              const res = await api('POST', field + '/roles', { roles: parseList(input.value) });
+              const res = await change('POST', field + '/roles', { roles: parseList(input.value) });
               close();
               toast(res.message || t('manager2.ui.users.rolesSaved'));
-              load();
+              reload();
             } catch (err) {
               toast(err.message, 'error');
+              reload();
             }
           },
         },
@@ -342,9 +380,8 @@ export async function users(container) {
       title: t('manager2.ui.users.passwordFor', user.username),
       content: el('div', {},
           el('div', { class: 'field' },
-              el('label', {}, t('manager2.ui.users.newPassword')),
-              password,
-              el('span', { class: 'hint' }, t('manager2.ui.users.passwordHint')))),
+              labelled(t('manager2.ui.users.newPassword'), password),
+              hintFor(password, el('span', { class: 'hint' }, t('manager2.ui.users.passwordHint'))))),
       actions: [
         { label: t('manager2.ui.common.cancel') },
         {
@@ -352,13 +389,14 @@ export async function users(container) {
           class: 'btn-primary',
           onClick: async (close) => {
             try {
-              const res = await api('POST', '/api/users/' + encodeURIComponent(user.username) + '/password',
+              const res = await change('POST', '/api/users/' + encodeURIComponent(user.username) + '/password',
                   { password: password.value });
               close();
               toast(res.message || t('manager2.ui.users.passwordSaved'));
-              load();
+              reload();
             } catch (err) {
               toast(err.message, 'error');
+              reload();
             }
           },
         },
@@ -377,11 +415,12 @@ export async function users(container) {
     });
     if (!ok) return;
     try {
-      const res = await api('DELETE', '/api/users/' + encodeURIComponent(user.username));
+      const res = await change('DELETE', '/api/users/' + encodeURIComponent(user.username));
       toast(res.message || t('manager2.ui.users.userRemoved'));
-      load();
+      reload();
     } catch (err) {
       toast(err.message, 'error');
+      reload();
     }
   }
 
@@ -394,8 +433,8 @@ export async function users(container) {
     modal({
       title: t('manager2.ui.users.addGroup'),
       content: el('div', {},
-          el('div', { class: 'field' }, el('label', {}, t('manager2.ui.users.groupNameField')), groupname),
-          el('div', { class: 'field' }, el('label', {}, t('manager2.ui.users.descriptionField')), description),
+          el('div', { class: 'field' }, labelled(t('manager2.ui.users.groupNameField'), groupname)),
+          el('div', { class: 'field' }, labelled(t('manager2.ui.users.descriptionField'), description)),
           roles),
       actions: [
         { label: t('manager2.ui.common.cancel') },
@@ -408,12 +447,13 @@ export async function users(container) {
             const r = parseList(rolesInput.value);
             if (r.length) body.roles = r;
             try {
-              const res = await api('POST', '/api/groups', body);
+              const res = await change('POST', '/api/groups', body);
               close();
               toast(res.message || t('manager2.ui.users.groupAdded'));
-              load();
+              reload();
             } catch (err) {
               toast(err.message, 'error');
+              reload();
             }
           },
         },
@@ -436,13 +476,14 @@ export async function users(container) {
           class: 'btn-primary',
           onClick: async (close) => {
             try {
-              const res = await api('POST', '/api/groups/' + encodeURIComponent(group.groupname) + '/members',
+              const res = await change('POST', '/api/groups/' + encodeURIComponent(group.groupname) + '/members',
                   { members: parseList(input.value) });
               close();
               toast(res.message || t('manager2.ui.users.membersSaved'));
-              load();
+              reload();
             } catch (err) {
               toast(err.message, 'error');
+              reload();
             }
           },
         },
@@ -461,11 +502,12 @@ export async function users(container) {
     });
     if (!ok) return;
     try {
-      const res = await api('DELETE', '/api/groups/' + encodeURIComponent(group.groupname));
+      const res = await change('DELETE', '/api/groups/' + encodeURIComponent(group.groupname));
       toast(res.message || t('manager2.ui.users.groupRemoved'));
-      load();
+      reload();
     } catch (err) {
       toast(err.message, 'error');
+      reload();
     }
   }
 
@@ -476,8 +518,8 @@ export async function users(container) {
     modal({
       title: t('manager2.ui.users.addRole'),
       content: el('div', {},
-          el('div', { class: 'field' }, el('label', {}, t('manager2.ui.users.roleNameField')), rolename),
-          el('div', { class: 'field' }, el('label', {}, t('manager2.ui.users.descriptionField')), description)),
+          el('div', { class: 'field' }, labelled(t('manager2.ui.users.roleNameField'), rolename)),
+          el('div', { class: 'field' }, labelled(t('manager2.ui.users.descriptionField'), description))),
       actions: [
         { label: t('manager2.ui.common.cancel') },
         {
@@ -487,12 +529,13 @@ export async function users(container) {
             const body = { rolename: rolename.value.trim() };
             if (description.value.trim()) body.description = description.value.trim();
             try {
-              const res = await api('POST', '/api/roles', body);
+              const res = await change('POST', '/api/roles', body);
               close();
               toast(res.message || t('manager2.ui.users.roleAdded'));
-              load();
+              reload();
             } catch (err) {
               toast(err.message, 'error');
+              reload();
             }
           },
         },
@@ -511,11 +554,12 @@ export async function users(container) {
     });
     if (!ok) return;
     try {
-      const res = await api('DELETE', '/api/roles/' + encodeURIComponent(role.rolename));
+      const res = await change('DELETE', '/api/roles/' + encodeURIComponent(role.rolename));
       toast(res.message || t('manager2.ui.users.roleRemoved'));
-      load();
+      reload();
     } catch (err) {
       toast(err.message, 'error');
+      reload();
     }
   }
 

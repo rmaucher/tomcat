@@ -45,6 +45,7 @@ import org.apache.catalina.ContainerServlet;
 import org.apache.catalina.Context;
 import org.apache.catalina.Host;
 import org.apache.catalina.Wrapper;
+import org.apache.catalina.util.ContextName;
 import org.apache.catalina.util.ServerInfo;
 import org.apache.tomcat.util.modeler.Registry;
 
@@ -59,6 +60,11 @@ public class StatusApiServlet extends HttpServlet implements ContainerServlet, N
 
     @Serial
     private static final long serialVersionUID = 1L;
+
+    /**
+     * The most samples that the status history keeps, whatever window and period are configured.
+     */
+    private static final long MAX_SAMPLES = 3600;
 
 
     private transient MBeanServer mBeanServer = null;
@@ -110,6 +116,12 @@ public class StatusApiServlet extends HttpServlet implements ContainerServlet, N
     @Override
     public void init() throws ServletException {
 
+        // Said once, when the web application starts: two of its pages will not work on this server.
+        List<String> missing = Api.missingLibraries();
+        if (!missing.isEmpty()) {
+            log(Strings.sm().getString("manager2.librariesMissing", String.join(", ", missing)));
+        }
+
         mBeanServer = Registry.getRegistry(null).getMBeanServer();
 
         try {
@@ -129,6 +141,13 @@ public class StatusApiServlet extends HttpServlet implements ContainerServlet, N
         // init parameters.
         long tickMs = getLongInitParameter("tickMs", StatusHistory.DEFAULT_TICK_MS, 500);
         long windowMs = getLongInitParameter("windowMs", StatusHistory.DEFAULT_WINDOW_MS, tickMs);
+        // The window is as many samples as the server keeps and as a page gets when it is opened: a limit on their
+        // number keeps a window of a week at a period of half a second from being both.
+        if (windowMs / tickMs > MAX_SAMPLES) {
+            windowMs = tickMs * MAX_SAMPLES;
+            log(Strings.sm().getString("manager2.statusWindowLimited", Long.valueOf(MAX_SAMPLES),
+                    Long.valueOf(windowMs)));
+        }
         history = new StatusHistory(tickMs, windowMs);
         // The server wide utility executor is exposed as a ServletContext
         // attribute (see StandardContext.configStart). Only if it is not
@@ -140,7 +159,9 @@ public class StatusApiServlet extends HttpServlet implements ContainerServlet, N
             ownExecutor = new ScheduledThreadPoolExecutor(1);
             executor = ownExecutor;
         }
-        historyTask = executor.scheduleAtFixedRate(this::recordHistory, 0, tickMs, TimeUnit.MILLISECONDS);
+        // One collection, then the period, then the next: at a fixed rate, a pause of the JVM was followed by all
+        // the collections it had missed, one after the other.
+        historyTask = executor.scheduleWithFixedDelay(this::recordHistory, 0, tickMs, TimeUnit.MILLISECONDS);
     }
 
 
@@ -176,9 +197,9 @@ public class StatusApiServlet extends HttpServlet implements ContainerServlet, N
         }
 
         try {
-            if (path.startsWith("/api/info")) {
+            if (path.equals("/api/info")) {
                 Api.json(response, info());
-            } else if (path.startsWith("/api/csrf")) {
+            } else if (path.equals("/api/csrf")) {
                 String token = (String) request.getSession(false).getAttribute(Constants.CSRF_TOKEN_SESSION_KEY);
                 Map<String, Object> payload = new LinkedHashMap<>();
                 payload.put("token", token);
@@ -209,27 +230,38 @@ public class StatusApiServlet extends HttpServlet implements ContainerServlet, N
                     Api.notFound(response);
                     return;
                 }
-                Map<String, Object> detail = StatusSnapshot.application(mBeanServer, hostName, contextPath);
+                // The application is looked up among those of the host, by its name: the path and, for one of
+                // several versions of an application, the version. Nothing of the request goes into a search for
+                // MBeans by pattern, where a star or a comma in a path would mean something else.
+                ContextName cn = new ContextName(contextPath, request.getParameter("version"));
+                Map<String, Object> detail = host.findChild(cn.getName()) instanceof Context application
+                        ? StatusSnapshot.application(mBeanServer, application)
+                        : null;
                 if (detail == null) {
                     Api.notFound(response);
                 } else {
                     Api.json(response, detail);
                 }
-            } else if (path.startsWith("/api/status/workers")) {
+            } else if (path.equals("/api/status/workers")) {
                 Api.json(response, StatusSnapshot.workers(mBeanServer, requestProcessors));
-            } else if (path.startsWith("/api/status/history")) {
+            } else if (path.equals("/api/status/history")) {
                 if (history == null) {
                     Api.error(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "NOT_AVAILABLE",
                             Strings.sm().getString("manager2.historyNotAvailable"));
                 } else {
-                    Api.json(response, history.payload());
+                    Api.json(response, history.payload(since(request)));
                 }
-            } else if (path.startsWith("/api/status/system")) {
+            } else if (path.equals("/api/status/system")) {
                 Api.json(response, StatusSnapshot.system());
-            } else if (path.startsWith("/api/status/cluster")) {
-                Api.json(response, ClusterSnapshot.snapshot(host));
-            } else if (path.startsWith("/api/status")) {
-                Api.json(response, StatusSnapshot.snapshot(mBeanServer, threadPools, host));
+            } else if (path.equals("/api/status/cluster")) {
+                if (!Api.libraryMissing(response)) {
+                    Api.json(response, ClusterSnapshot.snapshot(host));
+                }
+            } else if (path.equals("/api/status")) {
+                // The address itself: whatever began with it used to be answered with the status as well, so that a
+                // misspelled address looked like a working one.
+                Api.json(response,
+                        StatusSnapshot.snapshot(mBeanServer, threadPools, globalRequestProcessors, host));
             } else {
                 Api.notFound(response);
             }
@@ -280,15 +312,32 @@ public class StatusApiServlet extends HttpServlet implements ContainerServlet, N
 
 
     /**
+     * The time of the last sample that the client has, from the {@code since} parameter: 0, which is all samples,
+     * when there is none or it is not a number.
+     */
+    private static long since(HttpServletRequest request) {
+        String since = request.getParameter("since");
+        if (since != null) {
+            try {
+                return Math.max(0, Long.parseLong(since.strip()));
+            } catch (NumberFormatException e) {
+                // All of it
+            }
+        }
+        return 0;
+    }
+
+
+    /**
      * One tick of the background collection: take a snapshot of the current runtime state and add it to the history. A
      * failure must never escape: with {@code scheduleAtFixedRate} an exception in one execution would suppress all
      * following ones.
      */
     private void recordHistory() {
-        try {
-            history.record(StatusSnapshot.snapshot(mBeanServer, threadPools, host));
-        } catch (Exception e) {
-            log(Strings.sm().getString("manager2.error.status"), e);
+        Throwable failure = history.collect(
+                () -> StatusSnapshot.snapshot(mBeanServer, threadPools, globalRequestProcessors, host));
+        if (failure != null) {
+            log(Strings.sm().getString("manager2.error.status"), failure);
         }
     }
 

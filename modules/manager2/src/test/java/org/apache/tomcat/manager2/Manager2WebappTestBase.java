@@ -50,13 +50,20 @@ import org.apache.tomcat.util.descriptor.web.ContextResource;
  *
  * <p>
  * All temporary state is kept under {@link #getTemporaryDirectory()} (unique per test class) so that concurrent test
- * classes never touch the same path. JVM-global state (the {@code manager2.store.base} system property, the JULI
- * loggers) is only mutated by the log configuration subclass, whose methods run sequentially.
+ * classes never touch the same path. JVM-global state (the system property that names the file of the log manager,
+ * the JULI loggers) is only mutated by the log configuration subclass, whose methods run sequentially.
  */
 public abstract class Manager2WebappTestBase extends TomcatBaseTest {
 
     protected static final String MANAGER2 = "/manager2";
     protected static final String TESTAPP = "/testapp";
+
+    /**
+     * The names of the session attributes that {@code attributes.jsp} of the test app sets in addition to
+     * {@code keptAttr}. None of them can be carried as a segment of a request path: URL normalization removes an empty
+     * segment, {@code .} and {@code ..} and the {@code /} is the segment separator.
+     */
+    protected static final String[] ODD_ATTRIBUTE_NAMES = { "", ".", "..", "a/b", "../../../../testapp" };
 
 
     // ------------------------------------------------------------------ setup
@@ -83,11 +90,7 @@ public abstract class Manager2WebappTestBase extends TomcatBaseTest {
             tomcat.addRole("status1", "manager-status");
         }
 
-        File webapps = new File(getBuildDirectory(), "webapps");
-        File appDir = new File(webapps, "manager2");
-        File appWar = new File(webapps, "manager2.war");
-        File source = appDir.exists() ? appDir : appWar;
-        Assert.assertTrue("manager2 webapp missing - run 'ant deploy' first", source.exists());
+        File source = webappUnderTest(getBuildDirectory());
         Context manager2 = tomcat.addWebapp(null, MANAGER2, source.getAbsolutePath());
         addDefaultServlet(manager2);
         // The programmatic test instance has no global web.xml, so the MIME
@@ -115,6 +118,34 @@ public abstract class Manager2WebappTestBase extends TomcatBaseTest {
         host.addLifecycleListener(new HostConfig());
 
         tomcat.start();
+    }
+
+
+    /**
+     * The web application that is tested: the one that the build of the module has made, in the output of the module
+     * (the build names it with the system property {@code manager2.test.webapp}). Without the property it is the copy
+     * in the {@code webapps} directory of the main build, which is where {@code ant deploy} puts it. The tests used
+     * to take it from there always, and {@code ant test} deployed it there first: over the copy that a Tomcat running
+     * from that build was serving.
+     *
+     * @param buildDirectory the main build
+     *
+     * @return the directory, or the WAR, of the web application
+     */
+    static File webappUnderTest(File buildDirectory) {
+        String own = System.getProperty("manager2.test.webapp");
+        if (own != null && !own.isEmpty()) {
+            File webapp = new File(own);
+            Assert.assertTrue("manager2 webapp missing at " + webapp + " - run 'ant build' in modules/manager2 first",
+                    webapp.exists());
+            return webapp;
+        }
+        File webapps = new File(buildDirectory, "webapps");
+        File appDir = new File(webapps, "manager2");
+        File appWar = new File(webapps, "manager2.war");
+        File source = appDir.exists() ? appDir : appWar;
+        Assert.assertTrue("manager2 webapp missing - run 'ant deploy' first", source.exists());
+        return source;
     }
 
 
@@ -213,6 +244,12 @@ public abstract class Manager2WebappTestBase extends TomcatBaseTest {
 
     protected void request(SimpleHttpClient client, String method, String path, String token, String body,
             int expectedStatus) throws Exception {
+        request(client, method, path, token, body, null, expectedStatus);
+    }
+
+
+    protected void request(SimpleHttpClient client, String method, String path, String token, String body,
+            String acceptLanguage, int expectedStatus) throws Exception {
         StringBuilder request = new StringBuilder();
         request.append(method).append(' ').append(path).append(" HTTP/1.1").append(CRLF);
         request.append("Host: localhost:").append(getPort()).append(CRLF);
@@ -221,6 +258,9 @@ public abstract class Manager2WebappTestBase extends TomcatBaseTest {
         }
         if (token != null) {
             request.append("X-CSRF-Token: ").append(token).append(CRLF);
+        }
+        if (acceptLanguage != null) {
+            request.append("Accept-Language: ").append(acceptLanguage).append(CRLF);
         }
         if (body != null) {
             request.append("Content-Type: application/json").append(CRLF);
@@ -319,6 +359,15 @@ public abstract class Manager2WebappTestBase extends TomcatBaseTest {
             pw.println("<%@ page session=\"true\" %>");
             pw.println("<% request.getSession(true).setAttribute(\"testAttr\", \"testValue\"); %>");
             pw.println("session created");
+        }
+
+        try (PrintWriter pw = new PrintWriter(new File(dir, "attributes.jsp"), StandardCharsets.UTF_8)) {
+            pw.println("<%@ page session=\"true\" %>");
+            pw.println("<% session.setAttribute(\"keptAttr\", \"keptValue\"); %>");
+            for (String name : ODD_ATTRIBUTE_NAMES) {
+                pw.println("<% session.setAttribute(\"" + name + "\", \"oddValue\"); %>");
+            }
+            pw.println("attributes set");
         }
     }
 

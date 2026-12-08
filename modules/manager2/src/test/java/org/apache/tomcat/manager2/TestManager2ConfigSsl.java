@@ -17,20 +17,58 @@
 package org.apache.tomcat.manager2;
 
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
+import java.math.BigInteger;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
 import java.util.List;
 import java.util.Map;
+
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 
 import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.catalina.Context;
+import org.apache.catalina.Lifecycle;
+import org.apache.catalina.LifecycleState;
+import org.apache.catalina.Loader;
+import org.apache.catalina.Manager;
 import org.apache.catalina.startup.SimpleHttpClient;
+import org.apache.tomcat.util.net.SSLHostConfig;
+import org.apache.tomcat.util.net.SSLHostConfig.CertificateVerification;
 
 /**
  * The TLS host configuration (with a generated keystore) and the context child components through the manager2
  * configuration API.
  */
 public class TestManager2ConfigSsl extends Manager2ConfigTestBase {
+
+    /*
+     * The certificates of the tests are self signed.
+     */
+    private static final TrustManager[] TRUST_ALL = new TrustManager[] { new X509TrustManager() {
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain, String authType) {
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain, String authType) {
+        }
+
+        @Override
+        public X509Certificate[] getAcceptedIssuers() {
+            return new X509Certificate[0];
+        }
+    } };
 
     @Test
     public void testSslHostConfig() throws Exception {
@@ -193,14 +231,13 @@ public class TestManager2ConfigSsl extends Manager2ConfigTestBase {
             Assert.assertTrue(client.getResponseBody().contains("\"ok\":true"));
 
             // ...and removed again.
-            request(client, "DELETE", MANAGER2 + "/api/config/child", token,
-                    "{\"id\":\"" + sslHostConfigId + "/certificate/1\"}", 200);
+            remove(client, token, sslHostConfigId + "/certificate/1", 200);
             Assert.assertTrue(client.getResponseBody().contains("\"ok\":true"));
 
             // The last certificate of a running, TLS enabled connector
             // cannot be removed (the connector would not be able to
             // start anymore).
-            request(client, "DELETE", MANAGER2 + "/api/config/child", token, "{\"id\":\"" + certificateId + "\"}", 400);
+            remove(client, token, certificateId, 400);
             Assert.assertTrue(client.getResponseBody().contains("SSL_LAST_CERTIFICATE"));
 
             // Pre-shared keys ------------------------------------------
@@ -297,13 +334,29 @@ public class TestManager2ConfigSsl extends Manager2ConfigTestBase {
             // The last pre-shared key can be removed (unlike the last
             // certificate, a key is never required) and disappears from
             // the tree.
-            request(client, "DELETE", MANAGER2 + "/api/config/child", token, "{\"id\":\"" + preSharedKeyId + "\"}",
-                    200);
+            remove(client, token, preSharedKeyId, 200);
             Assert.assertTrue(client.getResponseBody().contains("\"ok\":true"));
             tree = fetchTree(client);
             Assert.assertNull("Expected the pre-shared key to be gone",
                     findChild(findChild(findChildById(tree, connectorId), "sslHostConfig", "_default_"),
                             "preSharedKey", "client-a"));
+
+            // The configuration for the clients that name no host, or a host without a configuration of its own,
+            // is not taken out of a running connector while it has another one: those clients would be left
+            // without TLS.
+            request(client, "POST", MANAGER2 + "/api/config/child", token,
+                    "{\"parent\":\"" + connectorId + "\",\"type\":\"sslHostConfig\",\"hostName\":\"other.tls.test\"," +
+                            "\"certificate\":{\"type\":\"RSA\",\"certificateKeystoreFile\":\"" + keystore.getPath() +
+                            "\",\"certificateKeystorePassword\":\"changeit\"," +
+                            "\"certificateKeyAlias\":\"tomcat\",\"certificateKeystoreType\":\"PKCS12\"}}",
+                    200);
+            request(client, "DELETE", MANAGER2 + "/api/config/child", token,
+                    "{\"id\":\"" + sslHostConfigId + "\",\"confirm\":\"_default_\"}", 400);
+            Assert.assertTrue(client.getResponseBody(), client.getResponseBody().contains("\"error\":\"SSL_DEFAULT\""));
+            status = httpsGet(port, "/");
+            Assert.assertTrue("Expected an HTTP response over TLS, got " + status, status >= 200 && status < 600);
+            request(client, "DELETE", MANAGER2 + "/api/config/child", token,
+                    "{\"id\":\"" + connectorId + "/sslHostConfig/other.tls.test\",\"confirm\":\"other.tls.test\"}", 200);
 
             // Remove ---------------------------------------------------
 
@@ -338,6 +391,235 @@ public class TestManager2ConfigSsl extends Manager2ConfigTestBase {
         }
 
         client.disconnect();
+    }
+
+
+    /*
+     * A TLS configuration can be for the hosts of a domain: Tomcat looks for "*.example.com" when a host has no
+     * configuration of its own. Such a name was refused as not being a name. And a certificate that is added
+     * without a type says "certificate" where the type of a certificate goes, which is what the page sends when the
+     * type is left as it is: that was refused as an invalid name too, where it asks for the default type.
+     */
+    @Test
+    public void testWildcardHostAndCertificateWithoutAType() throws Exception {
+        setup();
+
+        SimpleHttpClient client = new TestClient();
+        client.setPort(getPort());
+        client.connect();
+        String token = loginAndGetToken(client, "manager1");
+
+        File keystore = createKeystore(new File(getTemporaryDirectory(), "tls-wild"));
+        String store = "\"certificateKeystoreFile\":\"" + keystore.getPath() +
+                "\",\"certificateKeystorePassword\":\"changeit\",\"certificateKeyAlias\":\"tomcat\"," +
+                "\"certificateKeystoreType\":\"PKCS12\"}";
+        String serviceId = "server/service/CatalinaWild";
+        request(client, "POST", MANAGER2 + "/api/config/child", token,
+                "{\"parent\":\"server\",\"type\":\"service\",\"name\":\"CatalinaWild\"}", 200);
+        request(client, "POST", MANAGER2 + "/api/config/child", token, "{\"parent\":\"" + serviceId +
+                "\",\"type\":\"connector\",\"protocol\":\"HTTP/1.1\",\"port\":" + freePort() + "}", 200);
+        String connectorId = serviceId + "/connector/0";
+        String rsa = "\",\"certificate\":{\"type\":\"RSA\"," + store + "}";
+        request(client, "POST", MANAGER2 + "/api/config/child", token,
+                "{\"parent\":\"" + connectorId + "\",\"type\":\"sslHostConfig" + rsa, 200);
+
+        request(client, "POST", MANAGER2 + "/api/config/child", token, "{\"parent\":\"" + connectorId +
+                "\",\"type\":\"sslHostConfig\",\"hostName\":\"*.Wild.tls.test" + rsa, 200);
+        String wildId = connectorId + "/sslHostConfig/*.wild.tls.test";
+        Assert.assertEquals("*.wild.tls.test", fetchNode(client, wildId).get("name"));
+        for (String name : new String[] { "*", "*.", "*wild.tls.test", "www.*.tls.test", "wild.tls.*" }) {
+            request(client, "POST", MANAGER2 + "/api/config/child", token, "{\"parent\":\"" + connectorId +
+                    "\",\"type\":\"sslHostConfig\",\"hostName\":\"" + name + rsa, 400);
+            Assert.assertEquals(name, "INVALID_NAME", parseObject(client.getResponseBody()).get("error"));
+        }
+
+        // Without a type: Tomcat has the say, and it wants a type for each certificate once there are two.
+        request(client, "POST", MANAGER2 + "/api/config/child", token,
+                "{\"parent\":\"" + wildId + "\",\"type\":\"certificate\"," + store, 400);
+        Assert.assertEquals(client.getResponseBody(), "ADD_FAILED",
+                parseObject(client.getResponseBody()).get("error"));
+        // With one, as before
+        request(client, "POST", MANAGER2 + "/api/config/child", token,
+                "{\"parent\":\"" + wildId + "\",\"type\":\"RSA\"," + store, 200);
+
+        remove(client, token, wildId, 200);
+
+        client.disconnect();
+    }
+
+
+    /*
+     * A connector loads its keystores when it opens its port, and it keeps the port while it is stopped: starting it
+     * again loads nothing. What was changed about TLS while the connector was stopped was therefore never used, and
+     * a connector that was given its first TLS configuration while it was stopped started as a TLS connector that
+     * had loaded no certificate: it completed no handshake, and answered no plain request any more.
+     */
+    @Test
+    public void testTlsChangesOnAStoppedConnector() throws Exception {
+        setup();
+
+        SimpleHttpClient client = new TestClient();
+        client.setPort(getPort());
+        client.connect();
+        String token = loginAndGetToken(client, "manager1");
+
+        File first = createKeystore(new File(getTemporaryDirectory(), "tls-stopped-1"));
+        File second = createKeystore(new File(getTemporaryDirectory(), "tls-stopped-2"));
+        Assert.assertNotEquals(serialIn(first), serialIn(second));
+
+        String serviceId = "server/service/CatalinaStopped";
+        request(client, "POST", MANAGER2 + "/api/config/child", token,
+                "{\"parent\":\"server\",\"type\":\"service\",\"name\":\"CatalinaStopped\"}", 200);
+        int port = freePort();
+        request(client, "POST", MANAGER2 + "/api/config/child", token, "{\"parent\":\"" + serviceId +
+                "\",\"type\":\"connector\",\"protocol\":\"HTTP/1.1\",\"port\":" + port + "}", 200);
+        String connectorId = serviceId + "/connector/0";
+        String certificateId = connectorId + "/sslHostConfig/_default_/certificate/0";
+
+        // The first TLS configuration of a stopped connector needs its certificate, as on a running one, and the
+        // connector serves it when it is started.
+        lifecycle(client, token, connectorId, "stop");
+        request(client, "POST", MANAGER2 + "/api/config/child", token,
+                "{\"parent\":\"" + connectorId + "\",\"type\":\"sslHostConfig\"}", 400);
+        Assert.assertEquals("INVALID_VALUE", parseObject(client.getResponseBody()).get("error"));
+        request(client, "POST", MANAGER2 + "/api/config/child", token,
+                "{\"parent\":\"" + connectorId + "\",\"type\":\"sslHostConfig\"," +
+                        "\"certificate\":{\"type\":\"RSA\",\"certificateKeystoreFile\":\"" + first.getPath() +
+                        "\",\"certificateKeystorePassword\":\"changeit\"," +
+                        "\"certificateKeyAlias\":\"tomcat\",\"certificateKeystoreType\":\"PKCS12\"}}",
+                200);
+        lifecycle(client, token, connectorId, "start");
+        Assert.assertEquals(serialIn(first), servedSerial(port));
+
+        // Another keystore that is set while the connector is stopped is the one it serves from then on.
+        lifecycle(client, token, connectorId, "stop");
+        request(client, "POST", MANAGER2 + "/api/config/attribute", token, "{\"id\":\"" + certificateId +
+                "\",\"name\":\"certificateKeystoreFile\",\"value\":\"" + second.getPath() + "\"}", 200);
+        lifecycle(client, token, connectorId, "start");
+        Assert.assertEquals(serialIn(second), servedSerial(port));
+
+        // And one that cannot be loaded is refused then, not found out at the next start of Tomcat.
+        lifecycle(client, token, connectorId, "stop");
+        request(client, "POST", MANAGER2 + "/api/config/attribute", token, "{\"id\":\"" + certificateId +
+                "\",\"name\":\"certificateKeystoreFile\",\"value\":\"" + second.getPath() + ".missing\"}", 400);
+        Assert.assertEquals("UPDATE_FAILED", parseObject(client.getResponseBody()).get("error"));
+        lifecycle(client, token, connectorId, "start");
+        Assert.assertEquals(serialIn(second), servedSerial(port));
+
+        client.disconnect();
+    }
+
+
+    /*
+     * A connector that asks every client for a certificate turns away who has none. Set on the connector that the
+     * request itself arrived on, by an administrator who presents no certificate, that is the administrator shutting
+     * the door on himself: no later request gets through, also not the one that would take the setting back.
+     */
+    @Test
+    public void testOwnConnectorDoesNotDemandACertificateTheCallerLacks() throws Exception {
+        setup();
+
+        SimpleHttpClient client = new TestClient();
+        client.setPort(getPort());
+        client.connect();
+        String token = loginAndGetToken(client, "manager1");
+        String sessionId = client.getSessionId();
+
+        // A second connector of the service of this web application, with TLS.
+        File keystore = createKeystore(new File(getTemporaryDirectory(), "tls-own"));
+        String serviceId = (String) firstChildOfType(fetchTree(client), "service").get("id");
+        int port = freePort();
+        request(client, "POST", MANAGER2 + "/api/config/child", token, "{\"parent\":\"" + serviceId +
+                "\",\"type\":\"connector\",\"protocol\":\"HTTP/1.1\",\"port\":" + port + "}", 200);
+        String connectorId = serviceId + "/connector/1";
+        request(client, "POST", MANAGER2 + "/api/config/child", token,
+                "{\"parent\":\"" + connectorId + "\",\"type\":\"sslHostConfig\"," +
+                        "\"certificate\":{\"type\":\"RSA\",\"certificateKeystoreFile\":\"" + keystore.getPath() +
+                        "\",\"certificateKeystorePassword\":\"changeit\"," +
+                        "\"certificateKeyAlias\":\"tomcat\",\"certificateKeystoreType\":\"PKCS12\"}}",
+                200);
+        SSLHostConfig sslHostConfig = getTomcatInstance().getService().findConnectors()[1].findSslHostConfigs()[0];
+        String change = "{\"id\":\"" + connectorId + "/sslHostConfig/_default_\",\"name\":\"certificateVerification\"," +
+                "\"value\":\"%s\"}";
+
+        // Through that connector, without a certificate: the demand is refused, a wish is not.
+        String[] answer = httpsPost(port, MANAGER2 + "/api/config/attribute", String.format(change, "required"),
+                sessionId, token);
+        Assert.assertEquals(answer[1], "403", answer[0]);
+        Assert.assertEquals("SELF_LOCKOUT", parseObject(answer[1]).get("error"));
+        Assert.assertEquals(CertificateVerification.NONE, sslHostConfig.getCertificateVerification());
+        answer = httpsPost(port, MANAGER2 + "/api/config/attribute", String.format(change, "optional"), sessionId,
+                token);
+        Assert.assertEquals(answer[1], "200", answer[0]);
+        Assert.assertEquals(CertificateVerification.OPTIONAL, sslHostConfig.getCertificateVerification());
+
+        // Through the other connector the demand is taken: who made the request is not kept out by it.
+        request(client, "POST", MANAGER2 + "/api/config/attribute", token, String.format(change, "required"), 200);
+        Assert.assertEquals(CertificateVerification.REQUIRED, sslHostConfig.getCertificateVerification());
+
+        client.disconnect();
+    }
+
+
+    /*
+     * A request of the signed-in administrator through a TLS connector: the status and the body of the answer.
+     */
+    private static String[] httpsPost(int port, String path, String body, String sessionId, String token)
+            throws Exception {
+        SSLContext sslContext = SSLContext.getInstance("TLS");
+        sslContext.init(null, TRUST_ALL, new SecureRandom());
+        HttpsURLConnection connection = (HttpsURLConnection) URI.create("https://localhost:" + port + path).toURL()
+                .openConnection();
+        connection.setSSLSocketFactory(sslContext.getSocketFactory());
+        connection.setHostnameVerifier((hostname, session) -> true);
+        connection.setConnectTimeout(10000);
+        connection.setReadTimeout(10000);
+        connection.setRequestMethod("POST");
+        connection.setRequestProperty("Cookie", "JSESSIONID=" + sessionId);
+        connection.setRequestProperty("X-CSRF-Token", token);
+        connection.setRequestProperty("Content-Type", "application/json");
+        connection.setDoOutput(true);
+        try {
+            connection.getOutputStream().write(body.getBytes(StandardCharsets.UTF_8));
+            int status = connection.getResponseCode();
+            InputStream in = status < 400 ? connection.getInputStream() : connection.getErrorStream();
+            return new String[] { String.valueOf(status),
+                    in == null ? "" : new String(in.readAllBytes(), StandardCharsets.UTF_8) };
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+
+    private void lifecycle(SimpleHttpClient client, String token, String id, String op) throws Exception {
+        request(client, "POST", MANAGER2 + "/api/config/lifecycle", token,
+                "{\"id\":\"" + id + "\",\"op\":\"" + op + "\"}", 200);
+    }
+
+
+    /*
+     * The serial number of the certificate in a keystore of the tests.
+     */
+    private static BigInteger serialIn(File keystore) throws Exception {
+        KeyStore store = KeyStore.getInstance("PKCS12");
+        try (InputStream in = new FileInputStream(keystore)) {
+            store.load(in, "changeit".toCharArray());
+        }
+        return ((X509Certificate) store.getCertificate("tomcat")).getSerialNumber();
+    }
+
+
+    /*
+     * The serial number of the certificate that the connector on the given port presents.
+     */
+    private static BigInteger servedSerial(int port) throws Exception {
+        SSLContext sslContext = SSLContext.getInstance("TLS");
+        sslContext.init(null, TRUST_ALL, new SecureRandom());
+        try (SSLSocket socket = (SSLSocket) sslContext.getSocketFactory().createSocket("localhost", port)) {
+            socket.setSoTimeout(10000);
+            socket.startHandshake();
+            return ((X509Certificate) socket.getSession().getPeerCertificates()[0]).getSerialNumber();
+        }
     }
 
 
@@ -451,19 +733,9 @@ public class TestManager2ConfigSsl extends Manager2ConfigTestBase {
 
             // A context holds exactly one of each of these components, so
             // adding one replaces the current instance: the attribute
-            // value set on the old instance is gone afterwards.
-            request(client, "POST", MANAGER2 + "/api/config/child", token, "{\"parent\":\"" + ctxId +
-                    "\",\"type\":\"manager\"," + "\"className\":\"org.apache.catalina.session.StandardManager\"}", 200);
-            request(client, "GET", MANAGER2 + "/api/config/node/" + managerId, null, null, 200);
-            detail = parseObject(client.getResponseBody());
-            Assert.assertEquals("Expected the default maxActive of the new manager", 0,
-                    ((Number) findProperty(detail, "maxActive").get("value")).intValue());
-            Assert.assertEquals("STARTED", detail.get("state"));
-            // The new manager has its own (default) session id generator.
-            tree = fetchTree(client);
-            Map<String, Object> newManager = findChild(findChildById(tree, ctxId), "manager", "StandardManager");
-            Assert.assertNotNull(findChild(newManager, "sessionIdGenerator", "StandardSessionIdGenerator"));
-
+            // value set on the old instance is gone afterwards. The
+            // cookie processor and the session id generator are replaced
+            // while the application runs.
             request(client, "POST", MANAGER2 + "/api/config/child", token,
                     "{\"parent\":\"" + ctxId + "\",\"type\":\"cookieProcessor\"," +
                             "\"className\":\"org.apache.tomcat.util.http.Rfc6265CookieProcessor\"}",
@@ -518,23 +790,56 @@ public class TestManager2ConfigSsl extends Manager2ConfigTestBase {
                     "\",\"type\":\"loader\"," + "\"className\":\"org.apache.catalina.loader.WebappLoader\"}", 403);
             Assert.assertTrue(client.getResponseBody().contains("SELF_COMPONENT"));
 
-            // The resources of a running context cannot be replaced...
-            request(client, "POST", MANAGER2 + "/api/config/child", token, "{\"parent\":\"" + ctxId +
-                    "\",\"type\":\"resources\"," + "\"className\":\"org.apache.catalina.webresources.StandardRoot\"}",
-                    400);
-            Assert.assertTrue(client.getResponseBody().contains("CONTEXT_RUNNING"));
-
-            // ...but they can on a stopped context.
+            // The session manager, the class loader and the resources of
+            // a running context cannot be replaced: the application runs
+            // on them...
             Context context = (Context) getTomcatInstance().getHost().findChild("/comptest");
+            Manager runningManager = context.getManager();
+            Loader runningLoader = context.getLoader();
+            String[][] replacements = new String[][] { { "manager", "org.apache.catalina.session.StandardManager" },
+                    { "loader", "org.apache.catalina.loader.WebappLoader" },
+                    { "resources", "org.apache.catalina.webresources.StandardRoot" } };
+            for (String[] replacement : replacements) {
+                request(client, "POST", MANAGER2 + "/api/config/child", token, "{\"parent\":\"" + ctxId +
+                        "\",\"type\":\"" + replacement[0] + "\",\"className\":\"" + replacement[1] + "\"}", 400);
+                Map<String, Object> answer = parseObject(client.getResponseBody());
+                Assert.assertEquals("Unexpected answer for " + replacement[0], "CONTEXT_RUNNING",
+                        answer.get("error"));
+                Assert.assertTrue(String.valueOf(answer.get("message")).contains("/comptest"));
+            }
+            Assert.assertSame(runningManager, context.getManager());
+            Assert.assertSame(runningLoader, context.getLoader());
+            Assert.assertEquals(LifecycleState.STARTED, ((Lifecycle) runningManager).getState());
+            Assert.assertEquals(LifecycleState.STARTED, ((Lifecycle) runningLoader).getState());
+
+            // ...but they can on a stopped context, and they are started
+            // with it. The values set on the old instances are gone.
             context.stop();
-            request(client, "POST", MANAGER2 + "/api/config/child", token, "{\"parent\":\"" + ctxId +
-                    "\",\"type\":\"resources\"," + "\"className\":\"org.apache.catalina.webresources.StandardRoot\"}",
-                    200);
+            for (String[] replacement : replacements) {
+                request(client, "POST", MANAGER2 + "/api/config/child", token, "{\"parent\":\"" + ctxId +
+                        "\",\"type\":\"" + replacement[0] + "\",\"className\":\"" + replacement[1] + "\"}", 200);
+            }
             context.start();
+            Assert.assertNotSame(runningManager, context.getManager());
+            Assert.assertNotSame(runningLoader, context.getLoader());
             request(client, "GET", MANAGER2 + "/api/config/node/" + resourcesId, null, null, 200);
             detail = parseObject(client.getResponseBody());
             Assert.assertEquals("StandardRoot", detail.get("name"));
             Assert.assertEquals("STARTED", detail.get("state"));
+            request(client, "GET", MANAGER2 + "/api/config/node/" + managerId, null, null, 200);
+            detail = parseObject(client.getResponseBody());
+            Assert.assertEquals("Expected the default maxActive of the new manager", 0,
+                    ((Number) findProperty(detail, "maxActive").get("value")).intValue());
+            Assert.assertEquals("STARTED", detail.get("state"));
+            request(client, "GET", MANAGER2 + "/api/config/node/" + loaderId, null, null, 200);
+            detail = parseObject(client.getResponseBody());
+            Assert.assertEquals("Expected the default delegate of the new loader", Boolean.FALSE,
+                    findProperty(detail, "delegate").get("value"));
+            Assert.assertEquals("STARTED", detail.get("state"));
+            // The new manager has its own (default) session id generator.
+            tree = fetchTree(client);
+            Map<String, Object> newManager = findChild(findChildById(tree, ctxId), "manager", "StandardManager");
+            Assert.assertNotNull(findChild(newManager, "sessionIdGenerator", "StandardSessionIdGenerator"));
 
             // Remove ---------------------------------------------------
 
@@ -559,5 +864,61 @@ public class TestManager2ConfigSsl extends Manager2ConfigTestBase {
         }
 
         client.disconnect();
+    }
+
+    /*
+     * A session manager that does not start is the reason the manager and the class loader are only replaced while
+     * their application is stopped. A context destroys the manager it gives up, so there is nothing to go back to
+     * when the new one fails; the application would run on with a destroyed manager and fail at its next start. With
+     * the application stopped, the failure shows where it belongs, at the start, and the manager is replaced again.
+     */
+    @Test
+    public void testSessionManagerThatDoesNotStartIsReplacedAgain() throws Exception {
+        setup();
+
+        Context app = getTomcatInstance().addContext("/swap", null);
+        Manager first = app.getManager();
+
+        SimpleHttpClient client = new TestClient();
+        client.setPort(getPort());
+        client.connect();
+        String token = loginAndGetToken(client, "manager1");
+
+        Map<String, Object> engine = firstChildOfType(firstChildOfType(fetchTree(client), "service"), "engine");
+        String ctxId = findChild(engine, "host", "localhost").get("id") + "/context/+swap";
+        // A manager for a cluster. This application is in none, so the manager cannot start.
+        String clustered = "{\"parent\":\"" + ctxId +
+                "\",\"type\":\"manager\",\"className\":\"org.apache.catalina.ha.session.DeltaManager\"}";
+        String standard = "{\"parent\":\"" + ctxId +
+                "\",\"type\":\"manager\",\"className\":\"org.apache.catalina.session.StandardManager\"}";
+
+        // While the application runs it keeps the manager it has, and its sessions.
+        request(client, "POST", MANAGER2 + "/api/config/child", token, clustered, 400);
+        Assert.assertTrue(client.getResponseBody().contains("\"error\":\"CONTEXT_RUNNING\""));
+        Assert.assertSame(first, app.getManager());
+        Assert.assertEquals(LifecycleState.STARTED, ((Lifecycle) first).getState());
+
+        // Stopped, it takes the new manager, and then does not start.
+        lifecycle(client, token, ctxId, "stop", 200);
+        request(client, "POST", MANAGER2 + "/api/config/child", token, clustered, 200);
+        lifecycle(client, token, ctxId, "start", 400);
+        Assert.assertTrue(client.getResponseBody().contains("\"error\":\"START_FAILED\""));
+        Assert.assertFalse(app.getState().isAvailable());
+
+        // Another manager, and it starts.
+        request(client, "POST", MANAGER2 + "/api/config/child", token, standard, 200);
+        lifecycle(client, token, ctxId, "start", 200);
+        Assert.assertEquals(LifecycleState.STARTED, app.getState());
+        Assert.assertEquals(LifecycleState.STARTED, ((Lifecycle) app.getManager()).getState());
+        Assert.assertEquals("org.apache.catalina.session.StandardManager", app.getManager().getClass().getName());
+
+        client.disconnect();
+    }
+
+
+    private void lifecycle(SimpleHttpClient client, String token, String id, String op, int expectedStatus)
+            throws Exception {
+        request(client, "POST", MANAGER2 + "/api/config/lifecycle", token,
+                "{\"id\":\"" + id + "\",\"op\":\"" + op + "\"}", expectedStatus);
     }
 }

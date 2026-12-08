@@ -32,8 +32,14 @@ export function el(tag, attrs = {}, ...children) {
     if (value === null || value === undefined || value === false) {
       continue;
     }
-    if (key.startsWith('on') && typeof value === 'function') {
-      node.addEventListener(key.substring(2).toLowerCase(), value);
+    if (key.startsWith('on')) {
+      // A handler is a function. Text is never made one: as an attribute it would be script written into the page.
+      if (typeof value === 'function') {
+        const type = key.substring(2).toLowerCase();
+        // A click on something that is still at work for the click before is not a second order: the two clicks
+        // of a double click on a button sent its request twice.
+        node.addEventListener(type, type === 'click' ? oneAtATime(value) : value);
+      }
     } else if (key === 'class') {
       node.className = value;
     } else if (key === 'style') {
@@ -45,8 +51,6 @@ export function el(tag, attrs = {}, ...children) {
       Object.assign(node.dataset, value);
     } else if (key === 'text') {
       node.textContent = value;
-    } else if (key === 'html') {
-      node.innerHTML = value; // only ever used for trusted static markup
     } else if (value === true) {
       node.setAttribute(key, '');
     } else {
@@ -69,6 +73,72 @@ export function clear(node) {
   return node;
 }
 
+/**
+ * Make a function that is not started again while it is still at work. What the function returns says whether it
+ * is: a promise is work under way until it is settled, anything else is work that is done.
+ *
+ * @param {function} action the function
+ * @returns {function} a function that calls it, and does nothing while the call before has not finished
+ */
+export function oneAtATime(action) {
+  let running = false;
+  return function guarded(...args) {
+    if (running) {
+      return undefined;
+    }
+    const result = action.apply(this, args);
+    if (result && typeof result.then === 'function') {
+      running = true;
+      // Watched to its end, not caught: what goes wrong in the action is still reported as an error that nothing
+      // handled, which a second handler for the failure would have kept from being said.
+      Promise.resolve(result).finally(() => { running = false; });
+    }
+    return result;
+  };
+}
+
+// ============================ Labels ===================================
+
+let fieldIds = 0;
+
+/**
+ * The label of a form control, tied to it. A label that only stands next to its control names nothing: a screen
+ * reader said "edit text" for every field of a dialog, and a click on the label went nowhere. The control gets an
+ * id when it has none.
+ *
+ * @param {HTMLElement} control the input, select or textarea
+ * @param {...(Node|string)} content what the label says
+ * @returns {HTMLLabelElement} the label
+ */
+export function labelFor(control, ...content) {
+  if (!control.id) {
+    control.id = 'field-' + (++fieldIds);
+  }
+  return el('label', { for: control.id }, ...content);
+}
+
+/**
+ * A label and its control, for a field: both, in that order (see labelFor).
+ */
+export function labelled(text, control) {
+  return [labelFor(control, text), control];
+}
+
+/**
+ * Tie the hint of a form control to it, so that a screen reader reads the hint with the control.
+ *
+ * @param {HTMLElement} control the input, select or textarea
+ * @param {HTMLElement} hint the element with the hint
+ * @returns {HTMLElement} the hint
+ */
+export function hintFor(control, hint) {
+  if (!hint.id) {
+    hint.id = 'hint-' + (++fieldIds);
+  }
+  control.setAttribute('aria-describedby', hint.id);
+  return hint;
+}
+
 // ============================ Formatting ===============================
 
 const fBytes1 = () => numberFormatter({ minimumFractionDigits: 1, maximumFractionDigits: 1 });
@@ -89,10 +159,61 @@ export function formatRate(n) {
   return numberFormatter({ minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(n) + '/s';
 }
 
+/**
+ * The name an application has in an address of this web application: the name of its WAR file or folder in the
+ * application directory of its host. A slash of a context path cannot go into the path of an address as %2F, since
+ * the server refuses such an address before any page or API is asked, and this name has none: "" (the root
+ * application) is "ROOT", "/docs" is "docs" and "/shop/admin" is "shop#admin". Several versions of an application
+ * share their context path, and the name tells them apart: version 2 of "/shop" is "shop##2".
+ */
+export function appSegment(contextPath, version) {
+  const name = contextPath === '' ? 'ROOT' : contextPath.replace(/^\//, '').replace(/\//g, '#');
+  return encodeURIComponent(version ? name + '##' + version : name);
+}
+
+/**
+ * The application that such a name stands for: its context path, and its version ('' when it has none). The name
+ * is taken as the router hands it over, with the percent-encoding of the address already taken back.
+ */
+export function appOf(segment) {
+  const at = segment.indexOf('##');
+  const name = at >= 0 ? segment.substring(0, at) : segment;
+  return {
+    path: name === 'ROOT' ? '' : '/' + name.replace(/#/g, '/'),
+    version: at >= 0 ? segment.substring(at + 2) : '',
+  };
+}
+
+/**
+ * What an application is called where a text names it: its context path ("/" for the root application), followed
+ * by "##" and the version for one of several versions, as Tomcat and the configuration tree write it.
+ */
+export function appLabel(contextPath, version) {
+  return (contextPath === '' ? '/' : contextPath) + (version ? '##' + version : '');
+}
+
 export function formatMs(n) {
   if (n === null || n === undefined || isNaN(n)) return '-';
   if (n < 1000) return fInt().format(n) + ' ms';
   return fBytes2().format(n / 1000) + ' s';
+}
+
+/**
+ * A figure, or a dash when there is none: what the server could not count is not a zero.
+ */
+export function orDash(value) {
+  return value === null || value === undefined ? '-' : String(value);
+}
+
+/**
+ * A time in microseconds, which is the unit of the time taken that the access log valve writes for %D.
+ */
+export function formatMicros(n) {
+  if (n === null || n === undefined || isNaN(n)) return '-';
+  if (n < 1000) return fInt().format(n) + ' \u00b5s';
+  const ms = n / 1000;
+  if (ms < 10) return numberFormatter({ maximumFractionDigits: 1 }).format(ms) + ' ms';
+  return formatMs(ms);
 }
 
 export function formatSeconds(n) {
@@ -124,6 +245,113 @@ export function formatTime(ts) {
   return new Date(ts).toLocaleTimeString(locale);
 }
 
+// ============================ The place of the keyboard ================
+
+const CONTROLS = 'a[href], button, input:not([type="hidden"]), select, textarea, [tabindex="0"]';
+
+function controlsOf(node) {
+  return Array.from(node.querySelectorAll(CONTROLS)).filter((control) => control.getClientRects().length > 0);
+}
+
+/**
+ * Where the keyboard is inside a part of the page, said in a way that is still true after the part has been drawn
+ * again. Drawing a part again makes new controls, and the one that had the focus is gone with the old ones: the
+ * keyboard was nowhere then, and the next Tab started at the top of the page. The place is said three ways, from
+ * the most to the least exact: the row of a table (by what the row is about) and which control of the row; the
+ * kind of control, what it is for, and which of those it is; and which control of the part it is, counted from
+ * its start.
+ *
+ * @param {HTMLElement} root the part of the page
+ * @returns {object|null} the place, or null when the focus is not inside the part
+ */
+export function focusPlace(root) {
+  const active = document.activeElement;
+  if (!root || !active || active === document.body || !root.contains(active)) return null;
+  const key = placeKey(active);
+  const alike = Array.from(root.querySelectorAll(active.tagName)).filter((node) => placeKey(node) === key);
+  const place = { tag: active.tagName, key, index: alike.indexOf(active), order: controlsOf(root).indexOf(active) };
+  const row = active.closest('[data-row]');
+  if (row && root.contains(row)) {
+    place.row = row.dataset.row;
+    place.rowIndex = Array.from(root.querySelectorAll('[data-row]')).indexOf(row);
+    place.at = controlsOf(row).indexOf(active);
+  }
+  return place;
+}
+
+/**
+ * Put the keyboard back on the place it had (see focusPlace) after the part of the page was drawn again. A row
+ * that is gone (it was removed) gives its place to the row that is where it was; a control that is gone or can no
+ * longer be used gives it to the next one. The keyboard is left alone when it has gone somewhere else in the
+ * meantime.
+ *
+ * @param {HTMLElement} root the part of the page
+ * @param {object|null} place what focusPlace returned before the part was drawn again
+ * @returns {boolean} whether there was a control to put it on
+ */
+export function focusAgain(root, place) {
+  if (!place || !root) return false;
+  const active = document.activeElement;
+  if (active && active !== document.body && !root.contains(active)) return false;
+  const usable = (control) => control && !control.disabled;
+  const from = (controls, at) => {
+    const start = Math.max(0, Math.min(at, controls.length - 1));
+    return controls.slice(start).find(usable) || controls.slice(0, start).reverse().find(usable) || null;
+  };
+  let target = null;
+  if (place.row !== undefined) {
+    const rows = Array.from(root.querySelectorAll('[data-row]'));
+    const row = rows.find((candidate) => candidate.dataset.row === place.row)
+        || rows[Math.min(place.rowIndex, rows.length - 1)];
+    if (row) target = from(controlsOf(row), place.at);
+  }
+  if (!target) {
+    const alike = Array.from(root.querySelectorAll(place.tag)).filter((node) => placeKey(node) === place.key);
+    target = alike.length > 0 ? from(alike, place.index) : null;
+  }
+  if (!target && place.order >= 0) {
+    target = from(controlsOf(root), place.order);
+  }
+  if (!target) {
+    // Nothing in the part can take the focus any more (the last row that could be acted on is gone): the page as
+    // a whole, which is where the keyboard is after going to a page.
+    const view = document.getElementById('view');
+    if (view && (!active || active === document.body)) view.focus({ preventScroll: true });
+    return false;
+  }
+  target.focus();
+  return true;
+}
+
+/**
+ * Do something that takes time for a button. The button cannot be used meanwhile, as before; a button that cannot
+ * be used loses the focus, and it gets it back afterwards when it had it and is still there. Without that the
+ * keyboard was nowhere after every such button.
+ *
+ * @param {HTMLButtonElement} button the button
+ * @param {function} action what the button does; may return a promise
+ * @returns {Promise<*>} what the action returned
+ */
+export async function busy(button, action) {
+  const had = document.activeElement === button;
+  button.disabled = true;
+  try {
+    return await action();
+  } finally {
+    button.disabled = false;
+    if (had && button.isConnected && (!document.activeElement || document.activeElement === document.body)) {
+      button.focus({ preventScroll: true });
+    }
+  }
+}
+
+function placeKey(node) {
+  const purpose = node.dataset.key || node.dataset.id || node.dataset.name || node.getAttribute('aria-label')
+      || node.getAttribute('name')
+      || (/^(INPUT|SELECT|TEXTAREA)$/.test(node.tagName) ? node.type : node.textContent.trim());
+  return (node.getAttribute('role') || '') + '|' + purpose;
+}
+
 // ============================ State badges =============================
 
 export function stateBadge(state) {
@@ -148,7 +376,89 @@ export function toast(message, type = 'info', timeout = 5000) {
   }, timeout);
 }
 
+// ============================ Layers ===================================
+
+// What is open over the page, the last one on top: dialogs, drawers and menus. While a dialog or a drawer is open,
+// the page below it and every layer below it are out of reach of the keyboard and of a screen reader (inert), as
+// they are out of reach of the mouse, which the backdrop takes care of: the Tab key used to walk out of a dialog
+// into the page behind it, where a second dialog could be opened under the first.
+const layers = [];
+
+/**
+ * Put a layer on top.
+ *
+ * @param {object} layer { nodes: the elements of the layer, close: the function that closes it, modal: whether
+ *          what is below it is out of reach while it is open (a menu is not) }
+ */
+function openLayer(layer) {
+  // What had the focus gets it back when the layer is closed.
+  layer.opener = document.activeElement;
+  layers.push(layer);
+  reach();
+}
+
+/**
+ * Take a layer away, and give the focus back to what had it before the layer was opened. Without that the
+ * keyboard was nowhere after a dialog, and the next Tab started at the top of the page.
+ */
+function closeLayer(layer) {
+  const at = layers.indexOf(layer);
+  if (at < 0) return;
+  const wasTop = at === layers.length - 1;
+  layers.splice(at, 1);
+  reach();
+  if (!wasTop) return;
+  const opener = layer.opener;
+  if (opener && opener.isConnected && opener !== document.body && !opener.disabled) {
+    opener.focus({ preventScroll: true });
+    if (document.activeElement === opener) return;
+  }
+  // What opened the layer is gone, or cannot take the focus: the layer below, or the page.
+  const below = layers.length > 0 ? layers[layers.length - 1].nodes[layers[layers.length - 1].nodes.length - 1]
+      : document.getElementById('view');
+  if (below) {
+    const first = layers.length > 0 ? below.querySelector('button, input, select, textarea') : below;
+    if (first) first.focus({ preventScroll: true });
+  }
+}
+
+/** Say what can be reached: the top layer, and the page when no dialog or drawer is open. */
+function reach() {
+  const app = document.getElementById('app');
+  if (app) {
+    app.inert = layers.some((layer) => layer.modal);
+  }
+  layers.forEach((layer, at) => {
+    const covered = layers.slice(at + 1).some((above) => above.modal);
+    for (const node of layer.nodes) {
+      node.inert = covered;
+    }
+  });
+}
+
+// Escape closes what is on top, and only that: every layer listened for the key by itself, and one Escape on a
+// confirmation closed the drawer below it as well. While a text is being composed (an input method), Escape belongs
+// to that.
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape' || event.isComposing || layers.length === 0) return;
+  event.stopPropagation();
+  layers[layers.length - 1].close();
+}, true);
+
+let titleIds = 0;
+
 // ============================ Modal / confirm ==========================
+
+/**
+ * What closes a dialog, a drawer or a menu when the browser leaves the page it is open on with Back or Forward: it
+ * belongs to that page, and stayed open over the page that Back led to. The pages also send this event themselves,
+ * to be drawn again, which is no reason to close anything: those are told apart by not coming from the browser.
+ */
+function leaving(close) {
+  return (event) => {
+    if (event.isTrusted) close();
+  };
+}
 
 /**
  * Show a modal. Returns a close function.
@@ -158,36 +468,65 @@ export function toast(message, type = 'info', timeout = 5000) {
  */
 export function modal({ title, content, actions = [], wide = false, onClose = null }) {
   const root = document.getElementById('modal-root');
+  const layer = { nodes: [], modal: true };
+  let closed = false;
   const close = () => {
+    if (closed) return;
+    closed = true;
     backdrop.remove();
-    document.removeEventListener('keydown', onKey, true);
+    window.removeEventListener('popstate', onLeave);
+    closeLayer(layer);
     if (onClose) onClose();
   };
-  const onKey = (e) => {
-    if (e.key === 'Escape') close();
-  };
+  layer.close = close;
+  const onLeave = leaving(close);
 
   const actionRow = el('div', { class: 'modal-actions' },
       actions.map((a) => el('button', {
         type: 'button',
         class: 'btn ' + (a.class || ''),
-        onclick: () => {
-          if (a.onClick) a.onClick(close);
-          else close();
+        onclick: (event) => {
+          if (!a.onClick) {
+            close();
+            return;
+          }
+          // An action that takes time is under way until it has its answer, and its button does nothing in the
+          // meantime: a second click sent the action a second time (the same host added twice, the second time
+          // with an error next to the success of the first).
+          const button = event.currentTarget;
+          const result = a.onClick(close);
+          if (result && typeof result.finally === 'function') {
+            // A button that cannot be used loses the focus. It gets it back when the dialog is still open
+            // afterwards (the action failed): the keyboard was nowhere then.
+            const had = document.activeElement === button;
+            button.disabled = true;
+            result.finally(() => {
+              button.disabled = false;
+              if (had && !closed && (!document.activeElement || document.activeElement === document.body)) {
+                button.focus();
+              }
+            });
+          }
         },
       }, a.label)));
 
   const body = typeof content === 'function' ? content() : content;
-  const box = el('div', { class: 'modal' + (wide ? ' wide' : ''), role: 'dialog', 'aria-modal': 'true' },
-      el('h2', {}, title),
+  // The dialog is named after its title: a screen reader said "dialog" and nothing else.
+  const titleId = 'layer-title-' + (++titleIds);
+  const box = el('div', {
+    class: 'modal' + (wide ? ' wide' : ''), role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': titleId,
+  },
+      el('h2', { id: titleId }, title),
       body,
       actionRow);
 
   const backdrop = el('div', { class: 'modal-backdrop', onclick: (e) => {
     if (e.target === backdrop) close();
   } }, box);
+  layer.nodes.push(backdrop);
+  openLayer(layer);
   root.append(backdrop);
-  document.addEventListener('keydown', onKey, true);
+  window.addEventListener('popstate', onLeave);
   const firstButton = box.querySelector('button, input, select, textarea');
   if (firstButton) firstButton.focus();
   return close;
@@ -214,9 +553,10 @@ export function confirm(opts) {
             : opts.message);
     let input = null;
     if (opts.requireText) {
+      const typed = el('input', { type: 'text', autocomplete: 'off' });
       input = el('div', { class: 'field', style: 'margin-top:16px;' },
-          typeToConfirmLabel(opts.requireText),
-          el('input', { type: 'text', autocomplete: 'off' }));
+          typeToConfirmLabel(opts.requireText, typed),
+          typed);
       content.append(input);
     }
     const close = modal({
@@ -229,9 +569,9 @@ export function confirm(opts) {
           class: opts.danger ? 'btn-danger' : 'btn-primary',
           onClick: () => {
             if (input) {
-              const value = input.querySelector('input').value;
-              if (value !== opts.requireText) {
-                input.querySelector('input').focus();
+              const field = input.querySelector('input');
+              if (field.value !== opts.requireText) {
+                wrongText(field);
                 return;
               }
             }
@@ -246,11 +586,23 @@ export function confirm(opts) {
 }
 
 /**
+ * What was typed into the field of a confirmation is not the text that it asks for: the field gets the focus, as
+ * before, and is marked as wrong for a screen reader until its text is changed. Nothing said so before.
+ *
+ * @param {HTMLInputElement} field the field of the confirmation
+ */
+export function wrongText(field) {
+  field.setAttribute('aria-invalid', 'true');
+  field.addEventListener('input', () => field.removeAttribute('aria-invalid'), { once: true });
+  field.focus();
+}
+
+/**
  * The label of a confirmation that requires typing a value; the typed value
  * keeps its code styling and its position is defined by the message itself.
  */
-function typeToConfirmLabel(value) {
-  const label = el('label', {});
+function typeToConfirmLabel(value, control) {
+  const label = labelFor(control);
   t('manager2.ui.confirm.typeToConfirm', '\u0000').split('\u0000').forEach((part, index) => {
     if (index > 0) {
       label.append(el('code', {}, value));
@@ -260,32 +612,92 @@ function typeToConfirmLabel(value) {
   return label;
 }
 
+// ============================ Tabs =====================================
+
+/**
+ * Say of a row of tab buttons what it is, to a screen reader and to the keyboard: the row is a tab list, each
+ * button a tab that says whether it is the one shown, and what it shows is its panel. The row is one stop of the
+ * Tab key, on the tab that is shown; the left and right arrows, Home and End move along the tabs, and Enter or the
+ * space bar shows the tab the keyboard is on (it is a button). They were plain buttons, of which a screen reader
+ * could not say which one was chosen, nor that choosing one changes what is below.
+ *
+ * @param {HTMLElement} list the element around the tab buttons (class "tab")
+ * @param {HTMLElement[]} panels the panel of each tab; the same element for every tab when one area shows what
+ *          the chosen tab loads
+ * @returns {function(number)} to be called with the position of the tab that is shown, at first and whenever it
+ *          changes
+ */
+export function tabList(list, panels) {
+  const tabs = Array.from(list.querySelectorAll('.tab'));
+  const shared = panels.length > 1 && panels.every((panel) => panel === panels[0]);
+  list.setAttribute('role', 'tablist');
+  tabs.forEach((tab, at) => {
+    tab.setAttribute('role', 'tab');
+    if (!tab.id) tab.id = 'tab-' + (++fieldIds);
+    const panel = panels[at];
+    if (panel) {
+      if (!panel.id) panel.id = 'tabpanel-' + (++fieldIds);
+      tab.setAttribute('aria-controls', panel.id);
+      panel.setAttribute('role', 'tabpanel');
+      if (!shared) panel.setAttribute('aria-labelledby', tab.id);
+    }
+  });
+  list.addEventListener('keydown', (event) => {
+    const at = tabs.indexOf(event.target.closest('.tab'));
+    if (at < 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    let to;
+    switch (event.key) {
+      case 'ArrowRight': to = tabs[(at + 1) % tabs.length]; break;
+      case 'ArrowLeft': to = tabs[(at - 1 + tabs.length) % tabs.length]; break;
+      case 'Home': to = tabs[0]; break;
+      case 'End': to = tabs[tabs.length - 1]; break;
+      default: return;
+    }
+    event.preventDefault();
+    to.focus();
+  });
+  return (shown) => {
+    tabs.forEach((tab, at) => {
+      tab.setAttribute('aria-selected', String(at === shown));
+      tab.setAttribute('tabindex', at === shown ? '0' : '-1');
+    });
+    if (shared && panels[0] && tabs[shown]) panels[0].setAttribute('aria-labelledby', tabs[shown].id);
+  };
+}
+
 // ============================ Drawer ===================================
 
 /**
  * Show a right-hand drawer. Returns a close function.
  */
 export function drawer({ title, content, onClose = null }) {
+  const layer = { nodes: [], modal: true };
+  let closed = false;
   const close = () => {
+    if (closed) return;
+    closed = true;
     backdrop.remove();
     panel.remove();
-    document.removeEventListener('keydown', onKey, true);
+    window.removeEventListener('popstate', onLeave);
+    closeLayer(layer);
     if (onClose) onClose();
   };
-  const onKey = (e) => {
-    if (e.key === 'Escape') close();
-  };
+  layer.close = close;
+  const onLeave = leaving(close);
 
-  const panel = el('aside', { class: 'drawer', role: 'dialog', 'aria-modal': 'true' },
+  const titleId = 'layer-title-' + (++titleIds);
+  const panel = el('aside', { class: 'drawer', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': titleId },
       el('div', { class: 'drawer-head' },
-          el('h3', {}, title),
+          el('h3', { id: titleId }, title),
           el('button', { type: 'button', class: 'icon-btn', 'aria-label': t('manager2.ui.common.close'), onclick: close },
-              el('span', { html: '&times;', style: 'font-size:20px;line-height:1;' }))),
+              el('span', { text: '\u00D7', style: 'font-size:20px;line-height:1;' }))),
       el('div', { class: 'drawer-body' }, content));
 
   const backdrop = el('div', { class: 'drawer-backdrop', onclick: close });
+  layer.nodes.push(backdrop, panel);
+  openLayer(layer);
   document.body.append(backdrop, panel);
-  document.addEventListener('keydown', onKey, true);
+  window.addEventListener('popstate', onLeave);
   const firstButton = panel.querySelector('button, input, select, textarea');
   if (firstButton) firstButton.focus();
   return close;
@@ -315,7 +727,31 @@ export function menu({ trigger, items }) {
       }, it.label)));
 
   const backdrop = el('div', { class: 'menu-backdrop' });
+  const layer = { nodes: [backdrop, node], modal: false, close: () => close() };
+  openLayer(layer);
   document.body.append(backdrop, node);
+  // The button that opened the menu says that it is open, and the keys of a menu work in it: up and down along
+  // what can be chosen, Home and End, and the Tab key closes it and goes on from the button.
+  trigger.setAttribute('aria-expanded', 'true');
+  node.addEventListener('keydown', (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === 'Tab') {
+      close();
+      return;
+    }
+    const choices = Array.from(node.querySelectorAll('.menu-item:not(:disabled)'));
+    const at = choices.indexOf(document.activeElement);
+    let to;
+    switch (event.key) {
+      case 'ArrowDown': to = choices[(at + 1) % choices.length]; break;
+      case 'ArrowUp': to = choices[(at - 1 + choices.length) % choices.length]; break;
+      case 'Home': to = choices[0]; break;
+      case 'End': to = choices[choices.length - 1]; break;
+      default: return;
+    }
+    event.preventDefault();
+    if (to) to.focus();
+  });
 
   // Position below the trigger, right aligned; flip above when there is no
   // room and clamp to the viewport.
@@ -334,13 +770,13 @@ export function menu({ trigger, items }) {
     closed = true;
     backdrop.remove();
     node.remove();
-    document.removeEventListener('keydown', onKey, true);
+    window.removeEventListener('popstate', onLeave);
+    closeLayer(layer);
+    trigger.setAttribute('aria-expanded', 'false');
     trigger.focus({ preventScroll: true });
   }
-  const onKey = (e) => {
-    if (e.key === 'Escape') close();
-  };
-  document.addEventListener('keydown', onKey, true);
+  const onLeave = leaving(close);
+  window.addEventListener('popstate', onLeave);
   backdrop.addEventListener('click', close);
   const first = node.querySelector('.menu-item:not(:disabled)');
   if (first) first.focus();
@@ -357,7 +793,9 @@ export function menu({ trigger, items }) {
  */
 export function actionMenu(actions) {
   const wrap = el('div', { class: 'row-actions has-kebab' });
-  for (const a of actions) {
+  // An action is at work for its button and for its entry of the menu alike, whichever of the two started it.
+  const run = actions.map((a) => (a.onclick ? oneAtATime(a.onclick) : null));
+  actions.forEach((a, at) => {
     wrap.append(el('button', {
       type: 'button',
       class: 'btn btn-sm' + (a.class ? ' ' + a.class : ''),
@@ -365,26 +803,27 @@ export function actionMenu(actions) {
       title: a.title || null,
       onclick: (e) => {
         e.stopPropagation();
-        if (a.onclick) a.onclick();
+        if (run[at]) run[at]();
       },
     }, a.label));
-  }
+  });
   const kebab = el('button', {
     type: 'button',
     class: 'row-actions-kebab',
     'aria-label': t('manager2.ui.common.moreActions'),
     'aria-haspopup': 'menu',
+    'aria-expanded': 'false',
     onclick: (e) => {
       e.stopPropagation();
       menu({
         trigger: kebab,
-        items: actions.map((a) => ({
+        items: actions.map((a, at) => ({
           label: a.label,
           variant: a.class === 'btn-danger' ? 'danger'
               : (a.class === 'btn-primary' ? 'primary' : ''),
           disabled: a.disabled,
           title: a.title,
-          onClick: a.onclick,
+          onClick: run[at],
         })),
       });
     },
@@ -399,33 +838,71 @@ export function actionMenu(actions) {
  * Build a data table.
  *
  * @param {object} opts { columns: [{key, label, sortable, render, numeric,
- *          wide (long text column that may wrap on narrow screens)}],
+ *          wide (long text column that may wrap on narrow screens),
+ *          rowAction (the column whose cell is the way of the keyboard to
+ *          what a click on the row does; its value says what that opens,
+ *          'dialog' for a drawer)}],
  *          rows: [object], sortKey, sortAsc, onSort(key), onRowClick(row),
+ *          rowKey(row) (what a row is about, as a text: the keyboard is
+ *          put back on its row by it when the table is drawn again),
  *          empty (string), stackable (boolean - render as stacked cards on
  *          narrow screens; each cell carries its column label) }
  */
 export function table(opts) {
-  const { columns, rows, sortKey = null, sortAsc = true, onSort, onRowClick,
+  const { columns, rows, sortKey = null, sortAsc = true, onSort, onRowClick, rowKey = null,
       empty = t('manager2.ui.common.noData'), stackable = false } = opts;
+  // The table is put in order once at a time, whichever header asks for it and whether by a click or by a key.
+  const sort = onSort ? oneAtATime(onSort) : null;
 
   const thead = el('tr', {}, columns.map((c) => {
-    const label = c.sortable
-        ? c.label + (sortKey === c.key ? (sortAsc ? ' \u25B2' : ' \u25BC') : '')
-        : c.label;
+    const sorts = Boolean(c.sortable && onSort);
+    const sorted = Boolean(c.sortable && sortKey === c.key);
+    // The arrow is for the eye. A screen reader is told the order by the header itself (aria-sort), which stays a
+    // column header: as a button it was no header any more, and the order was not said at all.
+    const arrow = sorted ? el('span', { 'aria-hidden': 'true' }, sortAsc ? ' \u25B2' : ' \u25BC') : null;
     return el('th', {
       class: (c.sortable ? 'sortable' : '') + (c.numeric ? ' num' : ''),
-      role: c.sortable ? 'button' : null,
-      onclick: c.sortable && onSort ? () => onSort(c.key) : null,
-    }, label);
+      'aria-sort': sorted ? (sortAsc ? 'ascending' : 'descending') : null,
+      onclick: sorts ? () => { sort(c.key); } : null,
+    }, sorts
+        // What a click on the header does, for the keyboard: a button around its text, with nothing to see.
+        ? el('span', {
+          role: 'button', tabindex: '0', dataset: { key: c.key },
+          onkeydown: (event) => pressed(event, () => sort(c.key)),
+        }, c.label, arrow)
+        : [c.label, arrow]);
   }));
 
   const tbody = el('tbody', {}, rows.length === 0
       ? el('tr', {}, el('td', { colspan: columns.length, class: 'empty' }, empty))
        : rows.map((row) => el('tr', {
-         onclick: onRowClick ? () => onRowClick(row) : null,
+         'data-row': rowKey ? String(rowKey(row)) : null,
+         // A click on something in the row that acts by itself (a link, a button, a checkbox) is for that and not
+         // for the row as well: a tick in a checkbox opened the row, and a link went to its page twice.
+         // Nor is the click that ends marking a text of the row with the mouse.
+         onclick: onRowClick
+             ? (event) => {
+               if (event.target.closest('a, button, input, select, label') || marking(event.currentTarget)) return;
+               onRowClick(row);
+             }
+             : null,
          style: onRowClick ? 'cursor:pointer' : null,
        }, columns.map((c) => {
-          const value = c.render ? c.render(row) : row[c.key];
+          let value = c.render ? c.render(row) : row[c.key];
+          if (c.rowAction && onRowClick) {
+            // What a click on the row does, for the keyboard: the content of this cell is a button, with nothing
+            // to see. A row cannot be reached with the Tab key, and what a click on it opened could not be opened
+            // without a mouse. The content itself is made the button where it is an element: one more element
+            // around it would have a line of its own, and the row would be that much higher where the cells are
+            // stacked.
+            const missing = value === null || value === undefined;
+            const button = !missing && value.nodeType === 1 ? value : el('span', {}, missing ? '-' : value);
+            button.setAttribute('role', 'button');
+            button.setAttribute('tabindex', '0');
+            if (c.rowAction !== true) button.setAttribute('aria-haspopup', c.rowAction);
+            button.addEventListener('keydown', (event) => pressed(event, () => onRowClick(row)));
+            value = button;
+          }
           const classes = [];
           if (c.numeric) classes.push('num');
           else if (c.muted) classes.push('muted');
@@ -446,6 +923,25 @@ export function table(opts) {
 
   return el('div', { class: 'table-wrap' + (stackable ? ' stackable' : '') },
       el('table', { class: 'data' }, el('thead', {}, thead), tbody));
+}
+
+/**
+ * Enter and the space bar on something that is a button without being one for the browser (role="button").
+ */
+function pressed(event, action) {
+  if (event.key !== 'Enter' && event.key !== ' ') return;
+  if (event.altKey || event.ctrlKey || event.metaKey) return;
+  event.preventDefault();
+  action();
+}
+
+/**
+ * Whether a text inside the element is marked: a click that ends marking it is not a click on the element.
+ */
+function marking(element) {
+  const selection = window.getSelection();
+  return Boolean(selection) && !selection.isCollapsed && selection.toString().trim() !== ''
+      && element.contains(selection.anchorNode);
 }
 
 // ============================ Icons ====================================

@@ -63,24 +63,21 @@ import org.apache.tomcat.util.json.JSONParser;
  * <p>
  * All mutable state lives under {@link #getTemporaryDirectory()} (unique per test class): the webapp is deployed from
  * a private copy so that the store tests can rewrite the manager's own context file without restarting the contexts
- * of the other test classes, and the {@code manager2.store.base} system property is set per method and cleared in the
- * {@code @After} tear down.
+ * of the other test classes. A save writes {@code conf/server.xml} of the server of the test, whose base directory
+ * is that temporary directory: see {@link #storeConf()}.
  */
 public abstract class Manager2ConfigTestBase extends TomcatBaseTest {
 
     protected static final String MANAGER2 = "/manager2";
 
-    private String storeBaseProp = null;
-
     protected File manager2DocBase = null;
 
 
     @After
-    public void clearStoreBase() {
-        if (storeBaseProp != null) {
-            System.clearProperty("manager2.store.base");
-            storeBaseProp = null;
-        }
+    public void forgetChangedContexts() {
+        // What the configuration API remembers about changed web applications lasts as long as the JVM, and the
+        // test methods of a class share one.
+        System.clearProperty("org.apache.tomcat.manager2.modifiedContexts");
     }
 
 
@@ -95,6 +92,25 @@ public abstract class Manager2ConfigTestBase extends TomcatBaseTest {
     protected Map<String, Object> fetchNode(SimpleHttpClient client, String id) throws Exception {
         request(client, "GET", MANAGER2 + "/api/config/node/" + id, null, null, 200);
         return parseObject(client.getResponseBody());
+    }
+
+
+    /**
+     * Remove a component the way the page does: with the name that the tree shows for it, which the server asks for
+     * at every removal (the type, where a component has no name).
+     *
+     * @param client         The client, logged in
+     * @param token          The CSRF token
+     * @param id             The id of the node
+     * @param expectedStatus The expected HTTP status of the removal
+     *
+     * @throws Exception If the requests cannot be exchanged
+     */
+    protected void remove(SimpleHttpClient client, String token, String id, int expectedStatus) throws Exception {
+        Map<String, Object> node = fetchNode(client, id);
+        String name = String.valueOf(node.get("name"));
+        request(client, "DELETE", MANAGER2 + "/api/config/child", token, "{\"id\":\"" + id + "\",\"confirm\":\"" +
+                (name.isEmpty() ? node.get("type") : name) + "\"}", expectedStatus);
     }
 
 
@@ -126,15 +142,24 @@ public abstract class Manager2ConfigTestBase extends TomcatBaseTest {
     // -----------------------------------------------------------------------
 
 
-    protected void setStoreBase(File storeBase) {
-        System.setProperty("manager2.store.base", storeBase.getAbsolutePath());
-        storeBaseProp = storeBase.getAbsolutePath();
+    /**
+     * The directory that a save of the configuration writes {@code server.xml} to: {@code conf} of the server of the
+     * test. It is made when it is not there, and taken away with what is in it when the test has ended.
+     *
+     * @return the directory
+     */
+    protected File storeConf() {
+        File conf = new File(getTemporaryDirectory(), "conf");
+        Assert.assertTrue(conf.isDirectory() || conf.mkdirs());
+        addDeleteOnTearDown(conf);
+        return conf;
     }
 
 
     /**
-     * Best effort cleanup for the add/remove test if a removal failed midway: remove any components that are still
-     * present so the shared instance and subsequent tests are not affected.
+     * Take away what an add/remove test has left behind when it failed half-way, as far as that is possible. Each
+     * component is removed under the name that the tree shows for it, which is what a removal asks for. (It was sent
+     * a name that never matched, and the refusal was passed over: nothing was removed.)
      *
      * @param client        The client to use
      * @param token         The CSRF token
@@ -157,10 +182,10 @@ public abstract class Manager2ConfigTestBase extends TomcatBaseTest {
                 continue;
             }
             try {
-                request(client, "DELETE", MANAGER2 + "/api/config/child", token,
-                        "{\"id\":\"" + id + "\",\"confirm\":\"confirm\"}", 200);
-            } catch (AssertionError e) {
-                // Already removed (or never created): ignore.
+                remove(client, token, id, 200);
+            } catch (AssertionError | Exception e) {
+                // Removed already, never created, or not removable now. This runs after the test has failed, and
+                // that failure is the one to report.
             }
         }
     }
@@ -420,10 +445,16 @@ public abstract class Manager2ConfigTestBase extends TomcatBaseTest {
         Assert.assertNotNull("Expected an engine", engine);
         Map<String, Object> host = firstChildOfType(engine, "host");
         Assert.assertNotNull("Expected a host", host);
-        Map<String, Object> context = firstChildOfType(host, "context");
-        Assert.assertNotNull("Expected the manager2 context", context);
-        Assert.assertEquals(Boolean.TRUE, context.get("self"));
-        return (String) context.get("id");
+        // The host may hold other applications as well, in no particular order.
+        for (Object child : getList(host, "children")) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> context = (Map<String, Object>) child;
+            if ("context".equals(context.get("type")) && Boolean.TRUE.equals(context.get("self"))) {
+                return (String) context.get("id");
+            }
+        }
+        Assert.fail("Expected the manager2 context");
+        return null;
     }
 
 
@@ -500,11 +531,7 @@ public abstract class Manager2ConfigTestBase extends TomcatBaseTest {
         // production server.xml; it loads the users from the file above.
         ((StandardEngine) tomcat.getEngine()).setRealm(new MemoryRealm());
 
-        File webapps = new File(getBuildDirectory(), "webapps");
-        File appDir = new File(webapps, "manager2");
-        File appWar = new File(webapps, "manager2.war");
-        File source = appDir.exists() ? appDir : appWar;
-        Assert.assertTrue("manager2 webapp missing - run 'ant deploy' first", source.exists());
+        File source = Manager2WebappTestBase.webappUnderTest(getBuildDirectory());
 
         // Deploy from a private copy of the webapp under the per-test-class
         // temporary directory. The store test makes the manager rewrite its
@@ -595,11 +622,10 @@ public abstract class Manager2ConfigTestBase extends TomcatBaseTest {
         client.setRequest(new String[] { request.toString() });
         client.connect();
         client.processRequest(true);
-        if (client.getStatusCode() != expectedStatus) {
-            System.out.println("DBG unexpected: " + method + " " + path + " status=" + client.getStatusCode() +
-                    " body=" + client.getResponseBody().substring(0, Math.min(300, client.getResponseBody().length())));
-        }
-        Assert.assertEquals(expectedStatus, client.getStatusCode());
+        // What came back goes with the failure: a status alone does not say why
+        String answer = client.getResponseBody() == null ? "" : client.getResponseBody();
+        Assert.assertEquals(method + " " + path + ": " + answer.substring(0, Math.min(300, answer.length())),
+                expectedStatus, client.getStatusCode());
     }
 
 

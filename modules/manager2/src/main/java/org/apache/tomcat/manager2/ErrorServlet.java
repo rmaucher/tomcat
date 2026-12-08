@@ -39,14 +39,47 @@ public class ErrorServlet extends HttpServlet {
     private static final String TEMPLATE_404 = "/error-404.html";
 
 
+    /**
+     * The page, or the answer, for an error that the server has found. It is asked for with the method of the request
+     * that failed, so it is the same for every method (as {@code doGet} it gave a second error, "method not
+     * allowed", for anything but a GET).
+     */
     @Override
-    protected void doGet(HttpServletRequest request, HttpServletResponse response)
+    protected void service(HttpServletRequest request, HttpServletResponse response)
             throws ServletException, IOException {
 
         int status = HttpServletResponse.SC_NOT_FOUND;
         Object errorStatus = request.getAttribute(RequestDispatcher.ERROR_STATUS_CODE);
         if (errorStatus instanceof Integer code) {
             status = code;
+        } else {
+            // Asked for by its own address (or by the address of a template), this is no page of the web
+            // application: "not found", with the status of that. It answered 200.
+            response.setStatus(status);
+        }
+
+        // An answer of the API is JSON also when the server refused the request before a filter or a servlet of the
+        // API saw it, which is what happens to an account without the role.
+        if (request.getAttribute(RequestDispatcher.ERROR_REQUEST_URI) instanceof String address &&
+                (address.equals(request.getContextPath() + "/api") ||
+                        address.startsWith(request.getContextPath() + "/api/"))) {
+            if (status == HttpServletResponse.SC_FORBIDDEN && request.getUserPrincipal() == null) {
+                // Nobody is signed in, so this is not an account without the role. It is a request that the server
+                // could not keep until after the login, because its body is larger than what it keeps: the
+                // session ended, and the page sent what the administrator had typed. The status says what it is,
+                // and sends the page to the login.
+                Api.error(response, HttpServletResponse.SC_UNAUTHORIZED, "UNAUTHENTICATED",
+                        Strings.sm().getString("manager2.unauthenticated"));
+                return;
+            }
+            // The configuration, on a server that is without a jar that its servlet needs: the server cannot load
+            // the servlet and answers "not found" for each of its addresses.
+            if (status == HttpServletResponse.SC_NOT_FOUND &&
+                    address.startsWith(request.getContextPath() + "/api/config") && Api.libraryMissing(response)) {
+                return;
+            }
+            Api.errorOfStatus(response, status, request.getMethod());
+            return;
         }
 
         String template = Html.readTemplate(getServletContext(),

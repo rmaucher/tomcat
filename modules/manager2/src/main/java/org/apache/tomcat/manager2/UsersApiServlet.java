@@ -16,12 +16,15 @@
  */
 package org.apache.tomcat.manager2;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.Serial;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -30,10 +33,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 
-import javax.naming.Binding;
-import javax.naming.NamingEnumeration;
 import javax.naming.NamingException;
-import javax.naming.Reference;
 
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServlet;
@@ -44,6 +44,7 @@ import org.apache.catalina.Container;
 import org.apache.catalina.ContainerServlet;
 import org.apache.catalina.Context;
 import org.apache.catalina.Engine;
+import org.apache.catalina.Globals;
 import org.apache.catalina.Group;
 import org.apache.catalina.Role;
 import org.apache.catalina.Server;
@@ -51,8 +52,9 @@ import org.apache.catalina.Service;
 import org.apache.catalina.User;
 import org.apache.catalina.UserDatabase;
 import org.apache.catalina.Wrapper;
+import org.apache.catalina.users.DataSourceUserDatabase;
 import org.apache.catalina.users.MemoryUserDatabase;
-import org.apache.tomcat.util.json.JSONParser;
+import org.apache.tomcat.util.descriptor.web.ContextResource;
 
 
 /**
@@ -175,6 +177,9 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
             } else {
                 Api.notFound(response);
             }
+        } catch (IllegalArgumentException e) {
+            // A body that is not JSON, or does not have the shape that is asked for: the fault of the request.
+            Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "INVALID_JSON", e.getMessage());
         } catch (Exception e) {
             log(Strings.sm().getString("manager2.error.users"), e);
             throw new ServletException(e);
@@ -199,6 +204,9 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
             } else {
                 Api.notFound(response);
             }
+        } catch (IllegalArgumentException e) {
+            // A body that is not JSON, or does not have the shape that is asked for: the fault of the request.
+            Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "INVALID_JSON", e.getMessage());
         } catch (Exception e) {
             log(Strings.sm().getString("manager2.error.users"), e);
             throw new ServletException(e);
@@ -224,6 +232,17 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
         }
         UserDatabase db = dbEntry.getValue();
 
+        // Read first: whether a database can be reached is only known once it has been asked.
+        // The users and the groups are read once each, and both lists are made from that. Every group was asked
+        // for its users, which makes a database go through all of its users again for each group, and every user
+        // and every group of the lists was then looked up once more, one at a time: behind a data source each of
+        // those is a round of statements.
+        List<User> allUsers = collect(db.getUsers());
+        List<Group> allGroups = collect(db.getGroups());
+        List<Map<String, Object>> users = listUsers(allUsers, allGroups);
+        List<Map<String, Object>> groups = listGroups(allUsers, allGroups);
+        List<Map<String, Object>> roles = listRoles(db);
+
         List<Map<String, Object>> databases = new ArrayList<>();
         for (Map.Entry<String, UserDatabase> entry : found) {
             Map<String, Object> item = new LinkedHashMap<>();
@@ -231,6 +250,7 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
             item.put("id", entry.getValue().getId());
             item.put("type", entry.getValue().getClass().getSimpleName());
             item.put("readonly", readonly(entry.getValue()));
+            item.put("available", entry.getValue().isAvailable());
             item.put("writable", writable(entry.getValue()));
             databases.add(item);
         }
@@ -239,17 +259,22 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
         payload.put("databases", databases);
         payload.put("name", dbEntry.getKey());
         payload.put("readonly", readonly(db));
+        payload.put("available", db.isAvailable());
         payload.put("writable", writable(db));
-        payload.put("users", listUsers(db));
-        payload.put("groups", listGroups(db));
-        payload.put("roles", listRoles(db));
+        payload.put("users", users);
+        payload.put("groups", groups);
+        payload.put("roles", roles);
         Api.json(response, payload);
     }
 
 
-    private List<Map<String, Object>> listUsers(UserDatabase db) {
+    private List<Map<String, Object>> listUsers(List<User> allUsers, List<Group> allGroups) {
+        Map<String, Group> groupOfName = new HashMap<>();
+        for (Group group : allGroups) {
+            groupOfName.put(group.getGroupname(), group);
+        }
         List<Map<String, Object>> result = new ArrayList<>();
-        for (User user : collect(db.getUsers())) {
+        for (User user : allUsers) {
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("username", user.getUsername());
             item.put("fullName", user.getFullName());
@@ -260,7 +285,8 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
             item.put("groups", groups);
             Set<String> effective = new LinkedHashSet<>(roles);
             for (String groupname : groups) {
-                Group group = db.findGroup(groupname);
+                // A group that the database has: a name that it does not know gives no role
+                Group group = groupOfName.get(groupname);
                 if (group != null) {
                     effective.addAll(collectNames(group.getRoles(), Role::getRolename));
                 }
@@ -273,20 +299,21 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
     }
 
 
-    private List<Map<String, Object>> listGroups(UserDatabase db) {
+    private List<Map<String, Object>> listGroups(List<User> allUsers, List<Group> allGroups) {
+        // Who is in which group, from the users of the database: a member is a user that it has.
+        Map<String, List<String>> membersOf = new HashMap<>();
+        for (User user : allUsers) {
+            for (String groupname : collectNames(user.getGroups(), Group::getGroupname)) {
+                membersOf.computeIfAbsent(groupname, name -> new ArrayList<>()).add(user.getUsername());
+            }
+        }
         List<Map<String, Object>> result = new ArrayList<>();
-        for (Group group : collect(db.getGroups())) {
+        for (Group group : allGroups) {
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("groupname", group.getGroupname());
             item.put("description", group.getDescription());
             item.put("roles", collectNames(group.getRoles(), Role::getRolename));
-            // Drop members that no longer exist in the database.
-            List<String> members = new ArrayList<>();
-            for (User user : collect(group.getUsers())) {
-                if (db.findUser(user.getUsername()) != null) {
-                    members.add(user.getUsername());
-                }
-            }
+            List<String> members = membersOf.getOrDefault(group.getGroupname(), new ArrayList<>());
             members.sort(String::compareTo);
             item.put("members", members);
             result.add(item);
@@ -314,8 +341,9 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
 
     private void createUser(HttpServletRequest request, HttpServletResponse response) throws IOException {
 
-        Map<String, Object> body = readJson(request);
+        Map<String, Object> body = Api.readJson(request);
         String username = asString(body.get("username"));
+        Audit.detail("user", username);
         if (!validName(username)) {
             Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "INVALID_NAME",
                     Strings.sm().getString("manager2.usernameMissing", username));
@@ -326,17 +354,36 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
                     Strings.sm().getString("manager2.passwordMissing"));
             return;
         }
+        if (password.isBlank()) {
+            // An account with an empty password is open to anyone who knows its name: the realm compares what is
+            // typed with what is stored, and nothing with nothing is equal.
+            Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "INVALID_VALUE",
+                    Strings.sm().getString("manager2.passwordEmpty"));
+            return;
+        }
+        if (!validText(password)) {
+            Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "INVALID_VALUE",
+                    Strings.sm().getString("manager2.passwordInvalid"));
+            return;
+        }
+        String fullName = asString(body.get("fullName"));
+        if (!validText(fullName)) {
+            Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "INVALID_VALUE",
+                    Strings.sm().getString("manager2.fullNameInvalid"));
+            return;
+        }
         List<String> roles = asStringList(body.get("roles"));
+        Audit.detail("roles", roles);
 
         UserDatabase db = selected(request, body, response);
         if (db == null) {
             return;
         }
-        if (!writableForMutation(db, response)) {
+        if (!writableForMutation(db, response) || !validRoles(db, roles, response)) {
             return;
         }
 
-        User user = db.createUser(username, password, asString(body.get("fullName")));
+        User user = db.createUser(username, password, fullName);
         if (user == null) {
             Api.error(response, HttpServletResponse.SC_CONFLICT, "USER_EXISTS",
                     Strings.sm().getString("manager2.userExists", username));
@@ -378,10 +425,22 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
     private void setPassword(HttpServletRequest request, HttpServletResponse response, String username)
             throws IOException {
 
-        Map<String, Object> body = readJson(request);
+        Map<String, Object> body = Api.readJson(request);
         if (!body.containsKey("password") || !(body.get("password") instanceof String password)) {
             Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "MISSING_FIELD",
                     Strings.sm().getString("manager2.passwordMissing"));
+            return;
+        }
+        if (password.isBlank()) {
+            // An account with an empty password is open to anyone who knows its name: the realm compares what is
+            // typed with what is stored, and nothing with nothing is equal.
+            Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "INVALID_VALUE",
+                    Strings.sm().getString("manager2.passwordEmpty"));
+            return;
+        }
+        if (!validText(password)) {
+            Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "INVALID_VALUE",
+                    Strings.sm().getString("manager2.passwordInvalid"));
             return;
         }
 
@@ -406,8 +465,12 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
     private void setUserRoles(HttpServletRequest request, HttpServletResponse response, String username)
             throws IOException {
 
-        Map<String, Object> body = readJson(request);
+        Map<String, Object> body = Api.readJson(request);
+        if (!hasList(body, "roles", response)) {
+            return;
+        }
         List<String> roles = asStringList(body.get("roles"));
+        Audit.detail("roles", roles);
 
         UserDatabase db = selected(request, body, response);
         if (db == null) {
@@ -419,7 +482,10 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
                     Strings.sm().getString("manager2.userNotFound", username));
             return;
         }
-        if (!writableForMutation(db, response)) {
+        if (!writableForMutation(db, response) || !validRoles(db, roles, response)) {
+            return;
+        }
+        if (isCaller(request, username) && !keepsOwnAccess(request, response, db, roles, null, null)) {
             return;
         }
         user.removeRoles();
@@ -432,24 +498,32 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
 
     private void createGroup(HttpServletRequest request, HttpServletResponse response) throws IOException {
 
-        Map<String, Object> body = readJson(request);
+        Map<String, Object> body = Api.readJson(request);
         String groupname = asString(body.get("groupname"));
+        Audit.detail("group", groupname);
         if (!validName(groupname)) {
             Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "INVALID_NAME",
                     Strings.sm().getString("manager2.groupnameMissing", groupname));
             return;
         }
+        String description = asString(body.get("description"));
+        if (!validText(description)) {
+            Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "INVALID_VALUE",
+                    Strings.sm().getString("manager2.descriptionInvalid"));
+            return;
+        }
         List<String> roles = asStringList(body.get("roles"));
+        Audit.detail("roles", roles);
 
         UserDatabase db = selected(request, body, response);
         if (db == null) {
             return;
         }
-        if (!writableForMutation(db, response)) {
+        if (!writableForMutation(db, response) || !validRoles(db, roles, response)) {
             return;
         }
 
-        Group group = db.createGroup(groupname, asString(body.get("description")));
+        Group group = db.createGroup(groupname, description);
         if (group == null) {
             Api.error(response, HttpServletResponse.SC_CONFLICT, "GROUP_EXISTS",
                     Strings.sm().getString("manager2.groupExists", groupname));
@@ -478,6 +552,9 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
         if (!writableForMutation(db, response)) {
             return;
         }
+        if (!keepsOwnAccess(request, response, db, null, group, null)) {
+            return;
+        }
         db.removeGroup(group);
         save(db, response);
     }
@@ -486,8 +563,12 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
     private void setGroupMembers(HttpServletRequest request, HttpServletResponse response, String groupname)
             throws IOException {
 
-        Map<String, Object> body = readJson(request);
+        Map<String, Object> body = Api.readJson(request);
+        if (!hasList(body, "members", response)) {
+            return;
+        }
         List<String> members = asStringList(body.get("members"));
+        Audit.detail("members", members);
 
         UserDatabase db = selected(request, body, response);
         if (db == null) {
@@ -514,6 +595,11 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
         if (!writableForMutation(db, response)) {
             return;
         }
+        // The caller keeps what the group gives him when he stays in it.
+        if (request.getUserPrincipal() != null && !members.contains(request.getUserPrincipal().getName()) &&
+                !keepsOwnAccess(request, response, db, null, group, null)) {
+            return;
+        }
 
         Set<String> wanted = new LinkedHashSet<>(members);
         for (User user : collect(group.getUsers())) {
@@ -531,8 +617,12 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
     private void setGroupRoles(HttpServletRequest request, HttpServletResponse response, String groupname)
             throws IOException {
 
-        Map<String, Object> body = readJson(request);
+        Map<String, Object> body = Api.readJson(request);
+        if (!hasList(body, "roles", response)) {
+            return;
+        }
         List<String> roles = asStringList(body.get("roles"));
+        Audit.detail("roles", roles);
 
         UserDatabase db = selected(request, body, response);
         if (db == null) {
@@ -544,7 +634,10 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
                     Strings.sm().getString("manager2.groupNotFound", groupname));
             return;
         }
-        if (!writableForMutation(db, response)) {
+        if (!writableForMutation(db, response) || !validRoles(db, roles, response)) {
+            return;
+        }
+        if (!keepsOwnAccess(request, response, db, null, group, roles)) {
             return;
         }
         group.removeRoles();
@@ -557,11 +650,18 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
 
     private void createRole(HttpServletRequest request, HttpServletResponse response) throws IOException {
 
-        Map<String, Object> body = readJson(request);
+        Map<String, Object> body = Api.readJson(request);
         String rolename = asString(body.get("rolename"));
+        Audit.detail("role", rolename);
         if (!validName(rolename)) {
             Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "INVALID_NAME",
                     Strings.sm().getString("manager2.rolenameMissing", rolename));
+            return;
+        }
+        String description = asString(body.get("description"));
+        if (!validText(description)) {
+            Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "INVALID_VALUE",
+                    Strings.sm().getString("manager2.descriptionInvalid"));
             return;
         }
 
@@ -573,7 +673,7 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
             return;
         }
 
-        Role role = db.createRole(rolename, asString(body.get("description")));
+        Role role = db.createRole(rolename, description);
         if (role == null) {
             Api.error(response, HttpServletResponse.SC_CONFLICT, "ROLE_EXISTS",
                     Strings.sm().getString("manager2.roleExists", rolename));
@@ -598,7 +698,8 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
         }
         // Removing a role detaches it from every user and group that holds it,
         // so a manager must not be able to remove a role they hold themselves:
-        // that would drop their own access on the next sign in.
+        // that would drop their own access at their next request (the realm
+        // of a user database asks it for the roles of a user every time).
         String principalName = request.getUserPrincipal() != null ? request.getUserPrincipal().getName() : null;
         if (principalName != null && holdsRole(db, principalName, rolename)) {
             Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "SELF_ROLE_REMOVAL",
@@ -617,44 +718,39 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
 
 
     /**
-     * Discover the user databases configured as JNDI resources of the global naming context of this server. Bindings
-     * whose type is {@code org.apache.catalina.UserDatabase} are resolved (other bindings are left untouched).
+     * The user databases of this server: the resources of its global naming context that are declared as one.
+     * <p>
+     * They are taken from the declarations and asked for one by one. Listing what the naming context holds made every
+     * resource of the server ready, a pool of database connections as well, at every request for the list of users,
+     * and one resource that could not be made ready ended the listing, so that the page said that the server has no
+     * user database. A database whose name has a solidus in it ({@code auth/Users}) was not found that way either.
      */
     private List<Map.Entry<String, UserDatabase>> discover() {
 
         List<Map.Entry<String, UserDatabase>> found = new ArrayList<>();
-        if (server == null) {
+        if (server == null || server.getGlobalNamingResources() == null) {
             return found;
         }
         javax.naming.Context jndi = server.getGlobalNamingContext();
         if (jndi == null) {
             return found;
         }
-        try {
-            NamingEnumeration<Binding> bindings = jndi.listBindings("");
-            while (bindings.hasMore()) {
-                String name = bindings.next().getName();
-                if (name.isEmpty()) {
-                    continue;
-                }
-                try {
-                    Object bound = jndi.lookupLink(name);
-                    if (bound instanceof UserDatabase udb) {
-                        found.add(new AbstractMap.SimpleEntry<>(name, udb));
-                        continue;
-                    }
-                    if (bound instanceof Reference ref && UDB_TYPE.equals(ref.getClassName())) {
-                        Object resolved = jndi.lookup(name);
-                        if (resolved instanceof UserDatabase udb) {
-                            found.add(new AbstractMap.SimpleEntry<>(name, udb));
-                        }
-                    }
-                } catch (NamingException e) {
-                    log(Strings.sm().getString("manager2.userDatabaseLookup", name), e);
-                }
+        List<String> names = new ArrayList<>();
+        for (ContextResource resource : server.getGlobalNamingResources().findResources()) {
+            if (UDB_TYPE.equals(resource.getType())) {
+                names.add(resource.getName());
             }
-        } catch (NamingException e) {
-            log(Strings.sm().getString("manager2.error.users"), e);
+        }
+        // In an order that does not change from one request to the next
+        Collections.sort(names);
+        for (String name : names) {
+            try {
+                if (jndi.lookup(name) instanceof UserDatabase udb) {
+                    found.add(new AbstractMap.SimpleEntry<>(name, udb));
+                }
+            } catch (NamingException e) {
+                log(Strings.sm().getString("manager2.userDatabaseLookup", name), e);
+            }
         }
         return found;
     }
@@ -691,8 +787,11 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
 
 
     /**
-     * The user database selected by the {@code name} JSON body field (POST requests) or query parameter (DELETE
-     * requests). Writes an error response and returns {@code null} on failure.
+     * The user database that a change is for, selected by the {@code name} JSON body field (POST requests) or query
+     * parameter (DELETE requests). With several databases a change has to name its database: the one that is taken
+     * for a request without a name is the database of the server itself, and a change that was meant for another one
+     * would give its users new passwords and roles, or remove them. Writes an error response and returns
+     * {@code null} on failure.
      */
     private UserDatabase selected(HttpServletRequest request, Map<String, Object> body, HttpServletResponse response)
             throws IOException {
@@ -700,6 +799,7 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
         String name = null;
         if (body != null && body.get("name") instanceof String s && !s.isEmpty()) {
             name = s;
+            Audit.detail("database", name);
         } else {
             String param = request.getParameter("name");
             name = (param == null || param.isEmpty()) ? null : param;
@@ -710,20 +810,36 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
                     Strings.sm().getString("manager2.userDatabaseMissing"));
             return null;
         }
+        if (name == null && found.size() > 1) {
+            Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "USER_DATABASE_NAME_REQUIRED",
+                    Strings.sm().getString("manager2.userDatabaseNameRequired"));
+            return null;
+        }
         Map.Entry<String, UserDatabase> selected = select(name, found, response);
         return selected == null ? null : selected.getValue();
     }
 
 
     /**
-     * Check that the database accepts mutations: it must not be read-only and (for the file based database) its storage
-     * location must be writable. Writes an error response and returns {@code false} on failure.
+     * Check that the database accepts mutations: it must not be read-only, it must be reachable, and (for the file
+     * based database) its storage location must be writable. Writes an error response and returns {@code false} on
+     * failure.
      */
     private boolean writableForMutation(UserDatabase db, HttpServletResponse response) throws IOException {
 
         if (readonly(db)) {
             Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "USER_DATABASE_READONLY",
                     Strings.sm().getString("manager2.userDatabaseReadonly", db.getId()));
+            return false;
+        }
+        if (!db.isAvailable()) {
+            Api.error(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, "USER_DATABASE_UNAVAILABLE",
+                    Strings.sm().getString("manager2.userDatabaseUnavailable", db.getId()));
+            return false;
+        }
+        if (lostItsFile(db)) {
+            Api.error(response, HttpServletResponse.SC_CONFLICT, "USER_DATABASE_NOT_LOADED",
+                    Strings.sm().getString("manager2.userDatabaseNotLoaded", db.getId()));
             return false;
         }
         if (!writable(db)) {
@@ -735,16 +851,73 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
     }
 
 
+    /**
+     * Save the change that has just been made to the running database, or undo it. A change that could not be saved
+     * must not stay in effect: the server would run on a state that its file does not have, a removed user would be
+     * back after a restart, and the next save that works would write a change that was reported as failed.
+     */
     private void save(UserDatabase db, HttpServletResponse response) throws IOException {
         try {
             db.save();
+            // A database that keeps its users in a database of its own returns from a save without an error, and
+            // without having saved, when it cannot reach that database.
+            if (!db.isAvailable()) {
+                throw new IllegalStateException(Strings.sm().getString("manager2.userDatabaseUnavailable", db.getId()));
+            }
         } catch (Exception e) {
             log(Strings.sm().getString("manager2.error.users"), e);
+            String key = discardUnsaved(db) ? "manager2.userDatabaseSaveFailed" : "manager2.userDatabaseSaveFailedKept";
             Api.error(response, HttpServletResponse.SC_INTERNAL_SERVER_ERROR, "USER_DATABASE_SAVE_FAILED",
-                    Strings.sm().getString("manager2.userDatabaseSaveFailed", String.valueOf(e.getMessage())));
+                    Strings.sm().getString(key, String.valueOf(e.getMessage())));
             return;
         }
         Api.ok(response, Strings.sm().getString("manager2.usersSaved"));
+    }
+
+
+    /**
+     * Undo the changes of a save that failed, by reading the database again from its file. Every change is saved at
+     * once, so the file holds the state before the change that could not be saved: a save writes a new file next to
+     * it and puts that in its place as its last step. Only the file based database can be read again; any other
+     * keeps the change in memory, which the answer then says.
+     * <p>
+     * The file is read into a database of its own first. The running database empties itself before it reads, and
+     * stays empty when the file cannot be read: nobody could sign in after that.
+     *
+     * @return {@code true} when the running database is in the state of its file again
+     */
+    private boolean discardUnsaved(UserDatabase db) {
+        if (!(db instanceof MemoryUserDatabase memory)) {
+            return false;
+        }
+        // The new file of the failed save holds every password. It is no longer needed.
+        File unfinished = fileOf(memory.getPathname() + ".new");
+        if (unfinished.isFile() && !unfinished.delete()) {
+            log(Strings.sm().getString("manager2.userDatabaseLeftover", unfinished.getPath()));
+        }
+        try {
+            MemoryUserDatabase check = new MemoryUserDatabase();
+            check.setPathname(memory.getPathname());
+            check.open();
+            if (!check.getUsers().hasNext() || !fileOf(memory.getPathname()).isFile()) {
+                return false;
+            }
+            memory.open();
+            return true;
+        } catch (Exception e) {
+            log(Strings.sm().getString("manager2.error.users"), e);
+            return false;
+        }
+    }
+
+
+    /**
+     * The file of the given path name of a file based database, which is relative to the Catalina base unless it is
+     * absolute.
+     */
+    private static File fileOf(String pathname) {
+        File file = new File(pathname);
+        return file.isAbsolute() ? file : new File(System.getProperty(Globals.CATALINA_BASE_PROP), pathname);
     }
 
 
@@ -752,26 +925,130 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
 
 
     /**
-     * Whether the database is configured read-only (only the file based database exposes this; other implementations
-     * assume writable).
+     * Whether the database is configured read-only. The interface does not say; the two implementations of Tomcat do,
+     * and both are read-only unless they are configured otherwise. A read-only database takes changes in memory all
+     * the same, and its save returns without an error and without saving, so the question must be asked before a
+     * change. Any other implementation is assumed to be writable.
      */
     private static boolean readonly(UserDatabase db) {
-        return db instanceof MemoryUserDatabase memory && memory.getReadonly();
+        if (db instanceof MemoryUserDatabase memory) {
+            return memory.getReadonly();
+        }
+        return db instanceof DataSourceUserDatabase dataSource && dataSource.getReadonly();
     }
 
 
     /**
-     * Whether the database can be persisted (only the file based database exposes this; other implementations assume
-     * writable).
+     * Whether a file based database is empty in memory although its file is not. That is what is left when the
+     * server could not read the file again (a hand edit that broke it): it clears what it had. A change made now
+     * would be saved, which writes what is in memory over the file, and the file is all there is of the users.
      */
-    private static boolean writable(UserDatabase db) {
-        return !(db instanceof MemoryUserDatabase memory) || memory.isWritable();
+    private static boolean lostItsFile(UserDatabase db) {
+        if (!(db instanceof MemoryUserDatabase memory) || db.getUsers().hasNext() || db.getGroups().hasNext() ||
+                db.getRoles().hasNext()) {
+            return false;
+        }
+        File file = fileOf(memory.getPathname());
+        if (!file.isFile()) {
+            return false;
+        }
+        try {
+            String text = new String(Files.readAllBytes(file.toPath()), StandardCharsets.ISO_8859_1);
+            return text.contains("<user ") || text.contains("<group ") || text.contains("<role ");
+        } catch (IOException e) {
+            return false;
+        }
     }
 
 
-    private static Role findOrCreateRole(UserDatabase db, String rolename) {
+    /**
+     * Whether a change to the database can be saved: the storage location of the file based database is writable, and
+     * any other database can be reached.
+     */
+    private static boolean writable(UserDatabase db) {
+        if (db instanceof MemoryUserDatabase memory) {
+            return memory.isWritable();
+        }
+        return db.isAvailable();
+    }
+
+
+    /**
+     * The role of that name, created when the database does not have it. Two requests that give out the same new
+     * role at the same time both find that it is not there and both create it: the database hands the second one
+     * nothing, and nothing was then stored as a role of a user, after which neither a save nor a list worked.
+     */
+    static Role findOrCreateRole(UserDatabase db, String rolename) {
         Role role = db.findRole(rolename);
-        return role != null ? role : db.createRole(rolename, null);
+        if (role == null) {
+            role = db.createRole(rolename, null);
+            if (role == null) {
+                role = db.findRole(rolename);
+            }
+        }
+        if (role == null) {
+            throw new IllegalStateException(Strings.sm().getString("manager2.roleNotCreated", rolename));
+        }
+        return role;
+    }
+
+
+    private static boolean isCaller(HttpServletRequest request, String username) {
+        return request.getUserPrincipal() != null && username.equals(request.getUserPrincipal().getName());
+    }
+
+
+    /**
+     * Check that a change to the roles of the caller's own account leaves the caller with the access he is using. The
+     * role that lets him in is held like any other: it is in a list of roles that is replaced as a whole, or it comes
+     * from a group that is changed or removed. Such a change takes effect at once, so without this check the request
+     * that would correct it is already refused, and when the caller was the only administrator the file of the
+     * database has to be edited by hand.
+     * <p>
+     * The change is described, not made: the roles of the caller's own account as they would be ({@code ownRoles}, or
+     * {@code null} when they stay), and one group whose roles would be replaced ({@code groupRoles}) or that would no
+     * longer count for the caller ({@code groupRoles} is {@code null}: the group is removed, or the caller leaves
+     * it). Nothing has been changed when the check fails. The account of the caller is the user of that name in this
+     * database; when it is not in this database, or does not get the access from it, the change cannot take it away.
+     * Writes an error response and returns {@code false} when the change is refused.
+     */
+    private boolean keepsOwnAccess(HttpServletRequest request, HttpServletResponse response, UserDatabase db,
+            List<String> ownRoles, Group group, List<String> groupRoles) throws IOException {
+
+        User caller = request.getUserPrincipal() == null ? null : db.findUser(request.getUserPrincipal().getName());
+        if (caller == null || !mayCall(request, effectiveRoles(caller, null, null, null)) ||
+                mayCall(request, effectiveRoles(caller, ownRoles, group, groupRoles))) {
+            return true;
+        }
+        Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "SELF_LOCKOUT",
+                Strings.sm().getString("manager2.selfLockout"));
+        return false;
+    }
+
+
+    /**
+     * The roles of a user, its own and those of its groups, as they are or as they would be after a change (see
+     * {@link #keepsOwnAccess}).
+     */
+    private static Set<String> effectiveRoles(User user, List<String> ownRoles, Group group, List<String> groupRoles) {
+        Set<String> roles =
+                new LinkedHashSet<>(ownRoles != null ? ownRoles : collectNames(user.getRoles(), Role::getRolename));
+        for (Group current : collect(user.getGroups())) {
+            if (group == null || !group.getGroupname().equals(current.getGroupname())) {
+                roles.addAll(collectNames(current.getRoles(), Role::getRolename));
+            } else if (groupRoles != null) {
+                roles.addAll(groupRoles);
+            }
+        }
+        return roles;
+    }
+
+
+    /**
+     * Whether a user with the given roles may make the request that is being served (see {@link Api#mayCall}).
+     */
+    private boolean mayCall(HttpServletRequest request, Set<String> roles) {
+        return Api.mayCall((Context) wrapper.getParent(), fullPath(request), request.getMethod(), roles::contains);
     }
 
 
@@ -800,12 +1077,21 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
 
 
     /**
+     * The longest name of a user, a group or a role that this API creates.
+     */
+    private static final int MAX_NAME_LENGTH = 255;
+
+
+    /**
      * {@code true} for a name that is safe in the XML storage format (the names are persisted in comma separated lists)
      * and in a URL path segment (the user and group names are also addressed that way): a non empty string of letters,
      * digits and the characters {@code . _ - @ +}.
      */
     private static boolean validName(String name) {
-        if (name == null || name.isEmpty()) {
+        // No longer than a column of a database usually is, and not made of dots only: "." and ".." in an address
+        // are not a name but the way to another address, so that something with such a name could be created and
+        // then not be reached.
+        if (name == null || name.isEmpty() || name.length() > MAX_NAME_LENGTH || name.chars().allMatch(c -> c == '.')) {
             return false;
         }
         for (int i = 0; i < name.length(); i++) {
@@ -815,6 +1101,30 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
             if (!valid) {
                 return false;
             }
+        }
+        return true;
+    }
+
+
+    /**
+     * {@code true} for free text (a full name, a description, a password) that the XML storage format stores and
+     * returns unchanged, and for {@code null}. Control characters are not: most of them cannot be written to an XML
+     * 1.0 document in any form, so that a single one makes the file of the database unreadable at the next start, and
+     * a tab or a line break in an attribute value is read back as a space. Neither are the other code points that are
+     * not XML characters: U+FFFE, U+FFFF and a surrogate without its pair.
+     */
+    private static boolean validText(String text) {
+        if (text == null) {
+            return true;
+        }
+        int i = 0;
+        while (i < text.length()) {
+            int codePoint = text.codePointAt(i);
+            if (Character.isISOControl(codePoint) || codePoint == 0xFFFE || codePoint == 0xFFFF ||
+                    (codePoint >= Character.MIN_SURROGATE && codePoint <= Character.MAX_SURROGATE)) {
+                return false;
+            }
+            i += Character.charCount(codePoint);
         }
         return true;
     }
@@ -864,26 +1174,31 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
     }
 
 
-    private static Map<String, Object> readJson(HttpServletRequest request) throws IOException {
-        String body = new String(request.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        if (body.isBlank()) {
-            return new LinkedHashMap<>();
-        }
-        try {
-            return new JSONParser(body).parseObject();
-        } catch (Exception e) {
-            throw new IllegalArgumentException(Strings.sm().getString("manager2.invalidJson", e.getMessage()), e);
-        }
-    }
-
-
     private static String asString(Object value) {
         return value instanceof String s && !s.isEmpty() ? s : null;
     }
 
 
     /**
-     * A JSON array of strings (empty when absent).
+     * Whether a request that replaces a list says what the new list is. An empty list removes all; a request without
+     * the list (a misspelled name for it, no body) is not a request to do that, though it was taken as one.
+     *
+     * @return {@code false} when the list is missing and the request has been answered
+     */
+    private static boolean hasList(Map<String, Object> body, String name, HttpServletResponse response)
+            throws IOException {
+        if (body.get(name) instanceof List) {
+            return true;
+        }
+        Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "MISSING_FIELD",
+                Strings.sm().getString("manager2.listRequired", name));
+        return false;
+    }
+
+
+    /**
+     * A JSON array of strings (empty when absent). Whether the strings are names that can be used is checked where
+     * they are used (see {@link #validRoles}; the members of a group have to exist).
      */
     private static List<String> asStringList(Object value) {
         if (value == null) {
@@ -895,13 +1210,33 @@ public class UsersApiServlet extends HttpServlet implements ContainerServlet {
         }
         List<String> result = new ArrayList<>();
         for (Object item : list) {
-            if (!(item instanceof String s) || !validName(s)) {
+            if (!(item instanceof String s) || s.isEmpty()) {
                 throw new IllegalArgumentException(Strings.sm().getString("manager2.invalidJson",
                         Strings.sm().getString("manager2.expectedStringArray")));
             }
             result.add(s);
         }
         return result;
+    }
+
+
+    /**
+     * Check the names of a list of roles that is about to replace the roles of a user or a group. A role that the
+     * database has is accepted under whatever name it has: the file of a database may hold names that this API would
+     * not create (only the comma is special there), the list is replaced as a whole, and a dialog sends the roles that
+     * are there together with the new ones. A role that would be created by the change needs a name of the safe set.
+     * Writes an error response and returns {@code false} on failure.
+     */
+    private static boolean validRoles(UserDatabase db, List<String> roles, HttpServletResponse response)
+            throws IOException {
+        for (String role : roles) {
+            if (db.findRole(role) == null && !validName(role)) {
+                Api.error(response, HttpServletResponse.SC_BAD_REQUEST, "INVALID_NAME",
+                        Strings.sm().getString("manager2.rolenameMissing", role));
+                return false;
+            }
+        }
+        return true;
     }
 
 
