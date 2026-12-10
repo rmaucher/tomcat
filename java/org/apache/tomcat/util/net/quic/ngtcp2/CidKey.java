@@ -31,10 +31,26 @@ final class CidKey {
     private final byte[] cid;
 
     CidKey(byte[] cid) {
+        if (cid == null || cid.length > 20) {
+            // RFC 9000 limits connection IDs to 20 bytes; enforce the same
+            // bound as the MemorySegment constructor so both entry points
+            // reject an invalid length consistently.
+            throw new IllegalArgumentException(
+                    "CID length " + (cid == null ? "null" : cid.length) +
+                            " outside 0..20");
+        }
         this.cid = cid.clone();
     }
 
     CidKey(MemorySegment buffer, int length) {
+        if (length < 0 || length > 20) {
+            // RFC 9000 limits connection IDs to 20 bytes; the native CID
+            // structs this key is built from hold at most that many. All
+            // current callers validate, but a future caller mistake must fail
+            // cleanly rather than copy an arbitrary length.
+            throw new IllegalArgumentException(
+                    "CID length " + length + " outside 0..20");
+        }
         byte[] cid = new byte[length];
         MemorySegment.copy(buffer, ValueLayout.JAVA_BYTE, 0, cid, 0, length);
         this.cid = cid;

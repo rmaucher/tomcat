@@ -32,9 +32,10 @@ import org.apache.tomcat.util.net.quic.QuicStream;
  * constraint - "freeing" a stream here is wrapper bookkeeping.
  * {@link #setFreed()} only marks this wrapper's freed flag; the endpoint
  * removes the wrapper from its connection maps (and calls
- * {@link #setDeregistered()}) separately. The binding-side
- * {@code Ngtcp2Bindings.StreamState} is discarded by
- * {@code ngtcp2_conn_discard_stream()}. The parent connection does
+ * {@link #setDeregistered()}) separately. The binding-side receive state is
+ * discarded by {@code ngtcp2_conn_discard_stream()}; a StreamState with
+ * pending sends is reclaimed by {@code Ngtcp2Bindings.tryReclaim()} once
+ * those complete. The parent connection does
  * have a native handle and a Cleaner (see
  * {@code Ngtcp2ConnectionWrapper.State}); that lifetime is owned by the
  * connection, not by any stream wrapper.
@@ -98,11 +99,13 @@ public class Ngtcp2StreamWrapper implements QuicStream {
     /**
      * Claim-retry tasks waiting for the processing flag to free. Registered
      * by {@link Ngtcp2Endpoint}'s scheduleStreamDispatch when a dispatch
-     * claim fails; drained and submitted by the dispatch that releases the
-     * claim (and by teardown), so a blocked event is re-run on release
-     * instead of resubmitting itself at mailbox-drain rate (which never
-     * terminates the drain and starves the poll loop). Registration and the
-     * claim attempt, and the flag clear and the drain, are each ordered
+     * claim fails; drained and re-run by the dispatch that releases the
+     * claim, so a blocked event is re-run on release instead of resubmitting
+     * itself at mailbox-drain rate (which never terminates the drain and
+     * starves the poll loop). Teardown paths drain the queue but deliberately
+     * discard the waiters (the connection is going away), so a waiter is not
+     * guaranteed to run after a teardown drain. Registration and the claim
+     * attempt, and the flag clear and the drain, are each ordered
      * before/after their respective volatile touches, so a release either
      * lands on a free claim (the retry wins it) or observes the parked
      * waiter and re-runs it.
@@ -124,7 +127,8 @@ public class Ngtcp2StreamWrapper implements QuicStream {
     /**
      * Whether this stream is currently being processed by an executor
      * thread. Used to prevent concurrent R/W dispatches in the same poll
-     * iteration and to claim the stream for teardown.
+     * iteration; no ngtcp2 teardown path claims the stream through this flag
+     * (teardown drains the claim-waiter queue instead).
      */
     private final AtomicBoolean processing = new AtomicBoolean(false);
 
@@ -145,16 +149,17 @@ public class Ngtcp2StreamWrapper implements QuicStream {
      * manager's active-stream count. Late duplicates and other wrappers that
      * never incremented the count must not decrement it when they close.
      */
-    private volatile boolean countedActiveStream;
+    private final AtomicBoolean countedActiveStream = new AtomicBoolean();
 
     /**
      * Whether {@code QuicConnectionManager.serverUniStreamCreated()} has been
      * called for this server-initiated unidirectional stream. The notification
      * is delayed until the native stream is open and any initialization data
      * has been accepted, so the protocol does not treat a blocked stream as
-     * ready. Poll thread only.
+     * ready. Poll thread only, but volatile for parity with the quiche wrapper
+     * so a future off-thread read cannot observe a stale value.
      */
-    private boolean serverUniCreationNotified;
+    private volatile boolean serverUniCreationNotified;
 
     /**
      * Whether the endpoint has removed this stream from its bookkeeping.
@@ -288,8 +293,10 @@ public class Ngtcp2StreamWrapper implements QuicStream {
 
     /**
      * Whether the stream's pre-read buffer currently holds bytes. The buffer
-     * is written on the poll thread between reads; this probe is for the
-     * poll-thread re-arm sweeps and the read-wait local-readiness check.
+     * contents are confined to the poll thread and the read lock; the probe is
+     * called from the poll-thread re-arm sweeps and from worker-thread read
+     * waits (a benign atomic read of the buffer position; a stale observation
+     * is covered by the re-check after waiter registration).
      *
      * @return {@code true} if buffered bytes are waiting for a reader
      */
@@ -337,13 +344,15 @@ public class Ngtcp2StreamWrapper implements QuicStream {
      * end of stream.
      */
     public void setFinReceived() {
-        this.finReceived = true;
         ReadState state = this.readState;
         if (state == ReadState.RESET_REMOTE ||
                 state == ReadState.RESET_LOCAL ||
                 state == ReadState.CONN_CLOSED) {
+            // A terminal reset/close state must not be masked by a later FIN
+            // observation: do not latch the FIN in that case either.
             return;
         }
+        this.finReceived = true;
         this.readState = ReadState.FINISHED;
     }
 
@@ -418,7 +427,9 @@ public class Ngtcp2StreamWrapper implements QuicStream {
     /**
      * Checks if this stream has been concluded.
      *
-     * @return {@code true} if FIN was sent
+     * @return {@code true} once the stream was concluded, either by sending a
+     *         FIN or by substituting a stream reset when the FIN could not be
+     *         sent within the write timeout
      */
     public boolean isConcluded() {
         return concluded;
@@ -461,7 +472,7 @@ public class Ngtcp2StreamWrapper implements QuicStream {
      * stream is first promoted.
      */
     void setCountedActiveStream() {
-        countedActiveStream = true;
+        countedActiveStream.set(true);
     }
 
 
@@ -473,9 +484,7 @@ public class Ngtcp2StreamWrapper implements QuicStream {
      * @return {@code true} if this stream had contributed a count slot
      */
     boolean clearCountedActiveStream() {
-        boolean counted = countedActiveStream;
-        countedActiveStream = false;
-        return counted;
+        return countedActiveStream.getAndSet(false);
     }
 
 
@@ -541,6 +550,12 @@ public class Ngtcp2StreamWrapper implements QuicStream {
 
     /**
      * Marks this stream as deregistered from the endpoint.
+     * <p>
+     * The method has three load-bearing side effects beyond the flag: it
+     * clears the {@code socketWrapper} back-pointer, releases an abandoned
+     * write-interest latch ({@code connection.releaseWriteRearm(this)}), and
+     * removes a read-interest re-arm entry. The connection's re-arm index
+     * balance depends on the latter two.
      */
     public void setDeregistered() {
         this.deregistered = true;

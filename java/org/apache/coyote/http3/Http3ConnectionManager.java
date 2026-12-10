@@ -71,7 +71,20 @@ public class Http3ConnectionManager implements QuicConnectionManager {
     private static final StringManager sm = StringManager.getManager(Http3ConnectionManager.class);
 
     /**
+     * Safety bound for the server SETTINGS grow-and-retry loop. Any plausible
+     * SETTINGS payload is far below this; exceeding it means an encoding bug
+     * rather than a legitimate configuration growth.
+     */
+    private static final int MAX_SERVER_SETTINGS_SIZE = 4096;
+
+    /**
      * Per-connection state.
+     * <p>
+     * The manager is created once per QUIC connection, so this map always
+     * holds exactly one entry (the manager's own connection). The map keeps
+     * the {@link QuicConnectionManager} contract uniform with implementations
+     * that could manage several connections; connection counting, idle
+     * timeouts and eviction are endpoint-level concerns, not handled here.
      */
     private final Map<QuicConnection, ConnectionState> connections = new ConcurrentHashMap<>();
 
@@ -693,6 +706,13 @@ public class Http3ConnectionManager implements QuicConnectionManager {
                 settingsPayload.flip();
                 return settingsPayload;
             } catch (BufferOverflowException boe) {
+                if (capacity >= MAX_SERVER_SETTINGS_SIZE) {
+                    // Bound the grow-and-retry: an encoding bug must fail fast
+                    // instead of escalating allocations toward overflow.
+                    throw new IllegalStateException(sm.getString(
+                            "http3ConnectionManager.settingsTooLarge",
+                            Integer.toString(capacity)));
+                }
                 capacity *= 2;
             }
         }
@@ -763,7 +783,10 @@ public class Http3ConnectionManager implements QuicConnectionManager {
 
     private void processClientControlStream(ConnectionState state, long streamId, ByteBuffer data) throws Http3Exception {
         if (log.isDebugEnabled()) {
-            log.debug("processClientControlStream: streamId=" + streamId + " remaining=" + data.remaining());
+            log.debug(sm.getString(
+                    "http3ConnectionManager.processClientControlStream",
+                    Long.valueOf(streamId),
+                    Integer.valueOf(data.remaining())));
         }
 
         // The stream type varint has already been read by
@@ -915,23 +938,32 @@ public class Http3ConnectionManager implements QuicConnectionManager {
                         Http3Error.H3_FRAME_ERROR);
             }
 
-            if (frameLength > (long) data.capacity() - (data.position() - sp)) {
-                // A known frame whose payload cannot fit in the stream read
-                // buffer can never be re-assembled from the retained bytes
-                // (the buffer is the entire retention window). This is an
-                // implementation limit on re-assembly size, signalled with
-                // H3_EXCESSIVE_LOAD rather than letting the stream stall.
+            // Compare the declared payload against the transport's per-stream
+            // re-assembly window, not just the current buffer capacity: the
+            // OpenSSL transport starts client uni-streams on a small (1 KiB)
+            // buffer and only grows it to the configured read buffer size once
+            // the buffer is full, so a frame that does not fit the current
+            // capacity may still fit the window and complete once more data
+            // arrives and the buffer grows.
+            long window = Math.max((long) data.capacity(),
+                    (long) state.getConnection().getReadBufferSize());
+            if (frameLength > window - (data.position() - sp)) {
+                // A known frame whose payload can never fit in the stream
+                // re-assembly window cannot be completed from the retained
+                // bytes. This is an implementation limit on re-assembly size,
+                // signalled with H3_EXCESSIVE_LOAD rather than letting the
+                // stream stall.
                 if (log.isDebugEnabled()) {
                     log.debug(sm.getString(
                             "http3ConnectionManager.controlFrameTooLarge",
                             Long.valueOf(frameType), Long.valueOf(frameLength),
-                            Integer.valueOf(data.capacity())));
+                            Long.valueOf(window)));
                 }
                 throw new Http3Exception(
                         sm.getString(
                                 "http3ConnectionManager.controlFrameTooLarge",
                                 Long.valueOf(frameType), Long.valueOf(frameLength),
-                                Integer.valueOf(data.capacity())),
+                                Long.valueOf(window)),
                         Http3Error.H3_EXCESSIVE_LOAD);
             }
 
@@ -1843,6 +1875,16 @@ public class Http3ConnectionManager implements QuicConnectionManager {
      */
     @Override
     public long getProtocolErrorCode(Throwable t) {
+        if (t instanceof Http3StreamException) {
+            // A stream-scoped failure must never be mapped to a
+            // connection-level error code: callers treat a non-zero result as
+            // a connection error, and stream error codes are not valid
+            // connection codes (RFC 9114 Section 8.1). Returning 0 makes the
+            // caller fall back to its generic connection error. Request-stream
+            // failures are handled by the stream error path before they can
+            // reach a connection-level catch; this is defence in depth.
+            return 0L;
+        }
         return (t instanceof Http3Exception e) ? e.getError().getCode() : 0L;
     }
 
@@ -1871,7 +1913,7 @@ public class Http3ConnectionManager implements QuicConnectionManager {
         // stream limit reconciliation) after the state has been published
         // via the connection map, and may be read through the public
         // accessor outside the poll thread.
-        private volatile long maxConcurrentStreams = 100; // Default per RFC 9114
+        private volatile long maxConcurrentStreams = 100; // Tomcat connector default; RFC 9114 defines no default
         private long lastProcessedStreamId = -1;
         // Identifier carried by the most recent GOAWAY sent on this
         // connection, or -1 if none was sent. Successive identifiers MUST

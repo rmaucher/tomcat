@@ -33,6 +33,7 @@ import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Test;
 
+import org.apache.catalina.LifecycleState;
 import org.apache.catalina.connector.Connector;
 import org.apache.tomcat.util.net.SSLHostConfig;
 import org.apache.tomcat.util.net.SSLHostConfigCertificate;
@@ -85,6 +86,25 @@ public class TestQuicCertificates extends Http3TestBase {
                         + "PEM certificate; SNI, multi-type, keystore and "
                         + "encrypted-key cases are skipped",
                 endpointSupportsSni());
+    }
+
+
+    @Test
+    public void testMismatchedCertificateKeyFailsBind() throws Exception {
+        assumeAdvancedCertificates();
+        // Two individually valid files whose key does not belong to the
+        // certificate. Without a pairing check the connector would bind and
+        // fail every client handshake for this host later; the TCP OpenSSL
+        // path rejects such a pair at configuration time with
+        // SSL_CTX_check_private_key().
+        SSLHostConfig host = pemHost(null, "quic-default-cert.pem",
+                "quic-sni-rsa-key.pem");
+        Connector connector = newHttp3Connector(findFreeUdpPort(), host);
+        getTomcatInstance().setConnector(connector);
+        getProgrammaticRootContext();
+        getTomcatInstance().start();
+        Assert.assertEquals("A mismatched certificate/key pair must fail "
+                + "the bind", LifecycleState.FAILED, connector.getState());
     }
 
 

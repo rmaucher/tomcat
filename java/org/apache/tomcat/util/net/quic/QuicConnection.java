@@ -51,11 +51,37 @@ public interface QuicConnection {
 
 
     /**
+     * Returns the transport's per-stream re-assembly window: the maximum
+     * number of bytes the endpoint will retain for a client-initiated
+     * unidirectional stream and can make available in one read-buffer
+     * capacity. Application protocols that parse length-prefixed frames on
+     * such streams use this as the upper bound when deciding whether a
+     * declared frame length can ever be re-assembled (for HTTP/3, the
+     * control stream's known-frame limit).
+     * <p>
+     * Transports that always allocate the full read buffer for such a stream
+     * return that configured size. A transport that starts with a smaller
+     * buffer and grows it on demand must still return the grown window,
+     * because the buffer grows to it once full; callers compare against the
+     * larger of this value and the current buffer capacity.
+     *
+     * @return The re-assembly window in bytes, or 0 if the transport cannot
+     *         provide one (callers then fall back to the current buffer
+     *         capacity)
+     */
+    default int getReadBufferSize() {
+        return 0;
+    }
+
+
+    /**
      * Records whether this connection has protocol data pending emission that
      * the transport's periodic flush must pick up (for HTTP/3: QPACK decoder
      * instructions queued from worker/protocol threads, emitted on the
-     * transport thread). Implementations that do not run a protocol-data
-     * flush may keep the default no-op.
+     * transport thread). A mark that arrives after the connection has been
+     * torn down is ignored by the OpenSSL and quiche wrappers; ngtcp2
+     * compensates endpoint-side. Implementations that do not run a
+     * protocol-data flush may keep the default no-op.
      *
      * @param pending {@code true} when data was queued, {@code false} once
      *                the flush has drained it
@@ -78,7 +104,8 @@ public interface QuicConnection {
 
     /**
      * Returns the server name the peer requested for this connection
-     * (TLS SNI, RFC 9001 Section 4). An empty string is returned both when
+     * (TLS SNI, defined by RFC 6066 Section 3; RFC 9001 does not define it).
+     * An empty string is returned both when
      * the peer sent no server name and when the value could not be obtained;
      * the two cases cannot be distinguished here, so callers must treat an
      * empty result as "no usable server name".
@@ -96,11 +123,13 @@ public interface QuicConnection {
      * Transports that expose the QUIC wire connection ID return it in
      * lowercase hexadecimal form. A transport whose public API does not
      * expose the wire connection ID may return a stable, transport-specific
-     * opaque identifier instead; it must identify the connection for its
-     * lifetime and must not be {@code null}.
+     * opaque identifier instead; an identifier, when returned, must identify
+     * the connection for its lifetime. A transport that can provide no
+     * identifier returns an empty string, and callers must treat an empty
+     * string as "no identifier available" rather than as an identifier.
      *
-     * @return The connection identifier; never {@code null}, but possibly
-     *         an empty string for a transport that can provide none
+     * @return The connection identifier, possibly empty for a transport that
+     *         can provide none; never {@code null}
      */
     default String getConnectionId() {
         return "";
@@ -109,7 +138,7 @@ public interface QuicConnection {
 
     /**
      * Signals a fatal connection error for this connection (RFC 9000
-     * Section 5.4.6): the transport sends a {@code CONNECTION_CLOSE} frame
+     * Section 19.19): the transport sends a {@code CONNECTION_CLOSE} frame
      * carrying the given error code and tears the connection down.
      * <p>
      * The native teardown performed by this explicit failure path must run
@@ -121,8 +150,10 @@ public interface QuicConnection {
      * reachability-based fallback that releases a native connection when its
      * wrapper becomes unreachable without an explicit failure or close is
      * transport-specific: the OpenSSL transport queues the connection free to
-     * its poll thread (as it does for streams), while transports without a
-     * native poll thread may release the object directly.
+     * its poll thread (as it does for streams), while the quiche and ngtcp2
+     * transports release the object directly from the Cleaner thread even
+     * though their endpoints have poll threads (the poll loop is not needed
+     * for a pure native free and the Cleaner may run on any thread).
      *
      * @param appErrorCode The application protocol error code carried in the
      *                     {@code CONNECTION_CLOSE} frame
@@ -135,7 +166,9 @@ public interface QuicConnection {
      * Writes data on the given stream of this connection.
      * <p>
      * Must be called on the transport thread: writes to a native stream are
-     * not thread-safe. The bytes to write are taken from {@code data}'s
+     * not thread-safe. The stop thread's shutdown-drain may call it after the
+     * poll loop has stopped (the OpenSSL implementation documents and relies
+     * on that extension). The bytes to write are taken from {@code data}'s
      * current position to its limit; on return the position has advanced by
      * exactly the number of accepted bytes - the return value - which may
      * be a prefix of the buffer. A caller that retries must re-present the
@@ -144,17 +177,31 @@ public interface QuicConnection {
      * <p>
      * A return value of {@code 0} means nothing was accepted and the write
      * should be retried later (e.g. once the peer's flow control allows it).
-     * When the stream is in a terminal state that can never accept the
-     * data, the transport consumes the buffer entirely and reports every
-     * byte as accepted, so the caller drops its pending state instead of
-     * retrying forever.
+     * An implementation may also report {@code 0} while failing the
+     * connection, so a {@code 0} return is not a guarantee that a later retry
+     * will succeed. When the stream is in a terminal state that can never
+     * accept the data, the transport consumes the buffer entirely and reports
+     * every byte as accepted, so the caller drops its pending state instead
+     * of retrying forever.
+     * <p>
+     * An implementation may throw an unchecked exception when the native write
+     * fails. The buffer position is restored before the exception propagates,
+     * so the queued data survives for a higher-level retry or teardown.
+     * <p>
+     * The stream must belong to this connection and must be the transport's own
+     * {@link QuicStream} implementation: implementations may cast it to their
+     * wrapper type and may rely on the stream's connection being this
+     * connection.
      *
-     * @param stream The stream to write to
+     * @param stream The stream to write to; must be a stream of this
+     *               connection implemented by the same transport
      * @param data   The data to write, in read mode (from the current
      *               position to the limit); the position is advanced by the
      *               number of accepted bytes
      *
      * @return the number of bytes accepted by the stream
+     *
+     * @throws RuntimeException if the native write fails
      */
     int writeToStream(QuicStream stream, ByteBuffer data);
 }

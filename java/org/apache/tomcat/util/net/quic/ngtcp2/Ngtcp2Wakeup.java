@@ -42,15 +42,18 @@ import org.apache.tomcat.util.res.StringManager;
  * This is a deliberate duplicate of the
  * {@code org.apache.tomcat.util.net.quic.openssl.QuicWakeup} primitive
  * (the OpenSSL original cannot be shared: it lives in an FFM-gated transport
- * package and its libc downcalls route through the OpenSSL bindings, whose
- * initialization requires libssl). It keeps the same public surface, but its
- * libc downcalls are served by {@link Ngtcp2Bindings}. (The ngtcp2 transport
+ * package whose platform support binds libc through its own handles, but
+ * importing that class would drag the libssl-gated OpenSSL package and its
+ * availability probe into the ngtcp2 transport). It keeps the same public
+ * surface, but its libc downcalls are served by {@link Ngtcp2Bindings}. (The ngtcp2 transport
  * itself still uses OpenSSL for TLS via {@code ngtcp2_crypto_ossl}; this class
  * just avoids a dependency on the OpenSSL binding's libc handles.)
  * <p>
  * {@link #kick()} may be called from any thread. {@link #await(long)},
  * {@link #consumeWake()} and {@link #close()} are called only from the poll
- * thread (close also from the stop path after the poll loop has stopped).
+ * thread (close also from the endpoint's stop/unbind and bind-failure cleanup
+ * paths, each after the poll loop has stopped or was never started for the
+ * generation).
  */
 final class Ngtcp2Wakeup {
 
@@ -78,6 +81,9 @@ final class Ngtcp2Wakeup {
     private static final long POLLFD_SIZE = POLLFD_LAYOUT.byteSize();
     private static final long REVENTS_OFFSET =
             POLLFD_LAYOUT.byteOffset(PathElement.groupElement("revents"));
+    /** The byte offset of the pollfd {@code events} field. */
+    private static final long EVENTS_OFFSET =
+            POLLFD_LAYOUT.byteOffset(PathElement.groupElement("events"));
 
     /**
      * Index of the UDP socket entry in the native pollfd array.
@@ -93,8 +99,13 @@ final class Ngtcp2Wakeup {
     private final MemorySegment pollfds;
     /**
      * Shared 8-byte scratch holding the value written to / read from the
-     * eventfd counter. Every kick writes the same constant, so concurrent
-     * {@link #kick()} calls from different threads do not race on content.
+     * eventfd counter. {@link #kick()} writes the current content and
+     * {@link #consumeWake()} overwrites it with the value the kernel returns
+     * before restoring the constant 1; the value itself carries no meaning
+     * (eventfd wakes on any non-zero write). Concurrent kicks are serialized
+     * by this object's monitor, and consumeWake() is poll-thread-only; a kick
+     * landing between consumeWake()'s read and its restore adds the observed
+     * (always positive) count, which only inflates the kernel counter.
      */
     private final MemorySegment counter;
 
@@ -118,22 +129,54 @@ final class Ngtcp2Wakeup {
      */
     Ngtcp2Wakeup(int socketFd) throws IOException {
         this.arena = Arena.ofShared();
-        int fd = Ngtcp2Bindings.eventfd(0,
-                Ngtcp2Bindings.EFD_NONBLOCK | Ngtcp2Bindings.EFD_CLOEXEC);
+        int fd;
+        try {
+            fd = Ngtcp2Bindings.eventfd(0,
+                    Ngtcp2Bindings.EFD_NONBLOCK | Ngtcp2Bindings.EFD_CLOEXEC);
+        } catch (RuntimeException | Error e) {
+            // The shared arena was created before the first native call; a
+            // binding failure must release it or it leaks on every failed
+            // bind attempt.
+            arena.close();
+            throw e;
+        }
         if (fd < 0) {
             arena.close();
             throw new IOException(sm.getString("ngtcp2Endpoint.wakeupCreateError"));
         }
         this.wakeFd = fd;
-        this.pollfds = arena.allocate(POLLFD_LAYOUT, 2);
-        pollfds.set(ValueLayout.JAVA_INT, SLOT_SOCK * POLLFD_SIZE, socketFd);
-        pollfds.set(ValueLayout.JAVA_SHORT,
-                SLOT_SOCK * POLLFD_SIZE + 4, POLLIN);
-        pollfds.set(ValueLayout.JAVA_INT, SLOT_WAKE * POLLFD_SIZE, wakeFd);
-        pollfds.set(ValueLayout.JAVA_SHORT,
-                SLOT_WAKE * POLLFD_SIZE + 4, POLLIN);
-        this.counter = arena.allocate(ValueLayout.JAVA_LONG);
-        counter.set(ValueLayout.JAVA_LONG, 0, 1L);
+        try {
+            this.pollfds = arena.allocate(POLLFD_LAYOUT, 2);
+            pollfds.set(ValueLayout.JAVA_INT, SLOT_SOCK * POLLFD_SIZE, socketFd);
+            pollfds.set(ValueLayout.JAVA_SHORT,
+                    SLOT_SOCK * POLLFD_SIZE + EVENTS_OFFSET, POLLIN);
+            pollfds.set(ValueLayout.JAVA_INT, SLOT_WAKE * POLLFD_SIZE, wakeFd);
+            pollfds.set(ValueLayout.JAVA_SHORT,
+                    SLOT_WAKE * POLLFD_SIZE + EVENTS_OFFSET, POLLIN);
+            this.counter = arena.allocate(ValueLayout.JAVA_LONG);
+            counter.set(ValueLayout.JAVA_LONG, 0, 1L);
+        } catch (RuntimeException | Error e) {
+            // The wakeup object was never published, so the bind cleanup
+            // cannot close the eventfd or the shared arena. Release both
+            // before reporting the allocation failure.
+            try {
+                Ngtcp2Bindings.close(fd);
+            } catch (Throwable t) {
+                ExceptionUtils.handleThrowable(t);
+                if (log.isDebugEnabled()) {
+                    log.debug(sm.getString("ngtcp2Endpoint.wakeupCloseError"), t);
+                }
+            }
+            try {
+                arena.close();
+            } catch (Throwable t) {
+                ExceptionUtils.handleThrowable(t);
+                if (log.isDebugEnabled()) {
+                    log.debug(sm.getString("ngtcp2Endpoint.wakeupCloseError"), t);
+                }
+            }
+            throw e;
+        }
     }
 
 
@@ -163,10 +206,10 @@ final class Ngtcp2Wakeup {
             try {
                 Ngtcp2Bindings.write(wakeFd, counter, Long.BYTES);
             } catch (Throwable t) {
-                // Defensive: the fd should be open while the monitor is held,
-                // but a failed wake is meaningless anyway (the loop may have
-                // stopped by the time it would be observed); keep it out of
-                // the caller.
+                // Defensive: the fd should be open while the monitor is held.
+                // The kick is deliberately not retried on EINTR: a lost kick
+                // only delays queued work to the next bounded poll wait, so
+                // retrying would add complexity for no correctness gain.
                 ExceptionUtils.handleThrowable(t);
                 if (log.isDebugEnabled()) {
                     log.debug(sm.getString("ngtcp2Endpoint.wakeupKickFailed"), t);
@@ -179,7 +222,9 @@ final class Ngtcp2Wakeup {
     /**
      * Waits for the UDP socket to become readable, for a {@link #kick()}, or
      * for the timeout to expire. Retries transparently on {@code EINTR}
-     * (thread interrupt / signal) with the remaining time.
+     * (signal delivery; a Java thread interrupt does not interrupt
+     * {@code poll(2)} on Linux - use {@link #kick()} for that) with the
+     * remaining time.
      *
      * @param timeoutMs Maximum time to wait; {@code 0} returns immediately.
      *        A negative value requests a wait without a deadline (served by
@@ -198,22 +243,49 @@ final class Ngtcp2Wakeup {
      *         spin the CPU).
      */
     int await(long timeoutMs) {
-        long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+        // A very large finite timeout must not overflow the nanosecond
+        // deadline: saturate instead, as the OpenSSL original does.
+        long deadline = 0;
+        if (timeoutMs >= 0) {
+            long timeoutNanos;
+            try {
+                timeoutNanos = Math.multiplyExact(timeoutMs, 1_000_000L);
+            } catch (ArithmeticException e) {
+                timeoutNanos = Long.MAX_VALUE;
+            }
+            try {
+                deadline = Math.addExact(System.nanoTime(), timeoutNanos);
+            } catch (ArithmeticException e) {
+                deadline = Long.MAX_VALUE;
+            }
+        }
+        boolean firstIteration = true;
         while (true) {
             long remainingMs = 0;
             boolean finite = timeoutMs >= 0;
             if (finite) {
-                remainingMs = (deadline - System.nanoTime() + 999_999) / 1_000_000;
+                if (deadline == Long.MAX_VALUE) {
+                    remainingMs = Integer.MAX_VALUE;
+                } else {
+                    remainingMs = (deadline - System.nanoTime() + 999_999) / 1_000_000;
+                }
                 if (remainingMs > Integer.MAX_VALUE) {
                     remainingMs = Integer.MAX_VALUE;
                 } else if (remainingMs < 0) {
-                    // Deadline already gone (a deschedule between the EINTR
-                    // deadline check and this recomputation can overshoot it).
-                    // A negative value passed to poll() would mean infinite
-                    // wait; report the timeout instead.
-                    return 0;
+                    // Deadline already gone. Only an EINTR retry may
+                    // legitimately come back with an expired deadline; the
+                    // initial call (including the timeout-0 non-blocking check)
+                    // must still run poll(2) once so already-pending events are
+                    // not missed when the thread was descheduled for more than
+                    // the rounding window.
+                    if (firstIteration) {
+                        remainingMs = 0;
+                    } else {
+                        return 0;
+                    }
                 }
             }
+            firstIteration = false;
             int rc = Ngtcp2Bindings.poll(pollfds, 2, finite ? (int) remainingMs : -1);
             if (rc < 0) {
                 // errno_location() returns an unbounded zero-length segment
@@ -235,24 +307,26 @@ final class Ngtcp2Wakeup {
                 }
                 return -1;
             }
-            if (invalid(SLOT_WAKE) || invalid(SLOT_SOCK)) {
-                // POLLNVAL: a descriptor is not (or no longer) open, so it
-                // can never deliver a real event. Reporting it as ready
-                // would keep the loop spinning at full rate on a phantom
-                // wake; surface it as a wait failure so the caller backs
-                // off instead.
-                if (log.isDebugEnabled()) {
-                    log.debug(sm.getString("ngtcp2Endpoint.wakeupPollFdInvalid",
-                            invalid(SLOT_WAKE) ? "wake" : "socket"));
-                }
-                return -1;
-            }
             int events = 0;
             if (ready(SLOT_WAKE)) {
                 events |= EVENT_WAKE;
             }
             if (ready(SLOT_SOCK)) {
                 events |= EVENT_SOCK;
+            }
+            if (events == 0 && (invalid(SLOT_WAKE) || invalid(SLOT_SOCK))) {
+                // POLLNVAL: a descriptor is not (or no longer) open, so it
+                // can never deliver a real event. Reporting it as ready
+                // would keep the loop spinning at full rate on a phantom
+                // wake; surface it as a wait failure so the caller backs
+                // off instead. Only do so when no other descriptor is ready:
+                // an invalid wake fd must not mask a socket that has a
+                // datagram queued (and vice versa).
+                if (log.isDebugEnabled()) {
+                    log.debug(sm.getString("ngtcp2Endpoint.wakeupPollFdInvalid",
+                            invalid(SLOT_WAKE) ? "wake" : "socket"));
+                }
+                return -1;
             }
             return events;
         }
@@ -266,7 +340,26 @@ final class Ngtcp2Wakeup {
      * {@link #await(long)} returns immediately.
      */
     void consumeWake() {
-        Ngtcp2Bindings.read(wakeFd, counter, Long.BYTES);
+        try {
+            Ngtcp2Bindings.read(wakeFd, counter, Long.BYTES);
+        } catch (Throwable t) {
+            // Restore the counter before propagating, but never let a restore
+            // failure mask the read failure: the endpoint's fatal-binding
+            // classifier walks the cause chain for the AssertionError the
+            // binding wraps a broken downcall in.
+            try {
+                counter.set(ValueLayout.JAVA_LONG, 0, 1L);
+            } catch (Throwable restoreFailure) {
+                t.addSuppressed(restoreFailure);
+            }
+            ExceptionUtils.handleThrowable(t);
+            throw new AssertionError("should not reach here", t);
+        }
+        // eventfd read() overwrites the counter buffer with the accumulated
+        // count. kick() writes that buffer as the next increment, so leaving
+        // the observed count in place makes batches of kicks multiply the
+        // kernel counter. Restore the constant one used by every kick.
+        counter.set(ValueLayout.JAVA_LONG, 0, 1L);
     }
 
 
@@ -278,20 +371,32 @@ final class Ngtcp2Wakeup {
         // Serialize with kick(): holding the monitor across the flag set and
         // the fd close means no kick can be mid-write when the descriptor is
         // released (a kick waiting for the monitor re-checks the flag and
-        // returns). The arena close waits for any segment acquisition that
-        // predates the monitor; none can be in flight once it is held, so it
-        // does not block here.
+        // returns). No segment acquisition is outstanding (the arena is
+        // created and fully allocated in the constructor and never acquired
+        // from), so closing the shared arena drops its reference count to zero
+        // and frees immediately rather than blocking here.
+        if (closed) {
+            return;
+        }
         closed = true;
+        int closeFailure = 0;
         try {
-            Ngtcp2Bindings.close(wakeFd);
+            if (Ngtcp2Bindings.close(wakeFd) != 0) {
+                closeFailure = Ngtcp2Bindings.errno();
+            }
         } finally {
             try {
                 arena.close();
             } catch (Throwable t) {
+                ExceptionUtils.handleThrowable(t);
                 if (log.isDebugEnabled()) {
                     log.debug(sm.getString("ngtcp2Endpoint.wakeupCloseError"), t);
                 }
             }
+        }
+        if (closeFailure != 0) {
+            log.warn(sm.getString("ngtcp2Endpoint.wakeupFdCloseError",
+                    Integer.valueOf(closeFailure)));
         }
     }
 

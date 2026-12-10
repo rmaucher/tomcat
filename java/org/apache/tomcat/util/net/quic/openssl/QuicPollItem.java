@@ -45,18 +45,24 @@ public class QuicPollItem {
      * acquire and native allocation (and a matching release on close) just to
      * describe one struct. The poll set has a contiguous native array already;
      * writePollItems() writes the struct for each selected item directly into
-     * its compact-subset slot. All access to this item is confined to the QUIC
-     * poll thread, as before.
+     * its compact-subset slot. Access to this item is confined to the QUIC
+     * poll thread, except that {@link #dispose()}/{@link #isDisposed()} may
+     * also run on the stop thread (or the last worker completing a deferred
+     * free) after the poll loop has stopped; that is why {@link #disposed} is
+     * volatile while the other fields are not.
      */
 
     /**
      * The SSL* pointer associated with this poll item.
      */
-    private MemorySegment ssl;
+    private final MemorySegment ssl;
 
     /**
-     * Slot (index in the poll set's native array) of this item while it is a
-     * member of the set. Maintained by {@link QuicPollSet}.
+     * Membership slot recorded while this item is in the set. It is no longer
+     * an index into the native array: the poll loop materialises its compact
+     * subset into the array through {@link QuicPollSet#writePollItems()},
+     * which rewrites every selected slot's struct (including revents) each
+     * pass. Maintained by {@link QuicPollSet} for membership bookkeeping.
      */
     private int slot;
 
@@ -102,13 +108,14 @@ public class QuicPollItem {
     /**
      * Application data associated with this poll item.
      */
-    private Object appData;
+    private final Object appData;
 
     /**
-     * One-shot notifier invoked when {@link #setWantEvents(long)} changes the
-     * interest mask. The endpoint uses it to force the next poll pass even when
-     * no packet, hop or timer would otherwise wake the loop. May be
-     * {@code null} for standalone/test items.
+     * Notifier invoked on every interest mask change by
+     * {@link #setWantEvents(long)}. The endpoint uses it to force the next
+     * poll pass even when no packet, hop or timer would otherwise wake the
+     * loop; the forced poll-pass wake is one-shot (consumed by the poll
+     * loop). May be {@code null} for standalone/test items.
      */
     private final Runnable interestChangeNotifier;
 
@@ -122,7 +129,7 @@ public class QuicPollItem {
      * @param events The events to monitor
      * @param data   Application data associated with this item
      */
-    public QuicPollItem(MemorySegment ssl, long events, Object data) {
+    QuicPollItem(MemorySegment ssl, long events, Object data) {
         this(ssl, events, data, null);
     }
 
@@ -147,21 +154,22 @@ public class QuicPollItem {
     }
 
     /**
-     * Clears this item's lifecycle state when it leaves the poll set. The item
-     * owns no native memory (see {@link #writeTo(MemorySegment, long)}); this
-     * is the hook called by the poll set's remove()/clear() paths and is safe
-     * to call more than once.
+     * Marks this item as permanently retired so it is never registered or
+     * polled again. Only a flag is set; the item owns no native memory (see
+     * {@link #writeTo(MemorySegment, long)}). Called by the poll set's
+     * remove()/clear() paths and by the endpoint for items that never entered
+     * the poll set (refused or un-promoted streams, failed bootstrap) or whose
+     * SSL address was reused. Safe to call more than once.
      */
-    public void dispose() {
+    void dispose() {
         disposed = true;
     }
 
 
     /**
-     * Returns whether this item has been disposed by the poll set or by a
-     * duplicate-address add.
+     * Returns whether this item has been permanently retired (disposed).
      *
-     * @return {@code true} if the item's lifecycle state was cleared
+     * @return {@code true} if {@link #dispose()} has been called
      */
     boolean isDisposed() {
         return disposed;
@@ -195,7 +203,7 @@ public class QuicPollItem {
      *
      * @param events The new event mask
      */
-    public void setWantEvents(long events) {
+    void setWantEvents(long events) {
         if (this.wantEvents == events) {
             return;
         }
@@ -207,8 +215,9 @@ public class QuicPollItem {
 
 
     /**
-     * Returns the slot (native array index) of this item within its poll
-     * set. Maintained by {@link QuicPollSet}.
+     * Returns the membership slot of this item within its poll set.
+     * Maintained by {@link QuicPollSet}; this is not a fixed index into the
+     * native array (see {@link #writeTo(MemorySegment, long)}).
      *
      * @return The slot index
      */
@@ -218,7 +227,7 @@ public class QuicPollItem {
 
 
     /**
-     * Sets the slot (native array index) of this item within its poll set.
+     * Sets the membership slot of this item within its poll set.
      *
      * @param slot The slot index
      */
@@ -272,7 +281,7 @@ public class QuicPollItem {
      *
      * @return The SSL* pointer
      */
-    public MemorySegment getSsl() {
+    MemorySegment getSsl() {
         return ssl;
     }
 
@@ -282,7 +291,7 @@ public class QuicPollItem {
      *
      * @return The want events mask
      */
-    public long getWantEvents() {
+    long getWantEvents() {
         return wantEvents;
     }
 
@@ -292,7 +301,7 @@ public class QuicPollItem {
      *
      * @return The revents mask
      */
-    public long getRevents() {
+    long getRevents() {
         return revents;
     }
 
@@ -300,23 +309,24 @@ public class QuicPollItem {
     /**
      * Sets the revents field (used by QuicPollSet.syncPollRevents() to copy
      * from the native array after SSL_poll returns). Only the Java field is
-     * updated: SSL_poll() initialises the revents of every item in the
-     * native array on each call.
+     * updated: SSL_poll() initialises the revents of every item passed to it
+     * (the compact poll subset) on each call; native-array slots beyond the
+     * subset are not touched and are never read back.
      *
      * @param revents The revents value
      */
-    public void setRevents(long revents) {
+    void setRevents(long revents) {
         this.revents = revents;
     }
 
 
     /**
-     * Resets the revents field before the next SSL_poll call so stale event
-     * flags are not carried into the native array. The array's revents field
-     * is zeroed by {@link #writeTo(MemorySegment, long)} when the item is
-     * written into the compact poll subset.
+     * Resets the Java-side revents field before the next SSL_poll call. The
+     * native array's revents field is not touched here: it is zeroed by
+     * {@link #writeTo(MemorySegment, long)} when the item is written into the
+     * compact poll subset.
      */
-    public void resetRevents() {
+    void resetRevents() {
         this.revents = 0;
     }
 
@@ -326,7 +336,7 @@ public class QuicPollItem {
      *
      * @return The application data object
      */
-    public Object getAppData() {
+    Object getAppData() {
         return appData;
     }
 
@@ -339,7 +349,7 @@ public class QuicPollItem {
      *
      * @return {@code true} if SSL_POLL_EVENT_F is set
      */
-    public boolean hasPollFailure() {
+    boolean hasPollFailure() {
         return (revents & QuicPoll.SSL_POLL_EVENT_F) != 0;
     }
 
@@ -354,7 +364,7 @@ public class QuicPollItem {
      *
      * @return {@code true} if an {@code SSL_POLL_EVENT_E} error event is set
      */
-    public boolean hasError() {
+    boolean hasError() {
         return (revents & QuicPoll.SSL_POLL_EVENT_E) != 0;
     }
 
@@ -364,7 +374,7 @@ public class QuicPollItem {
      *
      * @return {@code true} if SSL_POLL_EVENT_IC is set
      */
-    public boolean hasIncomingConnection() {
+    boolean hasIncomingConnection() {
         return (revents & QuicPoll.SSL_POLL_EVENT_IC) != 0;
     }
 
@@ -374,7 +384,7 @@ public class QuicPollItem {
      *
      * @return {@code true} if SSL_POLL_EVENT_ISB or SSL_POLL_EVENT_ISU is set
      */
-    public boolean hasIncomingStream() {
+    boolean hasIncomingStream() {
         return (revents & QuicPoll.SSL_POLL_EVENT_IS) != 0;
     }
 
@@ -384,7 +394,7 @@ public class QuicPollItem {
      *
      * @return {@code true} if SSL_POLL_EVENT_OSB or SSL_POLL_EVENT_OSU is set
      */
-    public boolean hasOutgoingStream() {
+    boolean hasOutgoingStream() {
         return (revents & QuicPoll.SSL_POLL_EVENT_OS) != 0;
     }
 
@@ -394,7 +404,7 @@ public class QuicPollItem {
      *
      * @return {@code true} if SSL_POLL_EVENT_R is set
      */
-    public boolean isReadable() {
+    boolean isReadable() {
         return (revents & QuicPoll.SSL_POLL_EVENT_R) != 0;
     }
 
@@ -404,7 +414,7 @@ public class QuicPollItem {
      *
      * @return {@code true} if SSL_POLL_EVENT_W is set
      */
-    public boolean isWritable() {
+    boolean isWritable() {
         return (revents & QuicPoll.SSL_POLL_EVENT_W) != 0;
     }
 
@@ -414,7 +424,7 @@ public class QuicPollItem {
      *
      * @return {@code true} if SSL_POLL_EVENT_EC or SSL_POLL_EVENT_ECD is set
      */
-    public boolean hasConnectionClose() {
+    boolean hasConnectionClose() {
         return (revents & (QuicPoll.SSL_POLL_EVENT_EC | QuicPoll.SSL_POLL_EVENT_ECD)) != 0;
     }
 

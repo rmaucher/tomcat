@@ -141,13 +141,12 @@ public final class Constants {
     /**
      * Returns the worst-case wire size (the maximum undecoded length) of a
      * field section whose decoded size is at most {@code decodedLimit}
-     * bytes. The bound is 15/4 of the decoded size plus the two prefix iRPs
-     * and a little slack. The multiplication is integer-truncated toward
-     * zero, so for very small limits the bound can be slightly below the
-     * mathematical worst case; that rounding direction is intentional (the
-     * preflight rejects earlier rather than later) and must not be "fixed"
-     * into an over-estimate. A negative limit is clamped to zero so the
-     * configured-limit paths agree. The frame-length preflight uses this
+     * bytes. The bound is 15/4 of the decoded size plus 32 bytes of slack
+     * (the two maximum-length prefix IRPs plus per-line/per-entry overhead).
+     * The multiplication is integer-truncated toward zero, but the fixed
+     * slack more than covers the lost rounding bytes, so the result stays a
+     * conservative upper bound for every non-negative limit. A negative limit
+     * is clamped to zero so the configured-limit paths agree. The frame-length preflight uses this
      * function; the settings clamp uses its inverse,
      * {@link #maxDecodedFieldSectionSizeForFrameLimit()}, evaluated once at
      * the frame-length limit.
@@ -194,14 +193,17 @@ public final class Constants {
      */
     public static final long H3_SETTINGS_MAX_FIELD_SECTION_SIZE = 0x06;
     /**
-     * Extended CONNECT protocol setting identifier (RFC 9220 Section 5).
+     * Extended CONNECT protocol setting identifier (RFC 9220 Section 3;
+     * registered in Section 5).
      */
     public static final long H3_SETTINGS_ENABLE_CONNECT_PROTOCOL = 0x08;
     /**
-     * Experimental H2 compatible identity setting identifier. Not registered
-     * in the IANA "HTTP/3 Settings" registry; advertised only if explicitly
-     * enabled. Per RFC 9114 Sections 7.2.4 and 9, unknown setting identifiers
-     * MUST be ignored by the peer.
+     * Unregistered experimental setting identifier (0x22). No specification
+     * defines this identifier or any semantics for it; it is reserved here as
+     * a local, non-interoperable extension hook, advertised only when
+     * explicitly enabled. Per RFC 9114 Sections 7.2.4 and 9, conformant peers
+     * MUST ignore unknown setting identifiers. Do not present this as a
+     * standards-track HTTP/3 setting.
      */
     public static final long H3_SETTINGS_H2_COMPATIBLE_IDENTITY = 0x22;
     /**
@@ -215,7 +217,8 @@ public final class Constants {
 
     /**
      * Checks whether a frame type is one of the frame types reserved by
-     * HTTP/2 that have no meaning in HTTP/3 (RFC 9114 Sections 7.2.8 and
+     * HTTP/3 that were HTTP/2 control frame types and have no meaning in
+     * HTTP/3 (RFC 9114 Table 2, Sections 7.2.8 and
      * 11.2.1: receipt of one MUST be treated as a connection error of type
      * H3_FRAME_UNEXPECTED, unlike genuinely unknown types which are
      * ignored). The other low HTTP/2 frame types overlap with defined HTTP/3
@@ -225,8 +228,8 @@ public final class Constants {
      *
      * @param frameType The frame type to classify
      *
-     * @return {@code true} for the reserved HTTP/2 frame types 0x02, 0x06,
-     *         0x08 and 0x09
+     * @return {@code true} for the reserved frame types 0x02, 0x06, 0x08
+     *         and 0x09
      */
     public static boolean isHttp2ReservedFrame(long frameType) {
         return frameType == 0x02 || frameType == 0x06 ||

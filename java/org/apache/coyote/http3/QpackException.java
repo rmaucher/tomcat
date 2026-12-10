@@ -20,7 +20,8 @@ import java.io.Serial;
 
 
 /**
- * Thrown when a QPACK decoding or encoding error occurs.
+ * Thrown when a QPACK decoding error occurs, including errors interpreting
+ * instructions received on the peer's QPACK encoder or decoder stream.
  * <p>
  * Every {@code QpackException} other than {@link QpackBlockedException}
  * and {@link QpackValueTooLargeException} is a <em>fatal</em> QPACK
@@ -31,8 +32,10 @@ import java.io.Serial;
  * <ul>
  * <li>Field section errors (invalid reference per Section 2.2.3, invalid
  * static table index per Section 3.1, impossible Encoded Insert Count per
- * Section 4.5.1.1, Huffman decode failures): connection error
- * {@code H3_QPACK_DECOMPRESSION_FAILED} (0x0200).</li>
+ * Section 4.5.1.1): connection error
+ * {@code H3_QPACK_DECOMPRESSION_FAILED} (0x0200). Huffman decode failures
+ * are treated as connection errors by this implementation; RFC 9204 does not
+ * mandate that scoping, so the choice is conservative rather than required.</li>
  * <li>Encoder stream instruction errors: connection error
  * {@code H3_QPACK_ENCODER_STREAM_ERROR} (0x0201).</li>
  * <li>Decoder stream instruction errors: connection error

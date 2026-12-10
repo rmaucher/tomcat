@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.lang.foreign.MemorySegment;
 import java.security.cert.X509Certificate;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongConsumer;
 import java.util.function.Supplier;
@@ -53,14 +54,10 @@ final class Ngtcp2CertificateManager {
     private static final StringManagerHolder SM = new StringManagerHolder();
 
     private final QuicCertificateManager delegate;
-    private final Supplier<QuicProtocol> protocolSupplier;
-    private final Function<String, SSLHostConfig> hostResolver;
 
     Ngtcp2CertificateManager(Supplier<String> nameSupplier,
             Supplier<QuicProtocol> protocolSupplier,
             Function<String, SSLHostConfig> hostResolver) {
-        this.protocolSupplier = protocolSupplier;
-        this.hostResolver = hostResolver;
         this.delegate = new QuicCertificateManager(
                 nameSupplier,
                 protocolSupplier,
@@ -68,15 +65,32 @@ final class Ngtcp2CertificateManager {
                 openssl_h.TLS_server_method());
     }
 
+    /**
+     * Sets the callback used to report a fatal native-binding failure from an
+     * FFM upcall (SNI, ALPN, PSK or verify callback), forwarding to the shared
+     * OpenSSL certificate manager so the ngtcp2 generation can be failed
+     * closed exactly like the OpenSSL one.
+     *
+     * @param handler The fatal-binding handler, or {@code null}
+     */
+    void setFatalFailureHandler(Consumer<Throwable> handler) {
+        delegate.setFatalFailureHandler(handler);
+    }
+
+
     void initialize(SSLHostConfig defaultHostConfig, SSLHostConfig[] hostConfigs)
             throws IOException {
+        // build() throws on failure and never returns null.
         QuicCertConfig config = build(defaultHostConfig, hostConfigs, null);
-        if (config == null) {
-            throw new IOException(SM.get("ngtcp2Endpoint.certificateLoadFailed",
-                    defaultHostConfig.getHostName(), "no loadable certificate"));
-        }
         try {
             delegate.initialize(config);
+        } catch (IllegalStateException e) {
+            // The delegate is already initialized. Per its ownership contract
+            // the rejected snapshot stays with the caller, so release it here;
+            // the delegate never installed it and will not free it.
+            config.free();
+            CertificateLoader.closeQuietly(config.arena);
+            throw new IOException(e);
         } catch (IOException e) {
             throw e;
         } catch (Exception e) {
@@ -94,11 +108,8 @@ final class Ngtcp2CertificateManager {
 
     Config prepareConfig(SSLHostConfig defaultHostConfig,
             SSLHostConfig[] hostConfigs, String reason) throws IOException {
+        // build() throws on failure and never returns null.
         QuicCertConfig config = build(defaultHostConfig, hostConfigs, reason);
-        if (config == null) {
-            throw new IOException(SM.get("ngtcp2Endpoint.certificateLoadFailed",
-                    defaultHostConfig.getHostName(), "no loadable certificate"));
-        }
         return new Config(config, reason);
     }
 
@@ -141,9 +152,13 @@ final class Ngtcp2CertificateManager {
     }
 
     private QuicCertConfig build(SSLHostConfig defaultHostConfig,
-            SSLHostConfig[] hostConfigs, String reason) {
+            SSLHostConfig[] hostConfigs, String reason) throws IOException {
         try {
-            return QuicCertConfig.buildCertConfig(defaultHostConfig, hostConfigs);
+            // Use the throwing variant so configuration failures (for example
+            // an unsupported OCSP/client-auth combination) surface their real
+            // reason instead of the generic "no loadable certificate" message
+            // the non-throwing variant reduces every failure to.
+            return QuicCertConfig.buildCertConfigOrThrow(defaultHostConfig, hostConfigs);
         } catch (Throwable t) {
             // Never swallow the cause: a failed load/reload otherwise silently
             // keeps serving the old certificate with no diagnostic at all.
@@ -155,7 +170,10 @@ final class Ngtcp2CertificateManager {
                 log.error(SM.get("ngtcp2Endpoint.certificateReloadFailed",
                         reason), t);
             }
-            return null;
+            String detail = t.getMessage() != null ?
+                    t.getMessage() : String.valueOf(t);
+            throw new IOException(SM.get("ngtcp2Endpoint.certificateLoadFailed",
+                    defaultHostConfig.getHostName(), detail), t);
         }
     }
 
@@ -170,8 +188,9 @@ final class Ngtcp2CertificateManager {
     }
 
     /*
-     * Keep the StringManager lookup out of the static fields to avoid an
-     * initialization cycle through the endpoint class.
+     * Indirection kept as defensive style: StringManager.getManager() only
+     * reads the Class's package and does not initialize Ngtcp2Endpoint, so no
+     * class-initialization cycle is actually possible either way.
      */
     private static final class StringManagerHolder {
         private final org.apache.tomcat.util.res.StringManager manager =

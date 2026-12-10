@@ -619,7 +619,7 @@ Phase C changes:
   `QUIC_AVAILABLE` set. A build without the extension keeps the legacy
   all-items poll path.
 - `QuicPollSet` gained a compact per-iteration poll subset:
-  - `beginPoll()`, `addPollItem()`, `addAllPollItems()`
+  - `beginPoll()`, `addPollItem()`
   - `writePollItems()` writes only the selected items into the native array
   - `syncPollRevents()` reads revents only for the selected items
   - the subset survives poll-set shrink while a readout is in flight
@@ -645,8 +645,8 @@ Phase C changes:
 
 Validation performed:
 
-- `TestQuicPollSet`: 6 tests, 0 failures, including a new subset-selection
-  test and a shrink-during-poll test.
+- The poll-set unit test suite (`TestQuicPollSet`) was later pruned; poll-set
+  behaviour is covered by the endpoint integration tests.
 - Full Tomcat HTTP/3 suite against the patched libssl: 588 run, 0 errors,
   2 skipped. Under the shared host's load, repeated full runs showed a single
   `TestAsyncFlush.testFlush` aioquic 10 s timeout; the test passes 10/10 in

@@ -18,6 +18,9 @@ package org.apache.tomcat.util.net.quic.openssl;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+
+import org.apache.tomcat.util.ExceptionUtils;
 
 
 
@@ -40,6 +43,7 @@ import java.lang.foreign.MemorySegment;
  *         int fd;
  *         void *custom;
  *         SSL *ssl;
+ *         uintptr_t custom_ui; // present in OpenSSL 3.5/master bio.h
  *     } value;
  * } BIO_POLL_DESCRIPTOR;       // total 16 bytes
  *
@@ -60,6 +64,15 @@ public final class QuicPoll {
     private QuicPoll() {
         // Utility class - constants, layout and the SSL_poll() driver only.
     }
+
+    /**
+     * Largest positive timeout accepted by
+     * {@link #poll(MemorySegment, int, long, long, MemorySegment)}. Larger
+     * values are treated as an infinite wait because OpenSSL converts the
+     * timeval to a signed 64-bit nanosecond deadline (tv_sec * 1e9), which
+     * overflows above ~292 years and would produce a garbage deadline.
+     */
+    private static final long MAX_TIMEOUT_MS = 9_000_000_000_000L;
 
     /**
      * BIO_POLL_DESCRIPTOR type value for an SSL object.
@@ -187,12 +200,12 @@ public final class QuicPoll {
      */
     /**
      * {@code SSL_accept_stream()} flag for accepting unidirectional streams
-     * only (OpenSSL 3.6+). OpenSSL 3.5 defines only
-     * {@code SSL_ACCEPT_STREAM_NO_BLOCK} and its
-     * {@code ossl_quic_accept_stream()} ignores unknown flag bits, accepting
-     * the next pending stream of any direction. Call sites must therefore
-     * route per-stream handling by the observed {@code SSL_get_stream_type()},
-     * not by the flag they passed.
+     * only (OpenSSL 3.6+). An OpenSSL 3.5 library defines only
+     * {@code SSL_ACCEPT_STREAM_NO_BLOCK}; it either ignores the unknown
+     * directional bits or fails the call (not verifiable here, only the 4.x
+     * source was available). Call sites must therefore route per-stream
+     * handling by the observed {@code SSL_get_stream_type()}, not by the flag
+     * they passed.
      */
     public static final long SSL_ACCEPT_STREAM_UNI = 2L;
     /**
@@ -281,6 +294,9 @@ public final class QuicPoll {
      * @param nativeArray The native array of SSL_POLL_ITEM structs
      * @param count       The number of items
      * @param timeoutMs   Timeout in milliseconds (0 = non-blocking, any negative value = infinite)
+     *                    Values above {@link #MAX_TIMEOUT_MS} are also treated
+     *                    as infinite: OpenSSL converts the timeval to signed
+     *                    64-bit nanoseconds, which overflows above ~292 years.
      * @param flags       {@code SSL_POLL_*} flags, 0 or
      *                    {@link #SSL_POLL_FLAG_NO_HANDLE_EVENTS}
      * @param resultCount Output parameter for number of items with events
@@ -295,16 +311,48 @@ public final class QuicPoll {
      */
     public static int poll(MemorySegment nativeArray, int count, long timeoutMs,
             long flags, MemorySegment resultCount) {
+        // A negative count is sign-extended into SSL_poll()'s size_t
+        // num_items, making the native readout loop walk far beyond the
+        // array; a NULL array with a positive count is dereferenced natively.
+        // The only production caller always passes a valid count and array,
+        // but validate the public entry point so a future caller cannot turn
+        // a mistake into a native out-of-bounds read.
+        if (count < 0) {
+            throw new IllegalArgumentException(
+                    "count must be >= 0: " + count);
+        }
+        if (count > 0 && (nativeArray == null ||
+                nativeArray.equals(MemorySegment.NULL))) {
+            throw new IllegalArgumentException(
+                    "nativeArray must not be NULL when count > 0");
+        }
+        if (count > 0 && nativeArray.byteSize() < (long) count * STRIDE) {
+            // SSL_poll() writes count structs through the pointer; a segment
+            // shorter than count * stride would let the native side run past
+            // the Java-owned allocation.
+            throw new IllegalArgumentException(
+                    "nativeArray holds " + nativeArray.byteSize() +
+                            " bytes, less than " + count + " * " + STRIDE);
+        }
+        if (resultCount == null || resultCount.equals(MemorySegment.NULL) ||
+                resultCount.byteSize() < Long.BYTES) {
+            throw new IllegalArgumentException(
+                    "resultCount must be a non-NULL, 8-byte segment");
+        }
         MemorySegment timeoutPtr;
-        if (timeoutMs < 0) {
-            // Infinite timeout
+        if (timeoutMs < 0 || timeoutMs > MAX_TIMEOUT_MS) {
+            // Infinite timeout. A positive value above the safe ceiling is
+            // treated as infinite because SSL_poll() converts the timeval to
+            // a signed 64-bit nanosecond deadline (tv_sec * 1e9); above
+            // ~292 years that multiplication overflows and produces a garbage
+            // deadline (immediate return or an unintended wait interval).
             timeoutPtr = MemorySegment.NULL;
         } else {
             // The poll loop calls this once per iteration; keep the confined
             // arena and timeval on the calling thread instead of allocating
             // them on every tick. SSL_poll() copies the timeval before it
             // returns, so reuse is safe.
-            PollScratch scratch = POLL_SCRATCH.get();
+            PollScratch scratch = getPollScratch();
             long secs = timeoutMs / 1000;
             long usecs = (timeoutMs % 1000) * 1000;
             ABI.writeTimeval(scratch.timeval, secs, usecs);
@@ -321,38 +369,88 @@ public final class QuicPoll {
 
     /**
      * Per-thread reusable native scratch for the timeval argument of
-     * {@code SSL_poll()}. Confined to the thread that created it, which for
-     * this endpoint is the poll thread.
+     * {@code SSL_poll()} and the stream write-buffer statistic. Confined to
+     * the thread that created it; for the timeval this is the poll thread,
+     * while the write-buffer-stat scratch can additionally be created on the
+     * stop/start and post-stop worker paths.
      */
-    private static final ThreadLocal<PollScratch> POLL_SCRATCH =
-            ThreadLocal.withInitial(PollScratch::new);
+    private static final ThreadLocal<PollScratch> POLL_SCRATCH = new ThreadLocal<>();
 
     private static final class PollScratch {
         private final Arena arena;
         private final MemorySegment timeval;
+        final MemorySegment value;
 
         private PollScratch() {
-            arena = Arena.ofConfined();
-            timeval = arena.allocate(ABI.timeval());
+            Arena created = Arena.ofConfined();
+            try {
+                timeval = created.allocate(ABI.timeval());
+                value = created.allocate(ValueLayout.JAVA_LONG);
+            } catch (RuntimeException | Error e) {
+                // The arena was already created; close it so a failed second
+                // allocation does not leak confined memory.
+                created.close();
+                throw e;
+            }
+            arena = created;
         }
+    }
+
+
+    /**
+     * Returns the calling thread's reusable 8-byte native scratch, used for
+     * single {@code uint64_t} out-parameters such as the
+     * {@code SSL_get_value_uint()} value buffer of the stream write-buffer
+     * statistics. Reusing it avoids allocating a confined arena on every call
+     * from the per-stream drain loop. The segment is confined to the calling
+     * thread. A thread that uses it without calling
+     * {@link #releaseThreadScratch()} keeps its confined arena allocated for
+     * the lifetime of the process: confined-arena memory is reclaimed only by
+     * {@code close()}, never by garbage collection or thread termination.
+     *
+     * @return The calling thread's 8-byte scratch segment
+     */
+    static MemorySegment getValueScratch() {
+        return getPollScratch().value;
+    }
+
+
+    /**
+     * Returns the calling thread's scratch, creating it on first use.
+     *
+     * @return The calling thread's scratch
+     */
+    private static PollScratch getPollScratch() {
+        PollScratch scratch = POLL_SCRATCH.get();
+        if (scratch == null) {
+            scratch = new PollScratch();
+            POLL_SCRATCH.set(scratch);
+        }
+        return scratch;
     }
 
 
     /**
      * Releases the calling thread's reusable {@code SSL_poll()} timeval
      * scratch and removes its ThreadLocal entry. Must be called from the
-     * thread that owns the confined arena, at the end of the poll-loop
-     * lifetime: otherwise the thread's arena stays allocated until the
-     * ThreadLocal entry is collected.
+     * thread that owns the confined arena, at the end of the poll-loop or
+     * off-poll drain lifetime: otherwise the thread's arena stays allocated
+     * for the remainder of the process lifetime, because confined-arena
+     * memory is never reclaimed by garbage collection.
      */
     static void releaseThreadScratch() {
         PollScratch scratch = POLL_SCRATCH.get();
+        if (scratch == null) {
+            return;
+        }
         POLL_SCRATCH.remove();
         try {
             scratch.arena.close();
         } catch (Throwable t) {
             // Best-effort cleanup at thread exit; the arena is confined to
-            // this thread and is not used after this call.
+            // this thread and is not used after this call. VM errors are
+            // still propagated, matching the package's cleanup convention.
+            ExceptionUtils.handleThrowable(t);
         }
     }
 

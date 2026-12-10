@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.lang.foreign.MemoryLayout;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.lang.reflect.InvocationTargetException;
 import java.net.InetAddress;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -47,8 +48,8 @@ import org.apache.tomcat.util.res.StringManager;
  * falling back to automatic selection.
  * <p>
  * This class is package-private and is not a supported public API. The
- * package-private {@link #selectForTest(String)} hook exists for tests; the
- * production instance is selected once and cached in {@link #get()}.
+ * production instance is selected once and cached in {@link #get()}; the
+ * {@code platformClass} override exists for testing and diagnostics.
  */
 abstract class QuicPlatformSupport {
 
@@ -117,9 +118,11 @@ abstract class QuicPlatformSupport {
             // whose native calls could corrupt memory even if the symbol probe
             // happened to succeed.
             if (!isLinux()) {
-                return new QuicPlatformUnavailable(value,
+                String osName = System.getProperty("os.name", "");
+                return new QuicPlatformUnavailable(osName,
                         System.getProperty("os.arch", ""),
-                        sm.getString("quicPlatform.unsupportedOs", value));
+                        sm.getString("quicPlatform.overrideUnsupportedOs",
+                                value, osName));
             }
             return selectLinux();
         }
@@ -127,8 +130,11 @@ abstract class QuicPlatformSupport {
         // recognized so tests and diagnostics can force the unavailable path.
         if ("macos".equalsIgnoreCase(value) || "bsd".equalsIgnoreCase(value) ||
                 "windows".equalsIgnoreCase(value)) {
-            return new QuicPlatformUnavailable(value, System.getProperty("os.arch", ""),
-                    sm.getString("quicPlatform.unsupportedOs", value));
+            String osName = System.getProperty("os.name", "");
+            return new QuicPlatformUnavailable(osName,
+                    System.getProperty("os.arch", ""),
+                    sm.getString("quicPlatform.overrideUnsupportedOs",
+                            value, osName));
         }
         // An invalid explicit override is a configuration error. Falling back
         // to automatic selection could silently enable QUIC when the operator
@@ -163,7 +169,7 @@ abstract class QuicPlatformSupport {
         } catch (Throwable t) {
             ExceptionUtils.handleThrowable(t);
             return new QuicPlatformUnavailable("linux",
-                    System.getProperty("os.arch", ""), t.toString());
+                    System.getProperty("os.arch", ""), describeFailure(t));
         }
     }
 
@@ -182,17 +188,28 @@ abstract class QuicPlatformSupport {
         } catch (Throwable t) {
             ExceptionUtils.handleThrowable(t);
             return new QuicPlatformUnavailable("", "", sm.getString(
-                    "quicPlatform.overrideClassInvalid", className, t.toString()));
+                    "quicPlatform.overrideClassInvalid", className,
+                    describeFailure(t)));
         }
     }
 
 
     private static QuicPlatformSupport initialize(QuicPlatformSupport candidate) {
         try {
+            // The abi() contract promises a non-null value even for an
+            // unavailable platform. Validate it unconditionally: a null value
+            // from a custom platform class would otherwise surface later as an
+            // NPE inside QuicBindings' static initialiser with a misleading
+            // "is libssl loadable?" attribution.
+            Abi candidateAbi = candidate.abi();
+            if (candidateAbi == null) {
+                throw new IllegalStateException(sm.getString(
+                        "quicPlatform.abiNull", candidate.name()));
+            }
             if (candidate.isAvailable()) {
                 if (log.isDebugEnabled()) {
                     log.debug(sm.getString("quicPlatform.selected",
-                            candidate.name(), candidate.abi().description()));
+                            candidate.name(), candidateAbi.description()));
                 }
                 return candidate;
             }
@@ -201,25 +218,49 @@ abstract class QuicPlatformSupport {
                     candidate.unavailableReason());
         } catch (Throwable t) {
             ExceptionUtils.handleThrowable(t);
-            return new QuicPlatformUnavailable(candidate.id().name(),
-                    System.getProperty("os.arch", ""), t.toString());
+            // A custom class may return a null id(); never let that mask the
+            // original failure with an NPE.
+            String platformId;
+            try {
+                PlatformId id = candidate.id();
+                platformId = id == null ? "unknown" : id.name();
+            } catch (Throwable idFailure) {
+                ExceptionUtils.handleThrowable(idFailure);
+                platformId = "unknown";
+            }
+            return new QuicPlatformUnavailable(platformId,
+                    System.getProperty("os.arch", ""), describeFailure(t));
         }
     }
 
 
     /**
-     * Selects a platform explicitly for tests. Package-private; not used by
-     * production code.
+     * Renders a failure for operator-facing diagnostics, unwrapping the
+     * reflective wrappers whose {@code toString()} omits the real cause
+     * ({@code InvocationTargetException},
+     * {@code ExceptionInInitializerError}). Without this a misconfigured
+     * {@code platformClass} would report only
+     * "java.lang.reflect.InvocationTargetException" and lose the constructor's
+     * message.
      *
-     * @param id The platform id or {@code "unavailable"}
-     * @return The selected implementation
+     * @param t The failure
+     *
+     * @return A description including the root cause
      */
-    static QuicPlatformSupport selectForTest(String id) {
-        if ("linux".equalsIgnoreCase(id)) {
-            return new QuicLinuxPlatformSupport();
+    private static String describeFailure(Throwable t) {
+        Throwable cause = t;
+        // Bound the unwrap: a custom Throwable whose getCause() returns itself
+        // (or a cycle) must not hang platform-selection diagnostics.
+        int depth = 0;
+        while ((cause instanceof InvocationTargetException ||
+                cause instanceof ExceptionInInitializerError) &&
+                cause.getCause() != null && depth++ < 10) {
+            cause = cause.getCause();
         }
-        return new QuicPlatformUnavailable(id, System.getProperty("os.arch", ""),
-                "test-selected unavailable platform");
+        if (cause == t) {
+            return t.toString();
+        }
+        return t.getClass().getName() + " (cause: " + cause + ")";
     }
 
 
@@ -349,9 +390,6 @@ abstract class QuicPlatformSupport {
      */
     enum PlatformId {
         LINUX,
-        MACOS,
-        BSD,
-        WINDOWS,
         UNKNOWN
     }
 
@@ -393,6 +431,15 @@ abstract class QuicPlatformSupport {
      */
     record UdpSocketOptions(int receiveBufferSize, int sendBufferSize,
             boolean dualStack) {
+
+        UdpSocketOptions {
+            if (receiveBufferSize < 0 || sendBufferSize < 0) {
+                // Negative sizes would be silently ignored downstream by
+                // setsockopt(); reject them at construction instead.
+                throw new IllegalArgumentException(
+                        "socket buffer sizes must be >= 0");
+            }
+        }
     }
 
 
@@ -453,12 +500,6 @@ abstract class QuicPlatformSupport {
      * @param tvUsec               The {@code tv_usec} field layout
      * @param tvSecOffset          The {@code tv_sec} byte offset
      * @param tvUsecOffset         The {@code tv_usec} byte offset
-     * @param pollFd               The {@code struct pollfd} layout
-     * @param pollFdFd             The {@code pollfd.fd} layout
-     * @param pollFdEvents         The {@code pollfd.events} layout
-     * @param pollFdRevents        The {@code pollfd.revents} layout
-     * @param pollFdEventsOffset   The {@code pollfd.events} byte offset
-     * @param pollFdReventsOffset  The {@code pollfd.revents} byte offset
      * @param sslPollItem          The {@code SSL_POLL_ITEM} layout
      * @param sslPollItemStride    The {@code SSL_POLL_ITEM} array stride
      * @param descTypeOffset       The descriptor type byte offset
@@ -471,19 +512,12 @@ abstract class QuicPlatformSupport {
     record Abi(ValueLayout.OfLong sizeT, ValueLayout.OfLong cLong,
             MemoryLayout timeval, ValueLayout.OfLong tvSec,
             ValueLayout.OfLong tvUsec, long tvSecOffset, long tvUsecOffset,
-            MemoryLayout pollFd, ValueLayout.OfInt pollFdFd,
-            ValueLayout.OfShort pollFdEvents, ValueLayout.OfShort pollFdRevents,
-            long pollFdEventsOffset, long pollFdReventsOffset,
             MemoryLayout sslPollItem, long sslPollItemStride,
             long descTypeOffset, long descValueOffset, long eventsOffset,
             long reventsOffset, boolean supported, String description) {
 
         boolean isSupported() {
             return supported;
-        }
-
-        long sizeTBytes() {
-            return sizeT.byteSize();
         }
 
         void setSizeT(MemorySegment segment, long offset, long value) {
@@ -507,14 +541,25 @@ abstract class QuicPlatformSupport {
             return segment.get(tvUsec, tvUsecOffset);
         }
 
+        /**
+         * Layout used when no platform implementation is available. The
+         * hard-coded offsets are only meaningful on LP64; the ABI is marked
+         * unsupported and its offsets are never used for native access, so
+         * the inconsistency on other JVMs is inert. Shared instance so the
+         * static ABI caches of the endpoint/bindings do not hold distinct
+         * placeholder instances (matching the Linux implementation's shared
+         * constant).
+         */
+        private static final Abi PLACEHOLDER = createPlaceholder();
+
         static Abi placeholder() {
+            return PLACEHOLDER;
+        }
+
+        private static Abi createPlaceholder() {
             MemoryLayout tv = MemoryLayout.structLayout(
                     ValueLayout.JAVA_LONG.withName("tv_sec"),
                     ValueLayout.JAVA_LONG.withName("tv_usec"));
-            MemoryLayout pollfd = MemoryLayout.structLayout(
-                    ValueLayout.JAVA_INT.withName("fd"),
-                    ValueLayout.JAVA_SHORT.withName("events"),
-                    ValueLayout.JAVA_SHORT.withName("revents"));
             MemoryLayout desc = MemoryLayout.structLayout(
                     ValueLayout.JAVA_INT.withName("type"),
                     ValueLayout.JAVA_INT.withName("padding"),
@@ -525,8 +570,7 @@ abstract class QuicPlatformSupport {
                     ValueLayout.JAVA_LONG.withName("revents"));
             return new Abi(ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, tv,
                     ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, 0, 8,
-                    pollfd, ValueLayout.JAVA_INT, ValueLayout.JAVA_SHORT,
-                    ValueLayout.JAVA_SHORT, 4, 6, item, 32, 0, 8, 16, 24,
+                    item, 32, 0, 8, 16, 24,
                     false, "unavailable placeholder ABI");
         }
     }
@@ -540,12 +584,37 @@ abstract class QuicPlatformSupport {
         int EVENT_WAKE = 1;
         int EVENT_SOCK = 2;
 
+        /**
+         * Wakes the poll loop. Thread-safe: called by any thread that queues
+         * work. Must be a no-op after {@link #close()} and must not touch a
+         * released file descriptor (implementations double-check their own
+         * closed flag under the monitor {@link #close()} holds).
+         */
         void kick();
 
+        /**
+         * Waits for the UDP socket, a {@link #kick()} or the timeout.
+         *
+         * @param timeoutMs Maximum wait in milliseconds ({@code 0} returns
+         *                  immediately, negative waits without a deadline)
+         * @return A bitmask of {@link #EVENT_WAKE}/{@link #EVENT_SOCK};
+         *         {@code 0} on timeout, negative on poll failure
+         */
         int await(long timeoutMs);
 
+        /**
+         * Drains the wake counter. Called by the poll loop at the top of
+         * every iteration before the mailbox drain so a kick queued while the
+         * drain runs still leaves the wake set for the next wait.
+         */
         void consume();
 
+        /**
+         * Releases the wake primitive and its native scratch memory. Must be
+         * called once the poll loop has stopped; idempotence is recommended
+         * but the contract only requires the caller not to use the object
+         * afterwards.
+         */
         @Override
         void close();
     }

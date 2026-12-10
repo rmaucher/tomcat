@@ -60,11 +60,15 @@ public class TestAsyncError extends Http3TestBase {
         // Cancel the request after three response lines ("OK\n" each). This
         // is the HTTP/3 equivalent of the HTTP/2 test reading three events
         // and then cancelling the stream with a CANCEL RST_STREAM frame.
-        getCancelled("/async", 3 * "OK\n".length());
+        ClientOutput output = getCancelled("/async", 3 * "OK\n".length());
 
+        boolean observed = asyncErrorServlet.awaitError(15, TimeUnit.SECONDS);
         Assert.assertTrue("The async listener must observe the cancelled "
-                        + "request without relying on a short polling window",
-                asyncErrorServlet.awaitError(15, TimeUnit.SECONDS));
+                        + "request without relying on a short polling window; "
+                        + "client=" + output.getLines()
+                        + " streamError=" + output.getStreamError()
+                        + " connectionError=" + output.getConnectionError(),
+                observed);
         Assert.assertEquals(1, asyncErrorServlet.getErrorCount());
     }
 

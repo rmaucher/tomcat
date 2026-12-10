@@ -1154,3 +1154,159 @@ No regression attributable to the unpushed fixes was measurable, so no source
 bisection for a regression was required. The benchmark base's original jars
 were restored afterwards. Raw shards are `/home/opencode/h3bench/out.cur*.json`,
 `out.par*.json`, `out.pre*.json`, `out.cur32-*.json` and `out.par32-*.json`.
+
+## 28. Unpushed-change all-endpoint regression check and ngtcp2 regression bisection (2026-12-09)
+
+A quick regression check covered the unpushed review/fix commits on top of
+parent `5f82ec6d6a`, at tree `be97768e03`. The benchmark base was
+`/home/opencode/tomcat-http3`; current and parent `tomcat-coyote.jar` and
+`tomcat-coyote-ffm.jar` were built from their respective trees (parent in a
+clean worktree), swapped into the base, and the server was restarted between
+variants. The connector was changed to each endpoint in turn. The documented
+`8x25` load case (`connections=8`, `streams=25`, `procs=8`, 3 s warm-up,
+12 s window) was run after a `1x32` JVM-warming run; a third current ngtcp2
+run was taken in the same window. Host load average was about 12-19 during
+the runs, with the unrelated `maya-ds4` process at about 320 % CPU, within
+the shared-host caveat in Section 2. All measured runs had zero errors.
+
+| endpoint | variant | runs (rps) | mean rps | us/req | poller % |
+|---|---|---|---:|---:|---:|
+| OpenSSL | current `be97768e03` | 118,218.1 / 119,833.4 | 119,025.8 | 8.4 / 8.3 | 99.17 / 99.08 |
+| OpenSSL | parent `5f82ec6d6a` | 120,786.7 | 120,786.7 | 8.2 | 99.25 |
+| OpenSSL | Section 27 report | — | 101,543.0 | 9.66 | 99.2 |
+| quiche | current | 91,074.9 / 91,342.5 | 91,208.7 | 10.9 / 10.9 | 99.00 / 99.17 |
+| quiche | parent | 90,932.2 | 90,932.2 | 10.9 | 99.25 |
+| quiche | Section 24 report | — | 91,528.0 | 10.8 | 98.92 |
+| ngtcp2 | current | 71,834.2 / 68,618.7 / 70,916.2 | 70,456.4 | 13.7 / 14.4 / 13.9 | 98.25 / 98.50 / 98.25 |
+| ngtcp2 | parent | 71,125.7 / 68,937.7 | 71,031.7 | 13.8 / 14.3 | 98.17 / 98.67 |
+| ngtcp2 | Section 25 report | — | 83,924.4 | 11.8 | 98.58 |
+
+The unpushed tree is within the same-window spread of its parent on all three
+endpoints (OpenSSL about 1.5 % lower on a single parent run, quiche equal,
+ngtcp2 equal within overlapping ranges), and OpenSSL/quiche are at or above
+their report numbers. No regression attributable to the unpushed changes was
+found. The ngtcp2 absolute level is about 15 % below the Section 25 report,
+but the parent measured in the same window shows the same level, so the gap
+is not caused by the unpushed changes. A bisection with built jars on the same
+host window isolated it to an earlier, already-committed change.
+
+### 28.1 ngtcp2 regression bisection
+
+Trees were built from their commits and only the coyote/ffm jars were
+swapped into the same benchmark base and server configuration; each tree was
+measured with the documented `8x25` case (two runs unless noted).
+
+| tree / commit | runs (rps) | us/req |
+|---|---:|---:|
+| `59e121727e` (Section 25 tree) | 84,324.7 / 80,523.5 | 11.7 / 12.3 |
+| `0ac0cdc512` | 82,926.1 / 79,687.0 | 11.9 / 12.4 |
+| `62a2d8c8e1` | 82,813.7 / 81,435.7 | 11.9 / 12.1 |
+| `ca5849989a` | 84,339.8 / 83,620.9 | 11.7 / 11.8 |
+| `beb202fa40` | 81,436.9 / 81,470.8 | 12.1 / 12.1 |
+| `82f772c782` | 79,558.6 / 77,428.4 | 12.4 / 12.8 |
+| `8090f75c7e` | 84,693.0 / 84,288.9 | 11.7 / 11.7 |
+| `7d52a27d72` | 69,875.0 / 68,588.0 | 14.1 / 14.4 |
+| `5f82ec6d6a` (parent) | 71,125.7 / 68,937.7 | 13.8 / 14.3 |
+| current `be97768e03` | 71,834.2 / 68,618.7 / 70,916.2 | 13.7 / 14.4 / 13.9 |
+
+An interleaved A/B of `8090f75c7e` and `7d52a27d72` in the same window
+confirmed the cliff: `8090` measured 83,189.5 and 83,823.8 rps (11.9 us/req),
+`7d52` measured 70,214.5 and 71,322.0 rps (14.0 / 13.8 us/req).
+
+The regression is introduced by `7d52a27d72` ("Close late-duplicate request
+streams before frame parsing"), which adds an early close in
+`Http3Processor.service()` for a readable edge on a request stream that
+already completed. The check itself is a volatile boolean read; the cost is
+behavioural. Closing the late-duplicate stream before the worker drains its
+prefetched/trailing data skips the worker-side finalisation: the subsequent
+close runs through `Ngtcp2SocketWrapper.doClose()` →
+`onPollThreadVoid(closeStreamByHandler)` and performs ngtcp2 stream
+shutdown(s) and tombstone bookkeeping on the poll thread that the previous
+drain/EOF path avoided. Poller cost rises from about 11.7 to 13.9 us/req
+while JVM CPU per request stays flat or lower, which is consistent with the
+cleanup moving from the worker to the poll thread. This is the same
+late-duplicate/tombstone interaction documented for earlier ngtcp2
+regressions in Sections 11 and 20.
+
+OpenSSL and quiche are not measurably affected by the same commit: their close
+paths do not perform the same ngtcp2 shutdown work, and both measured at or
+above their report levels.
+
+No source change was made for this pre-existing regression in this quick
+check. A proposed mitigation is to detect the late duplicate in
+`Ngtcp2Endpoint.processAcceptedBidi()` and drain/close the stream directly on
+the poll thread before creating a wrapper and dispatching it, or to drain the
+prefetched buffer (skipping only frame parsing) before the early close, so
+the worker-side finalisation and its lower poller cost are preserved.
+
+Raw shards are `/home/opencode/h3bench/out.cur-*`, `out.par-*`,
+`out.59e1-*`, `out.0ac0-*`, `out.62a2-*`, `out.ca58-*`, `out.beb2-*`,
+`out.82f7-*`, `out.8090-*`, `out.7d52-*` and `out.ab-*`. The benchmark base's
+original jars and connector configuration were restored afterwards.
+
+### 28.2 Proposed mitigation attempt (2026-12-09)
+
+The proposed endpoint-side mitigation was tried: detect the late duplicate in
+`Ngtcp2Endpoint.processAcceptedBidi()` and discard/close the stream on the poll
+thread before creating a socket wrapper and dispatching a handler. Measured
+with the same `8x25` case, benchmark base and host window, alternating with a
+`8090f75c7e` control (only the coyote/ffm jars swapped):
+
+| variant | rps | us/req |
+|---|---:|---:|
+| control `8090f75c7e` | 82,325.8 / 82,159.2 / 81,764.2 | 11.9-12.1 |
+| pre-mitigation current `be97768e03` (ffm only, 8090 coyote) | 81,813.6 / 79,144.5 | 12.1-12.5 |
+| mitigation: discard on poll thread, no wrapper/dispatch | 69,697.7 | 13.9 |
+| mitigation variant: prefetch+drain, discard, remove, no dispatch | 67,456.3 / 66,441.3 | 14.6-14.7 |
+| mitigation variant: early return only | 64,484.3 / 66,131.1 | 15.1-14.7 |
+| processor helper variant (check moved to a helper method) | 71,668.2 / 67,766.3 | 13.7-14.5 |
+
+The endpoint fast path did not recover throughput, and the other early-close
+variants were equally slow. Instrumentation showed why: with this pipelined
+sequential-request workload the transport produces a terminal readable edge
+for essentially **every** completed request (about 460,000 late-duplicate
+markers for about 468,000 completed requests in a 5 s run). The late-duplicate
+edge therefore carries per-request work, and the previous worker-side
+drain/close of that edge is load-bearing: the normal path runs the frame loop
+to EOF and performs the after-response drain (returning connection-level
+flow-control credit) before closing. Every variant that closes the late
+duplicate *before* that drain loses the finalization: poller cost rises to
+13.9-15.1 us/req even though less Java work is performed (JVM CPU per request
+falls), while variants that keep the worker-side finalization measure
+11.9-12.5 us/req. Removing the `7d52a27d72` hunk entirely restores the
+`8090f75c7e` level, which confirms the early close is the trigger, but that
+reopens the trailing-complete-frame correctness issue the hunk was added to
+fix, so it is not a valid fix on its own.
+
+A correct follow-up needs to keep the per-request drain/finalization while
+skipping only the frame *parsing*: for example, extend the frame loop's
+EOF/drain branch to close a late-duplicate stream at the top of the loop
+after the existing after-response scan has run, or reproduce that scan's
+flow-control accounting in the early-close path. The experimental endpoint
+changes were reverted; the tree is back at `be97768e03` and the benchmark base
+was restored. No mitigation was retained.
+
+### 28.3 Implemented late-duplicate drain (2026-12-09)
+
+The correct-direction refactor described in Section 28.2 was implemented in
+`d323a6137d`: `Http3Processor.readFrame()` now detects a pre-headers late
+duplicate and drains the terminal stream state through the normal socket read
+path, discarding the bytes without parsing frames (64 KiB resumable cap); the
+`service()` EOF branch checks the late-duplicate marker before the
+FIN/reset/incomplete handling. The endpoint and transport are unchanged.
+
+The documented `8x25` case was measured with the jar-swap method in an
+interleaved window against the pre-regression control; host load was about
+12-15 and all runs had zero errors.
+
+| variant | runs (rps) | us/req | poller % |
+|---|---:|---:|---:|
+| fixed tree (drain) | 82,629.0 / 80,835.7 | 11.9 / 12.2 | 98.58 / 98.83 |
+| control `8090f75c7e` | 82,613.4 / 81,645.7 | 12.0 / 12.1 | 98.75 / 98.75 |
+
+The fixed tree is within the run-to-run spread of the control (means about
+81.7k versus 82.1k rps; overlapping ranges) and recovers the ~15 % lost by
+`7d52a27d72` while keeping its trailing-frame correctness intent. The full
+HTTP/3 suites pass on all three endpoints (666/0/0 each), including the
+existing late-reset, second-HEADERS-after-response and after-response-scan
+tests.

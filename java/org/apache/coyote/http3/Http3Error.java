@@ -30,7 +30,18 @@ package org.apache.coyote.http3;
  * <li>0x0100-0x0110: defined in RFC 9114 Section 8.1</li>
  * <li>0x0200-0x0202: defined in RFC 9204 Section 6, registered in
  *     RFC 9204 Section 8.3 (QPACK)</li>
+ * <li>0x33: H3_DATAGRAM_ERROR, defined in RFC 9297 and registered in the
+ *     HTTP/3 error-code registry; not mirrored here because the datagram
+ *     extension is not implemented</li>
  * </ul>
+ */
+/*
+ * Full RFC 9114 / RFC 9204 error-code registry mirror (the RFC 9297
+ * H3_DATAGRAM_ERROR code is deliberately omitted because the datagram
+ * extension is not implemented). H3_GENERAL_PROTOCOL_ERROR,
+ * H3_CONNECT_ERROR and H3_VERSION_FALLBACK are currently not emitted by this
+ * implementation but are retained for registry completeness (H3_CONNECT_ERROR
+ * would apply to extended-CONNECT tunnel failures, which are not signalled).
  */
 public enum Http3Error {
     // @formatter:off

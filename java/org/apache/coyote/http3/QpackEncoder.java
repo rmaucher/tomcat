@@ -33,7 +33,12 @@ import org.apache.tomcat.util.res.StringManager;
  * Note: this server's encoder never inserts into a dynamic table. It emits
  * only static table references (RFC 9204 Appendix A) and literal
  * representations, so no encoder instructions are ever sent and every header
- * block is decodable with an empty dynamic table (RFC 9204 Section 4.4).
+ * block is decodable with an empty dynamic table (RFC 9204 Section 2.1:
+ * references to the static table and literal representations require no
+ * dynamic state; a field section without dynamic references encodes its
+ * Required Insert Count as 0 per Section 2.1.2 (the RIC wire transform is
+ * defined in Section 4.5.1.1); the dynamic-table reference
+ * forms are not used, see Section 4.5).
  * The dynamic-table forms of the {@code isStatic} parameter of
  * {@link #encodeIndexed} and {@link #encodeNameRefLiteral} are therefore
  * unreachable with the current encoding policy: they are deliberate
@@ -125,7 +130,11 @@ public class QpackEncoder {
      * two-argument overload, which forces lower case. The streaming/resume
      * contract is the same as for {@link #encode(MimeHeaders, ByteBuffer)}:
      * resume with the same headers instance and a target that retains the
-     * bytes written before the underflow.
+     * bytes written before the underflow. The {@code forceLowerCase} value
+     * must not change between the initial call and any resume of the same
+     * encoding; otherwise fields encoded before the underflow would keep their
+     * old casing while later fields use the new one, possibly emitting
+     * mixed-case field names in one section (RFC 9114 Section 4.2).
      *
      * @param headers The response headers to encode
      * @param target The output buffer
@@ -152,7 +161,8 @@ public class QpackEncoder {
                 log.trace(sb.toString());
             }
         } else if (headers != currentHeaders) {
-            throw new IllegalStateException();
+            throw new IllegalStateException(
+                    sm.getString("qpackEncoder.encodingInProgress"));
         }
 
         // Write QPACK header block prefix (RFC 9204 Section 4.5.1) before field representations.
@@ -252,16 +262,17 @@ public class QpackEncoder {
                     byte[] valueBytes = toValueBytes(value);
 
                     StaticTableMatch match = lookupStaticTable(name, value);
-                    // Worst case per header: 2 byte field prefix + iRP
-                    // continuation bytes for the name index/name length/value
-                    // length. 22 bytes of slack covers the widest current
-                    // representation (a literal name plus an int-range value
-                    // length: 1 representation byte, up to 2 index bytes and
-                    // up to 10 length continuation bytes). Use long so two
-                    // near-Integer.MAX_VALUE strings cannot overflow the sum
-                    // into a negative value and bypass the capacity check.
-                    // Revisit the slack if a representation with a larger
-                    // fixed overhead is added.
+                    // Worst case per header: a literal name (1
+                    // representation byte + name-length iRP of up to 10 bytes
+                    // + name) plus a literal value (1 string byte +
+                    // value-length iRP of up to 10 bytes + value) = 22 + name
+                    // + value. Lengths are int-bounded, so each length
+                    // encoding actually costs at most 6 bytes and the true
+                    // worst case is 14 + name + value; 22 is a conservative
+                    // bound. Use long so two near-Integer.MAX_VALUE strings
+                    // cannot overflow the sum into a negative value and
+                    // bypass the capacity check. Revisit the slack if a
+                    // representation with a larger fixed overhead is added.
                     long required = 22L + nameBytes.length + valueBytes.length;
 
                     if (target.remaining() < required) {
@@ -344,7 +355,7 @@ public class QpackEncoder {
      */
     private void encodeNameRefLiteral(ByteBuffer target, int index, boolean isStatic, byte[] valueBytes) {
         // Per RFC 9204 Section 4.5.4: 01 N T iRP(m=4) Name Index
-        int nBit = 1; // never indexed - encoder instructions may not reach client in time
+        int nBit = 1; // N=1 (never indexed): intermediaries must not index this field; conservative, the encoder has no dynamic table
         Qpack.encodeIrp(target, 0x40 | (nBit << 5) | (isStatic ? 0x10 : 0x00), 4, index);
         encodeString(target, valueBytes);
     }
@@ -363,7 +374,7 @@ public class QpackEncoder {
     private void encodeNameValueLiteral(ByteBuffer target, byte[] nameBytes, byte[] valueBytes) {
         // Per RFC 9204 Section 4.5.6: 001 N H NameLen(3+) + Name + Value
         // The name is a 4-bit prefix string literal: H bit + 3-bit prefix length.
-        int nBit = 1; // never indexed - encoder instructions may not reach client in time
+        int nBit = 1; // N=1 (never indexed): intermediaries must not index this field; conservative, the encoder has no dynamic table
         int hBit = 0; // not Huffman for name
         Qpack.encodeIrp(target, 0x20 | (nBit << 4) | (hBit << 3), 3, nameBytes.length);
         target.put(nameBytes);
@@ -506,7 +517,8 @@ public class QpackEncoder {
      * and values likely to vary use the literal name-reference form. The
      * sensitive-name cases (authorization/set-cookie/cookie) are defensive:
      * their static entries have empty values, so they cannot produce the
-     * non-null exact match that reaches this method.
+     * non-null exact match that reaches this method. The same applies to the
+     * date and etag static entries, which are empty-valued as well.
      *
      * @param name  The (lower-cased) field name
      * @param value The field value

@@ -25,18 +25,12 @@ import java.security.KeyStore;
 import java.security.cert.CRL;
 import java.security.cert.CRLException;
 import java.security.cert.CertPathParameters;
-import java.security.cert.CertPathValidator;
-import java.security.cert.CertStore;
-import java.security.cert.CertStoreParameters;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
-import java.security.cert.CollectionCertStoreParameters;
 import java.security.cert.PKIXBuilderParameters;
-import java.security.cert.PKIXRevocationChecker;
 import java.security.cert.X509CertSelector;
 import java.security.cert.X509Certificate;
 import java.util.Collection;
-import java.util.EnumSet;
 
 import javax.net.ssl.CertPathTrustManagerParameters;
 import javax.net.ssl.TrustManager;
@@ -66,8 +60,10 @@ import org.apache.tomcat.util.res.StringManager;
  *     settings are ignored.</li>
  * <li>{@code OPTIONAL}: a client certificate is requested. When one is
  *     presented it must verify against the configured trust material. When no
- *     trust source is configured the OpenSSL default verify paths are used;
- *     if those are not usable the bind fails.</li>
+ *     trust source is configured the OpenSSL default verify paths are loaded
+ *     best-effort; a missing or unreadable default CA store is silently
+ *     ignored and leaves an empty store, so presented client certificates are
+ *     then rejected at handshake (the endpoint still starts).</li>
  * <li>{@code OPTIONAL_NO_CA}: a client certificate is requested but not
  *     checked against the configured CAs. Invalid validity dates and other
  *     serious verification errors are still rejected. Trust and CRL settings
@@ -80,10 +76,12 @@ import org.apache.tomcat.util.res.StringManager;
  * {@code caCertificateFile}/{@code caCertificatePath} pair, or a Java
  * truststore / custom {@link X509TrustManager}. The native source uses one
  * {@code X509_STORE} per host, optionally loaded with CRLs and CRL-check
- * flags. A Java truststore uses a PKIX trust manager whose parameters carry the
- * configured CRL and a CRL-only revocation checker ({@code PREFER_CRLS} plus
- * {@code NO_FALLBACK}); a custom trust manager replaces PKIX and its CRL
- * parameters, so CRL configuration is rejected for that path. OCSP is never
+ * flags. A Java truststore uses a PKIX trust manager with revocation checking
+ * disabled in its parameters; the configured CRL is enforced locally by a
+ * wrapper ({@code LocalCrlTrustManager}) after the chain has been validated
+ * (never against the client certificate's CRL distribution points); a custom
+ * trust manager owns the whole trust decision, so CRL configuration is
+ * rejected for that path. OCSP is never
  * used, and {@code OPTIONAL_NO_CA} ignores trust and CRL settings because it
  * has no verified issuer chain. CRLs are fail-closed: a configured CRL must
  * load, and a missing or expired CRL fails the handshake.
@@ -92,8 +90,13 @@ import org.apache.tomcat.util.res.StringManager;
  * client-certificate verify callback running on the QUIC poll thread. Its
  * {@code checkClientTrusted()} implementation must be fast and must not perform
  * blocking I/O; a blocking manager stalls every connection on the endpoint for
- * the duration of the handshake. The built-in Java PKIX trust manager used for
- * a configured truststore is local and does not make network requests.
+ * the duration of the handshake. OpenSSL invokes the per-SSL verify callback
+ * several times per {@code X509_verify_cert()} (chain-build rescue, per-depth
+ * success signals and validity-time notifications), so
+ * {@code checkClientTrusted()} may be called more than once per handshake on a
+ * chain that is accepted: implementations should be idempotent and cheap. The
+ * built-in Java PKIX trust manager used for a configured truststore is local
+ * and does not make network requests.
  * <p>
  * Native resources ({@link #verifyStore}, {@link #clientCaNames}) are owned by
  * this object and released by {@link #free()}. Existing SSL objects take their
@@ -151,7 +154,9 @@ public final class QuicClientAuthConfig {
 
     /**
      * Whether the native store or Java trust manager was built from the
-     * OpenSSL-native CA file/path source.
+     * OpenSSL-native CA file/path source. Diagnostic-only: the transport does
+     * not read this field (the trust source is derivable from
+     * {@link #verifyStore} and the CA attributes).
      */
     public final boolean nativeTrust;
 
@@ -161,7 +166,11 @@ public final class QuicClientAuthConfig {
     /** Whether the {@code OPTIONAL_NO_CA} callback controls verification. */
     public final boolean optionalNoCa;
 
-    /** Whether the native store has CRL checking enabled. */
+    /**
+     * Whether the native store has CRL checking enabled. Diagnostic-only: the
+     * transport does not read this field (it is derivable from
+     * {@link #certificateRevocationListFile}/{@link #certificateRevocationListPath}).
+     */
     public final boolean crlCheckEnabled;
 
     /**
@@ -258,6 +267,13 @@ public final class QuicClientAuthConfig {
         boolean nativeTrust = caFile != null || caPath != null;
         boolean javaTrust = trustManagerClassName != null ||
                 truststoreFile != null;
+        if (!javaTrust) {
+            // SSLHostConfig.setTrustStore(KeyStore) configures a Java trust
+            // source without setting truststoreFile or a custom manager.
+            // Compute it before the mode early returns so the ignored-material
+            // warnings cover in-memory stores uniformly.
+            javaTrust = hasInMemoryTrustStore(hostConfig);
+        }
 
         if (verification == SSLHostConfig.CertificateVerification.NONE) {
             if (nativeTrust || javaTrust || crlFile != null || crlPath != null ||
@@ -296,18 +312,14 @@ public final class QuicClientAuthConfig {
         }
 
         // OPTIONAL and REQUIRED: a verifiable trust source is needed.
-        if (!javaTrust) {
-            // SSLHostConfig.setTrustStore(KeyStore) configures a Java trust
-            // source without setting truststoreFile or a custom manager.
-            javaTrust = hasInMemoryTrustStore(hostConfig);
-        }
         if (nativeTrust && javaTrust) {
             throw new IllegalStateException(sm.getString(
                     "quicClientAuth.ambiguousTrustSource", hostName));
         }
         if (javaTrust && crlPath != null) {
-            // The hash directory is an OpenSSL-native CRL lookup; Java PKIX
-            // consumes the configured CRL file through its CertStore instead.
+            // The hash directory is an OpenSSL-native CRL lookup; the Java
+            // trust path reads the configured CRL file and enforces it in
+            // LocalCrlTrustManager instead.
             throw new IllegalStateException(sm.getString(
                     "quicClientAuth.crlPathWithJavaTrust", hostName));
         }
@@ -341,10 +353,8 @@ public final class QuicClientAuthConfig {
                         localArena);
             } else if (javaTrust) {
                 trustManager = createJavaTrustManager(hostName, hostConfig,
-                        truststoreFile, hostConfig.getTruststoreType(),
-                        hostConfig.getTruststoreProvider(),
-                        hostConfig.getTruststorePassword(),
-                        hostConfig.getTruststoreAlgorithm(),
+                        truststoreFile,
+                        trimToNull(hostConfig.getTruststoreAlgorithm()),
                         trustManagerClassName, crlFile, revocationEnabled, depth);
                 clientCaNames = loadJavaClientCaNames(hostName, trustManager,
                         localArena);
@@ -364,8 +374,11 @@ public final class QuicClientAuthConfig {
             freeQuietly(store, clientCaNames);
             throw e;
         } catch (Throwable t) {
-            ExceptionUtils.handleThrowable(t);
+            // Release the native trust material before handleThrowable(): the
+            // latter rethrows VirtualMachineErrors, which would skip the
+            // cleanup below and leak the X509_STORE and CA-name stack.
             freeQuietly(store, clientCaNames);
+            ExceptionUtils.handleThrowable(t);
             throw new IllegalStateException(sm.getString(
                     "quicClientAuth.buildError", hostName), t);
         }
@@ -438,8 +451,11 @@ public final class QuicClientAuthConfig {
             }
             return store;
         } catch (Throwable t) {
-            ExceptionUtils.handleThrowable(t);
+            // Free the native store before handleThrowable(): the latter
+            // rethrows VirtualMachineErrors, which would skip the free and
+            // leak the X509_STORE.
             QuicBindings.X509_STORE_free(store);
+            ExceptionUtils.handleThrowable(t);
             throw t;
         }
     }
@@ -521,8 +537,7 @@ public final class QuicClientAuthConfig {
 
 
     private static X509TrustManager createJavaTrustManager(String hostName,
-            SSLHostConfig hostConfig, String truststoreFile, String truststoreType,
-            String truststoreProvider, String truststorePassword,
+            SSLHostConfig hostConfig, String truststoreFile,
             String truststoreAlgorithm, String trustManagerClassName,
             String crlFile, boolean revocationEnabled, int depth) throws Exception {
         if (trustManagerClassName != null) {
@@ -540,6 +555,14 @@ public final class QuicClientAuthConfig {
             // leaving operators to infer this from the callback code.
             log.warn(sm.getString("quicClientAuth.customTrustManagerInline",
                     hostName, trustManagerClassName));
+            if (hostConfig.isCertificateVerificationDepthConfigured()) {
+                // The custom manager owns the whole trust decision, so the
+                // depth applied at QuicCertificateManager has no effect. Warn
+                // like the sibling non-PKIX path instead of silently
+                // ignoring an explicitly configured security setting.
+                log.warn(sm.getString("quicClientAuth.depthIgnored",
+                        hostName, trustManagerClassName));
+            }
             return (X509TrustManager) clazz.getConstructor().newInstance();
         }
 
@@ -551,56 +574,163 @@ public final class QuicClientAuthConfig {
         }
         String algorithm = truststoreAlgorithm == null ? "PKIX" :
                 truststoreAlgorithm;
+        // Reject a CRL with a non-PKIX trust-manager algorithm before parsing
+        // the CRL file, so an unreadable CRL cannot mask the specific
+        // crlWithNonPkixTrustManager diagnostic.
+        if (!"PKIX".equalsIgnoreCase(algorithm) && crlFile != null) {
+            throw new IllegalStateException(sm.getString(
+                    "quicClientAuth.crlWithNonPkixTrustManager", hostName,
+                    algorithm));
+        }
         TrustManagerFactory tmf = TrustManagerFactory.getInstance(algorithm);
+        Collection<? extends CRL> crls = null;
+        if (crlFile != null) {
+            crls = getCRLs(crlFile);
+        }
         if ("PKIX".equalsIgnoreCase(algorithm)) {
             PKIXBuilderParameters params = new PKIXBuilderParameters(trustStore,
                     new X509CertSelector());
             params.setMaxPathLength(depth);
-            if (crlFile != null) {
-                Collection<? extends CRL> crls = getCRLs(crlFile);
-                CertStoreParameters csp =
-                        new CollectionCertStoreParameters(crls);
-                params.addCertStore(CertStore.getInstance("Collection", csp));
-            }
-            if (crlFile != null || revocationEnabled) {
-                // CRL-only revocation: prefer CRLs and never fall back to
-                // OCSP (QUIC must not make an OCSP HTTP request). A missing
-                // or expired CRL therefore fails the handshake.
-                PKIXRevocationChecker checker = (PKIXRevocationChecker)
-                        CertPathValidator.getInstance("PKIX")
-                                .getRevocationChecker();
-                checker.setOptions(EnumSet.of(
-                        PKIXRevocationChecker.Option.PREFER_CRLS,
-                        PKIXRevocationChecker.Option.NO_FALLBACK));
-                params.addCertPathChecker(checker);
-                params.setRevocationEnabled(true);
-            } else {
-                // PKIXBuilderParameters enables revocation checking by
-                // default; a plain truststore path must not try to fetch
-                // OCSP/CRL status during the QUIC handshake.
-                params.setRevocationEnabled(false);
-            }
+            // Do not add the CRLs to the PKIX parameters: revocation is
+            // evaluated locally after the chain has been validated (see
+            // LocalCrlTrustManager), the JDK's non-legacy PKIX revocation
+            // checker fetches CRLs from the client certificate's CRL
+            // distribution points with synchronous HTTP(S) requests on the
+            // QUIC poll thread, and a plain truststore path must not try to
+            // fetch OCSP/CRL status during the handshake either. With
+            // setRevocationEnabled(false) a CertStore added here would be
+            // inert anyway.
+            params.setRevocationEnabled(false);
             CertPathParameters certPathParameters = params;
             tmf.init(new CertPathTrustManagerParameters(certPathParameters));
         } else {
             tmf.init(trustStore);
-            if (crlFile != null) {
-                throw new IllegalStateException(sm.getString(
-                        "quicClientAuth.crlWithNonPkixTrustManager", hostName,
-                        algorithm));
-            }
             if (hostConfig.isCertificateVerificationDepthConfigured()) {
                 log.warn(sm.getString("quicClientAuth.depthIgnored", hostName,
                         algorithm));
             }
         }
+        X509TrustManager trustManager = null;
         for (TrustManager manager : tmf.getTrustManagers()) {
             if (manager instanceof X509TrustManager x509TrustManager) {
-                return x509TrustManager;
+                trustManager = x509TrustManager;
+                break;
             }
         }
-        throw new IllegalStateException(sm.getString(
-                "quicClientAuth.trustManagerMissing", hostName));
+        if (trustManager == null) {
+            throw new IllegalStateException(sm.getString(
+                    "quicClientAuth.trustManagerMissing", hostName));
+        }
+        if (crlFile != null || revocationEnabled) {
+            return new LocalCrlTrustManager(trustManager,
+                    crls == null ? java.util.Collections.emptyList() : crls);
+        }
+        return trustManager;
+    }
+
+
+    /**
+     * Wraps the configured JSSE trust manager and evaluates revocation only
+     * against the configured local CRL file. The JDK's non-legacy PKIX
+     * revocation checker downloads CRLs from the CRL distribution points of
+     * the presented client certificate (synchronous HTTP(S) requests on the
+     * QUIC poll thread); this wrapper keeps the handshake network-free and
+     * fail-closed, matching the configured-CRL-only semantics documented on
+     * the class.
+     * <p>
+     * The CRL file is trusted administrator configuration, so the check
+     * matches issuer names and serial numbers without re-verifying each CRL's
+     * signature. A certificate is accepted only when a currently valid CRL
+     * from the configured file covers its issuer; missing or expired coverage
+     * fails the handshake.
+     */
+    private static final class LocalCrlTrustManager implements X509TrustManager {
+
+        private final X509TrustManager delegate;
+        private final Collection<? extends CRL> crls;
+
+        LocalCrlTrustManager(X509TrustManager delegate,
+                Collection<? extends CRL> crls) {
+            this.delegate = delegate;
+            this.crls = crls;
+        }
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain, String authType)
+                throws CertificateException {
+            delegate.checkClientTrusted(chain, authType);
+            checkRevocation(chain);
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain, String authType)
+                throws CertificateException {
+            delegate.checkServerTrusted(chain, authType);
+            checkRevocation(chain);
+        }
+
+        @Override
+        public X509Certificate[] getAcceptedIssuers() {
+            return delegate.getAcceptedIssuers();
+        }
+
+        private void checkRevocation(X509Certificate[] chain)
+                throws CertificateException {
+            java.util.Date now = new java.util.Date();
+            for (X509Certificate cert : chain) {
+                if (cert.getSubjectX500Principal().equals(
+                        cert.getIssuerX500Principal())) {
+                    // A self-signed certificate is not issued by a CRL
+                    // authority in the configured file (the trust anchor is
+                    // not normally part of the chain).
+                    continue;
+                }
+                boolean covered = false;
+                boolean revoked = false;
+                for (CRL crl : crls) {
+                    if (!(crl instanceof java.security.cert.X509CRL x509Crl)) {
+                        continue;
+                    }
+                    if (!x509Crl.getIssuerX500Principal().equals(
+                            cert.getIssuerX500Principal())) {
+                        continue;
+                    }
+                    java.util.Date thisUpdate = x509Crl.getThisUpdate();
+                    if (thisUpdate != null && thisUpdate.after(now)) {
+                        continue;
+                    }
+                    java.util.Date nextUpdate = x509Crl.getNextUpdate();
+                    if (nextUpdate != null && nextUpdate.before(now)) {
+                        continue;
+                    }
+                    covered = true;
+                    java.util.Set<? extends java.security.cert.X509CRLEntry>
+                            entries = x509Crl.getRevokedCertificates();
+                    if (entries != null) {
+                        for (java.security.cert.X509CRLEntry entry : entries) {
+                            if (entry.getSerialNumber().equals(
+                                    cert.getSerialNumber())) {
+                                revoked = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (revoked) {
+                        break;
+                    }
+                }
+                if (revoked) {
+                    throw new CertificateException(sm.getString(
+                            "quicClientAuth.certificateRevoked",
+                            cert.getSubjectX500Principal()));
+                }
+                if (!covered) {
+                    throw new CertificateException(sm.getString(
+                            "quicClientAuth.crlNotCovered",
+                            cert.getSubjectX500Principal()));
+                }
+            }
+        }
     }
 
 
@@ -690,41 +820,55 @@ public final class QuicClientAuthConfig {
             return;
         }
         freed = true;
+        Throwable fatal = null;
         if (!clientCaNames.equals(MemorySegment.NULL)) {
             try {
                 freeClientCaNames(clientCaNames);
             } catch (Throwable t) {
-                ExceptionUtils.handleThrowable(t);
-                log.warn(sm.getString("quicClientAuth.freeError"), t);
+                fatal = t;
             }
         }
         if (!verifyStore.equals(MemorySegment.NULL)) {
             try {
                 QuicBindings.X509_STORE_free(verifyStore);
             } catch (Throwable t) {
-                ExceptionUtils.handleThrowable(t);
-                log.warn(sm.getString("quicClientAuth.freeError"), t);
+                if (fatal == null) {
+                    fatal = t;
+                } else {
+                    fatal.addSuppressed(t);
+                }
             }
+        }
+        if (fatal != null) {
+            log.warn(sm.getString("quicClientAuth.freeError"), fatal);
+            ExceptionUtils.handleThrowable(fatal);
         }
     }
 
 
     private static void freeQuietly(MemorySegment store, MemorySegment names) {
+        Throwable fatal = null;
         if (!names.equals(MemorySegment.NULL)) {
             try {
                 freeClientCaNames(names);
             } catch (Throwable t) {
-                ExceptionUtils.handleThrowable(t);
-                log.warn(sm.getString("quicClientAuth.freeError"), t);
+                fatal = t;
             }
         }
         if (!store.equals(MemorySegment.NULL)) {
             try {
                 QuicBindings.X509_STORE_free(store);
             } catch (Throwable t) {
-                ExceptionUtils.handleThrowable(t);
-                log.warn(sm.getString("quicClientAuth.freeError"), t);
+                if (fatal == null) {
+                    fatal = t;
+                } else {
+                    fatal.addSuppressed(t);
+                }
             }
+        }
+        if (fatal != null) {
+            log.warn(sm.getString("quicClientAuth.freeError"), fatal);
+            ExceptionUtils.handleThrowable(fatal);
         }
     }
 

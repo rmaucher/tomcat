@@ -54,7 +54,15 @@ public interface QuicProtocol {
      * parameter is configurable, so the configured value is what the peer
      * observes; quiche's own default is zero, which allows no bidirectional
      * streams at all, so on that transport the "transport default" resolves
-     * to the smallest HTTP/3-usable value (one stream).
+     * to the smallest HTTP/3-usable value (one stream). With the ngtcp2
+     * implementation the parameter is likewise configurable (through the
+     * accept-time custom callback) and ngtcp2's own default is zero
+     * bidirectional streams, so the same one-stream floor applies as with
+     * quiche. With ngtcp2 the value is only raised for new connections: the
+     * advertised limit is the maximum of the bind-time value and the current
+     * configuration, so a runtime decrease is enforced by the endpoint
+     * (streams past the limit are rejected with its stream-reject error) but
+     * is not re-advertised to the peer.
      *
      * @return The configured maximum number of concurrent streams.
      *         Implementations may interpret {@code 0} or less as "use the
@@ -104,7 +112,19 @@ public interface QuicProtocol {
      * <p>
      * ALPN identifiers are wire byte strings (RFC 7301). Implementations must
      * return ASCII-only identifiers, one byte per character, no longer than
-     * 255 bytes; non-ASCII or overlong identifiers are not supported.
+     * 255 bytes. quiche rejects a non-conforming identifier when the native
+     * configuration is built, so the connector fails to start. OpenSSL (and
+     * ngtcp2, which shares the OpenSSL certificate manager) validates per
+     * handshake in the ALPN select callback: a non-conforming identifier is
+     * skipped with a warning and the handshake is rejected only if no
+     * remaining identifier matches. Return only contract-conforming
+     * identifiers.
+     * <p>
+     * This method may be called on the per-connection/stream hot path (the
+     * endpoint's ALPN gate runs on every poll event and every handshake), so
+     * implementations should return a shared immutable array rather than
+     * allocating a fresh one per call. Callers must not modify the returned
+     * array; it is owned by the implementor.
      *
      * @return The accepted ALPN protocol identifiers, in preference order
      */
@@ -129,8 +149,15 @@ public interface QuicProtocol {
         if (negotiated == null) {
             return false;
         }
-        for (String identifier : getAlpnIdentifiers()) {
-            if (identifier.equals(negotiated)) {
+        // Defensive: a future implementor must not be able to turn a missing
+        // or partially initialised identifier list into an NPE on the accept
+        // path.
+        String[] identifiers = getAlpnIdentifiers();
+        if (identifiers == null) {
+            return false;
+        }
+        for (String identifier : identifiers) {
+            if (identifier != null && identifier.equals(negotiated)) {
                 return true;
             }
         }
@@ -150,7 +177,7 @@ public interface QuicProtocol {
 
     /**
      * Returns the application protocol error code the transport carries in
-     * the {@code CONNECTION_CLOSE} (RFC 9000 Section 5.4.6) when it must
+     * the {@code CONNECTION_CLOSE} (RFC 9000 Section 19.19) when it must
      * reject a connection on its own initiative, most commonly because the
      * server is at its connection capacity (for HTTP/3:
      * {@code H3_EXCESSIVE_LOAD}, RFC 9114 Section 8.1).
@@ -177,7 +204,7 @@ public interface QuicProtocol {
 
     /**
      * Returns the application protocol error code the transport carries in
-     * the {@code CONNECTION_CLOSE} (RFC 9000 Section 5.4.6) it sends to live
+     * the {@code CONNECTION_CLOSE} (RFC 9000 Section 19.19) it sends to live
      * connections when the endpoint shuts down normally, so the peer learns
      * about the shutdown immediately instead of waiting for the QUIC idle
      * timeout (for HTTP/3: {@code H3_NO_ERROR}, RFC 9114 Sections 5.2 and 8,

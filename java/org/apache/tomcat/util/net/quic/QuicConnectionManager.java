@@ -33,6 +33,13 @@ public interface QuicConnectionManager {
 
     /**
      * Called when a new QUIC connection is established.
+     * <p>
+     * Called exactly once per connection (paired with
+     * {@link #connectionClose(QuicConnection)}) and before any stream or data
+     * for the connection is dispatched. The transports invoke it on their
+     * poll thread during connection bootstrap; implementations must only
+     * touch protocol state here (the native connection is usable, but stream
+     * dispatch has not started).
      *
      * @param connection The QUIC connection wrapper
      */
@@ -41,6 +48,14 @@ public interface QuicConnectionManager {
 
     /**
      * Called when a QUIC connection is closed.
+     * <p>
+     * Called exactly once per connection (paired with
+     * {@link #connectionOpen(QuicConnection)}) when the connection is torn
+     * down, possibly after the native connection is no longer usable and from
+     * the thread performing the teardown (poll thread or stop thread). The
+     * Cleaner-based native-release paths never invoke this hook.
+     * Implementations must only release protocol state here
+     * and must not touch the native QUIC connection.
      *
      * @param connection The QUIC connection wrapper
      */
@@ -68,10 +83,13 @@ public interface QuicConnectionManager {
      * re-assembled with the bytes read on the next call. This applies equally
      * on a normal return and when an exception is thrown.
      * <p>
-     * Threading contract: the endpoint invokes this inline on its poll thread
-     * (both the OpenSSL and the quiche transports do - the measured cost of
+     * Threading contract: all three transports - OpenSSL, ngtcp2 and quiche -
+     * invoke this inline on their poll thread (the measured cost of
      * protocol-only parsing is too small to justify dedicating a separate
-     * thread). The implementation must not assume it runs off the poll
+     * thread). The ngtcp2 and quiche shutdown drains re-invoke it on the stop
+     * thread after the poll thread has been joined; the OpenSSL shutdown drain
+     * instead runs the queued protocol-data flush there. The implementation
+     * must not assume it runs off the poll
      * thread, and MUST NOT touch the native QUIC connection or
      * the poll set - it may only manipulate protocol state and the
      * protocol-specific decoder/encoder (whose own monitor serialises them
@@ -97,9 +115,11 @@ public interface QuicConnectionManager {
     /**
      * Returns whether a client-initiated unidirectional stream has been
      * identified as an unknown type whose payload is being read and discarded
-     * (RFC 9114 Section 9). The endpoint uses this to keep such a stream on a
-     * small read buffer: its data is not retained, so the full re-assembly
-     * window is not needed.
+     * (RFC 9114 Section 9). The OpenSSL endpoint uses this to keep such a
+     * stream on a small read buffer: its data is not retained, so the full
+     * re-assembly window is not needed. Other transports may ignore the hook
+     * and allocate their normal read buffer (the default {@code false} keeps
+     * the buffer-growth path fully functional).
      *
      * @param connection The QUIC connection
      * @param streamId   The client unidirectional stream identifier
@@ -153,7 +173,9 @@ public interface QuicConnectionManager {
      *
      * @param connection The QUIC connection for which the state is required
      *
-     * @return The connection state for the given connection
+     * @return The connection state for the given connection, or {@code null}
+     *         if none has been registered (before {@link #connectionOpen} or
+     *         after {@link #connectionClose})
      */
     ConnectionState getState(QuicConnection connection);
 
@@ -200,6 +222,14 @@ public interface QuicConnectionManager {
      * server-initiated unidirectional stream with the given index (for
      * HTTP/3: index 0 is the control stream type plus the SETTINGS frame,
      * index 1/2 the QPACK encoder/decoder stream type bytes).
+     * <p>
+     * The returned buffer is in <em>read mode</em>: the bytes to write are
+     * {@code [position, limit)}. The endpoint consumes them with relative
+     * {@code get} operations and must not modify the buffer otherwise (the
+     * protocol may return the same instance for a retried write). The
+     * endpoint may write the bytes in several calls; it must not assume the
+     * buffer is retained after {@link #serverUniStreamCreated} reports the
+     * stream.
      *
      * @param index The server unidirectional stream index as returned by
      *              {@link #nextServerUniStream(QuicConnection)}
@@ -216,6 +246,13 @@ public interface QuicConnectionManager {
      * protocol to store the stream handle it needs for later writes (for
      * HTTP/3: the QPACK decoder stream handle used to emit decoder
      * instructions).
+     * <p>
+     * The ordering relative to the delivery of
+     * {@link #getServerUniStreamInitData(int)} is backend-specific (the
+     * OpenSSL transport reports the stream before the queued init-data write
+     * is flushed, quiche after it, ngtcp2 as documented by its caller), so
+     * implementations must not assume the init data has already been written
+     * when this is called.
      *
      * @param connection The QUIC connection
      * @param index      The server unidirectional stream index
@@ -259,6 +296,14 @@ public interface QuicConnectionManager {
      * connection (RFC 9114 Section 5.2: a receiver treats a greater
      * identifier as a connection error of type H3_ID_ERROR), so it is
      * clamped to the identifier recorded in the connection state.
+     * <p>
+     * Recording the identifier is a side effect of calling this method: the
+     * recorded value is provisional until the endpoint actually writes the
+     * frame. If the write cannot be completed (or the frame is discarded
+     * before it reaches the wire), the caller must roll the recorded
+     * identifier back to its previous value (or fail the connection),
+     * otherwise a later, smaller GOAWAY identifier would be incorrectly
+     * clamped against a frame the peer never saw.
      *
      * @param state                 The connection state, used to record
      *                              and enforce monotonicity of the
@@ -277,7 +322,9 @@ public interface QuicConnectionManager {
      * Emits any protocol data that has been queued for the connection and
      * is waiting to reach the peer on a server-initiated stream (for
      * HTTP/3: the pending QPACK decoder instructions). Intended to be
-     * called periodically from the QUIC poll thread.
+     * called periodically from the QUIC poll thread. The endpoint shutdown
+     * drain may also invoke it on the stop thread after the poll loop has
+     * stopped.
      *
      * @param connection The QUIC connection
      */
@@ -313,6 +360,11 @@ public interface QuicConnectionManager {
      * already reference dynamic table entries for the section the rejected
      * stream carried).
      *
+     * Note that the implementation may fail the connection inline as a side
+     * effect (for HTTP/3, an abandoned-stream record that exceeds the QPACK
+     * blocked-stream allowance is a connection error), so callers must not
+     * assume this notification cannot fail the connection.
+     *
      * @param connection The QUIC connection
      * @param streamId   The ID of the rejected stream
      */
@@ -328,6 +380,11 @@ public interface QuicConnectionManager {
      * field sections were processed. The protocol may need to record the
      * abandonment independently of the processor that handled the stream (for
      * HTTP/3: a QPACK Stream Cancellation, RFC 9204 Section 2.2.2.2).
+     *
+     * Note that the implementation may fail the connection inline as a side
+     * effect (for HTTP/3, an abandoned-stream record that exceeds the QPACK
+     * blocked-stream allowance is a connection error), so callers must not
+     * assume this notification cannot fail the connection.
      *
      * @param connection The QUIC connection
      * @param streamId   The ID of the reset/abandoned stream
@@ -374,7 +431,10 @@ public interface QuicConnectionManager {
 
         /**
          * Checks whether a new request stream can be accepted, i.e. the
-         * concurrent stream limit has not been reached.
+         * concurrent stream limit has not been reached and the stream
+         * identifier is below the identifier of any GOAWAY already sent on
+         * this connection (the sender MUST reject requests at or above the
+         * identifier it advertised, RFC 9114 Section 5.2).
          *
          * @param streamId The stream ID of the new stream
          *
@@ -391,6 +451,13 @@ public interface QuicConnectionManager {
          * does not exceed what the QUIC transport advertises to the peer
          * ({@code initial_max_streams_bidi}), so transport and application
          * protocol enforcement cannot diverge.
+         * <p>
+         * A later call (a runtime configuration change) updates the local
+         * enforcement limit but cannot re-advertise a new transport limit to
+         * the peer for the existing connection; the advertisement and
+         * enforcement guarantees described above therefore hold for the
+         * initial call, and the value is clamped by the endpoint to the
+         * transport limit obtained at connection setup.
          *
          * @param max The maximum number of concurrent streams
          */
@@ -399,12 +466,21 @@ public interface QuicConnectionManager {
 
         /**
          * Records that a new bidirectional stream was accepted.
+         * <p>
+         * Each accepted stream must be counted exactly once, and the matching
+         * {@link #decrementActiveStreams()} must be called exactly once when
+         * that stream is closed or abandoned; no other path may adjust the
+         * counter. The counter is maintained on the transport/poll thread and
+         * read by enforcement paths on that thread.
          */
         void incrementActiveStreams();
 
 
         /**
          * Records that a bidirectional stream was closed.
+         * <p>
+         * Pairs with exactly one {@link #incrementActiveStreams()} call for
+         * the same stream; see that method's contract.
          */
         void decrementActiveStreams();
 

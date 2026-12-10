@@ -352,7 +352,7 @@ class H3ClientProtocol(QuicConnectionProtocol):
                     # STOP_SENDING asks the server to stop sending the
                     # response. The GET request stream carries no body, so
                     # there is no request data to reset.
-                    self._quic.stop_stream(h3_event.stream_id, 0x109)
+                    self._quic.stop_stream(h3_event.stream_id, 0x10c)
                     self.transmit()
                     self._complete(response)
                 if h3_event.stream_ended:
@@ -771,7 +771,7 @@ async def raw_connection(args):
         if args.reset_request is not None and request_stream_ids:
             await asyncio.sleep(args.reset_request)
             try:
-                client._quic.reset_stream(request_stream_ids[0], 0x109)
+                client._quic.reset_stream(request_stream_ids[0], 0x10c)
                 client.transmit()
             except Exception:
                 # The connection is gone; nothing left to reset.

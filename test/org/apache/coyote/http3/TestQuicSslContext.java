@@ -63,8 +63,9 @@ public class TestQuicSslContext extends Http3TestBase {
 
     /**
      * The keystore based default certificate must expose its chain through
-     * the published context and report no accepted issuers (QUIC does not
-     * request client certificates).
+     * the published context and report its accepted issuers as unavailable
+     * (client-certificate trust is applied per host by the native transport,
+     * so the reporting-only context cannot observe it).
      */
     @Test
     public void testKeystoreChainExposed() throws Exception {
@@ -100,10 +101,13 @@ public class TestQuicSslContext extends Http3TestBase {
         Assert.assertNotSame("Callers must not share the internal array",
                 chain, otherAlias);
 
-        X509Certificate[] acceptedIssuers = sslContext.getAcceptedIssuers();
-        Assert.assertNotNull("Accepted issuers must be reported (empty), "
-                + "not unavailable", acceptedIssuers);
-        Assert.assertEquals(0, acceptedIssuers.length);
+        // The reporting-only context cannot see the per-host native trust
+        // material, so it must report the accepted issuers as unavailable
+        // (null) rather than claiming they are empty: the Manager renders
+        // null as "certificate information cannot be obtained" instead of
+        // the false "no trusted certificates are configured".
+        Assert.assertNull("Accepted issuers must be reported as unavailable",
+                sslContext.getAcceptedIssuers());
     }
 
 

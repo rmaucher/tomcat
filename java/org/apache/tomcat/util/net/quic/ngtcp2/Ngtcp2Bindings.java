@@ -44,7 +44,6 @@ import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
-import org.apache.tomcat.util.net.quic.openssl.QuicBindings;
 import org.apache.tomcat.util.openssl.openssl_h;
 
 /**
@@ -54,7 +53,10 @@ import org.apache.tomcat.util.openssl.openssl_h;
  * The endpoint control flow is shared with the quiche transport. This class
  * translates the quiche-like calls used by that code into ngtcp2 operations
  * and is the only place that knows about ngtcp2's callback-driven model and
- * native struct layouts.
+ * native struct layouts. Stateless reset tokens are not implemented or
+ * advertised: the per-connection user-data key is not a stateless-reset token,
+ * and a short packet for an unknown connection ID is dropped without sending
+ * a reset.
  * <p>
  * Target ABI: ngtcp2 1.16.x, with 1.26.x accepted only when its versioned
  * slices keep the 1.16 offsets/lengths used by this binding. The layout
@@ -132,9 +134,13 @@ public final class Ngtcp2Bindings {
     private static final int QUIC_V1 = 1;
     private static final int QUIC_V2 = 0x6b3343cf;
 
-    // Packet type values used by the endpoint's demux.
-    static final int NGTCP2_PACKET_TYPE_INITIAL = 1;
-    static final int NGTCP2_PACKET_TYPE_SHORT = 5;
+    // Packet type values used by the endpoint's demux. These are facade
+    // values, not ngtcp2's ngtcp2_pkt_type enum values (whose NGTCP2_PKT_*
+    // constants have different numbers and no "SHORT" constant); they are
+    // produced only by this binding's header parser and must never be passed
+    // to ngtcp2.
+    static final int FACADE_PKT_INITIAL = 1;
+    static final int FACADE_PKT_SHORT = 5;
 
     // Native error codes (ngtcp2 1.16).
     static final int NGTCP2_ERR_STREAM_ID_BLOCKED = -206;
@@ -159,7 +165,9 @@ public final class Ngtcp2Bindings {
      * by every write path so a facade-only code and a native code cannot be
      * mixed inconsistently.
      *
-     * @param rc The result of a stream send/capacity operation
+     * @param rc The result of an {@code ngtcp2_conn_stream_send()} call.
+     *           Capacity results are classified separately by
+     *           {@link #isTerminalWriteCapacity(long)}
      *
      * @return {@code true} if the stream's write side is terminal
      */
@@ -336,6 +344,19 @@ public final class Ngtcp2Bindings {
             "SSL_set_ex_data",
             FunctionDescriptor.of(ValueLayout.JAVA_INT, openssl_h.C_POINTER,
                     ValueLayout.JAVA_INT, openssl_h.C_POINTER));
+
+    /**
+     * Local binding for {@code SSL_get_servername()}. The ngtcp2 transport
+     * must not reach the OpenSSL QUIC endpoint's {@code QuicBindings} class:
+     * touching any of its static members triggers its availability probe,
+     * which warns about missing OpenSSL 4.0-only symbols that the ngtcp2
+     * transport never uses (SSL_get_peer_addr) even though the transport is
+     * fully functional on OpenSSL 3.5.
+     */
+    private static final MethodHandle sslGetServername$handle = createSslHandle(
+            "SSL_get_servername",
+            FunctionDescriptor.of(openssl_h.C_POINTER, openssl_h.C_POINTER,
+                    ValueLayout.JAVA_INT));
 
     private static final MethodHandle ngtcp2SettingsDefault$handle = createHandle(
             "ngtcp2_settings_default_versioned",
@@ -694,7 +715,7 @@ public final class Ngtcp2Bindings {
         final MemorySegment ssl;
         final MemorySegment osslCtx;
         final MemorySegment connRef;
-        final MemorySegment token;
+        final MemorySegment userDataKey;
         final MemorySegment localSockaddr;
         final MemorySegment remoteSockaddr;
         final int localSockaddrLen;
@@ -774,14 +795,14 @@ public final class Ngtcp2Bindings {
         final Thread ownerThread;
 
         ConnState(MemorySegment conn, MemorySegment ssl, MemorySegment osslCtx,
-                MemorySegment connRef, MemorySegment token, Arena arena,
+                MemorySegment connRef, MemorySegment userDataKey, Arena arena,
                 MemorySegment local, int localLen, MemorySegment remote, int remoteLen,
                 MemorySegment path) {
             this.conn = conn;
             this.ssl = ssl;
             this.osslCtx = osslCtx;
             this.connRef = connRef;
-            this.token = token;
+            this.userDataKey = userDataKey;
             this.arena = arena;
             this.localSockaddr = local;
             this.localSockaddrLen = localLen;
@@ -902,7 +923,7 @@ public final class Ngtcp2Bindings {
         ConnState state = CONN_STATES.get(Long.valueOf(conn.address()));
         if (state != null) {
             state.wrapper = new java.lang.ref.WeakReference<>(wrapper);
-            TOKEN_STATES.put(Long.valueOf(state.token.address()), state);
+            TOKEN_STATES.put(Long.valueOf(state.userDataKey.address()), state);
         }
     }
 
@@ -1002,6 +1023,16 @@ public final class Ngtcp2Bindings {
 
     private static void writeCid(MemorySegment cid, long offset, MemorySegment data,
             long len) {
+        if (len < 0 || len > NGTCP2_MAX_CONN_ID_LEN) {
+            // Defence in depth for the native struct: ngtcp2_cid.data holds
+            // at most NGTCP2_MAX_CONN_ID_LEN bytes. The endpoint validates
+            // packet-derived lengths before calling, so this is unreachable
+            // in production; a future caller mistake must not corrupt the
+            // native heap.
+            throw new IllegalArgumentException(
+                    "CID length " + len + " outside 0.." +
+                            NGTCP2_MAX_CONN_ID_LEN);
+        }
         cid.set(ValueLayout.JAVA_LONG, offset + CID_DATALEN, (long) len);
         if (len > 0) {
             MemorySegment.copy(data, 0, cid, offset + CID_DATA, len);
@@ -1123,9 +1154,9 @@ public final class Ngtcp2Bindings {
             writeCid(params, PARAMS_ORIGINAL_DCID, originalDcid, originalDcidLen);
             params.set(ValueLayout.JAVA_BYTE, PARAMS_ORIGINAL_DCID_PRESENT, (byte) 1);
 
-            MemorySegment token = arena.allocate(1);
+            MemorySegment userDataKey = arena.allocate(1);
             int rc = ngtcp2ConnServerNew(connPtr, dcid, scid, path, version,
-                    settings, params, token);
+                    settings, params, userDataKey);
             if (rc != 0) {
                 arena.close();
                 return MemorySegment.NULL;
@@ -1183,7 +1214,7 @@ public final class Ngtcp2Bindings {
             openssl_h.SSL_set_accept_state(ssl);
             ngtcp2ConnSetTlsNative(conn, osslCtx);
 
-            ConnState state = new ConnState(conn, ssl, osslCtx, connRef, token, arena,
+            ConnState state = new ConnState(conn, ssl, osslCtx, connRef, userDataKey, arena,
                     local, localSockaddrLen, remote, peerSockaddrLen, path);
             CONN_STATES.put(Long.valueOf(conn.address()), state);
             return conn;
@@ -1223,7 +1254,7 @@ public final class Ngtcp2Bindings {
         }
     }
 
-    static int ngtcp2_header_info(MemorySegment pkt, long len, int scidBufLen,
+    static int ngtcp2_header_info(MemorySegment pkt, long len, int shortDcidLen,
             MemorySegment versionOut, MemorySegment typeOut, MemorySegment scidOut,
             MemorySegment scidLenInOut, MemorySegment dcidOut,
             MemorySegment dcidLenInOut, MemorySegment tokenOut, MemorySegment tokenLenInOut,
@@ -1231,7 +1262,7 @@ public final class Ngtcp2Bindings {
         try {
             MemorySegment vc = vcScratch;
             int rc = (int) ngtcp2PktDecodeVersionCid$handle.invokeExact(vc, pkt, len,
-                    (long) scidBufLen);
+                    (long) shortDcidLen);
             if (rc != 0) {
                 return -1;
             }
@@ -1261,15 +1292,17 @@ public final class Ngtcp2Bindings {
                 int longType = (first & 0x30) >> 4;
                 if (version == QUIC_V2) {
                     // RFC 9369: 0=Retry, 1=Initial, 2=0-RTT, 3=Handshake.
-                    type = longType == 1 ? NGTCP2_PACKET_TYPE_INITIAL :
-                            longType == 3 ? 4 : 2;
+                    // The facade keeps the v1 semantic slots: Initial -> 0,
+                    // Retry -> 4, 0-RTT/Handshake -> 2.
+                    type = longType == 1 ? FACADE_PKT_INITIAL :
+                            longType == 0 ? 4 : 2;
                 } else {
                     // RFC 9000: 0=Initial, 1=0-RTT, 2=Handshake, 3=Retry.
-                    type = longType == 0 ? NGTCP2_PACKET_TYPE_INITIAL :
+                    type = longType == 0 ? FACADE_PKT_INITIAL :
                             longType == 3 ? 4 : 2;
                 }
             } else {
-                type = NGTCP2_PACKET_TYPE_SHORT;
+                type = FACADE_PKT_SHORT;
             }
             typeOut.set(ValueLayout.JAVA_BYTE, 0, (byte) type);
             if (tokenLenInOut != null) {
@@ -1634,6 +1667,12 @@ public final class Ngtcp2Bindings {
         sendInfo.set(ValueLayout.JAVA_INT, SEND_INFO_TO_LEN, remoteLen);
     }
 
+    /**
+     * Reads stream data. Terminal conditions are reported through the return
+     * code ({@code NGTCP2_ERR_STREAM_RESET} etc.); {@code errOut} is accepted
+     * for parity with the quiche facade but is never written and always keeps
+     * its caller-set value.
+     */
     static long ngtcp2_conn_stream_recv(MemorySegment conn, long id,
             MemorySegment dest, int destLen, MemorySegment finOut,
             MemorySegment errOut) {
@@ -2005,6 +2044,10 @@ public final class Ngtcp2Bindings {
             StreamState ss = st.streams.get(Long.valueOf(id));
             if (ss != null) {
                 ss.resetLocal = true;
+                // The entry may still be sitting in st.sendQueue; the send
+                // loop skips it because resetLocal/closed permanently disable
+                // hasWritable(), and it is drained on the next pass. The
+                // flag is not an exact "member of sendQueue" invariant.
                 ss.inSendQueue = false;
                 if (ss.closed) {
                     return 0;
@@ -2168,12 +2211,20 @@ public final class Ngtcp2Bindings {
             }
             st.peerErrorApp = type == CCERR_TYPE_APPLICATION;
             st.peerErrorCode = ccerr.get(ValueLayout.JAVA_LONG, CCERR_ERROR_CODE);
+            // QUIC close reasons are not NUL-terminated (ngtcp2 copies exactly
+            // reasonlen bytes of peer-controlled data), so decode the bounded
+            // region leniently instead of using the C-string getString()
+            // accessor, which throws IndexOutOfBoundsException when no NUL
+            // terminator exists inside the region. Set the captured flag
+            // before decoding so the code is reported even if the reason
+            // cannot be decoded.
             MemorySegment reason = ccerr.get(openssl_h.C_POINTER, CCERR_REASON);
             long len = ccerr.get(ValueLayout.JAVA_LONG, CCERR_REASONLEN);
-            st.peerErrorReason = reason.equals(MemorySegment.NULL) || len <= 0 ?
-                    null : reason.reinterpret(len).getString(0,
-                            StandardCharsets.UTF_8);
             st.peerErrorSet = true;
+            st.peerErrorReason = reason.equals(MemorySegment.NULL) || len <= 0 ?
+                    null : new String(reason.reinterpret(len)
+                            .toArray(ValueLayout.JAVA_BYTE),
+                            StandardCharsets.UTF_8);
         } catch (Throwable t) {
             if (log.isDebugEnabled()) {
                 log.debug("Failed to read ngtcp2 peer close error", t);
@@ -2196,8 +2247,10 @@ public final class Ngtcp2Bindings {
         st.closeApp = app;
         st.closeError = errorCode;
         if (reason != null && !reason.equals(MemorySegment.NULL) && reasonLen > 0) {
-            st.closeReason = reason.reinterpret(reasonLen)
-                    .getString(0, StandardCharsets.UTF_8);
+            // Reasons are not NUL-terminated: decode the bounded region
+            // leniently (see capturePeerError()).
+            st.closeReason = new String(reason.reinterpret(reasonLen)
+                    .toArray(ValueLayout.JAVA_BYTE), StandardCharsets.UTF_8);
         }
     }
 
@@ -2220,7 +2273,7 @@ public final class Ngtcp2Bindings {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment data = arena.allocate(ValueLayout.ADDRESS);
             MemorySegment len = arena.allocate(ValueLayout.JAVA_INT);
-            QuicBindings.SSL_get0_alpn_selected(st.ssl, data, len);
+            openssl_h.SSL_get0_alpn_selected(st.ssl, data, len);
             MemorySegment p = data.get(openssl_h.C_POINTER, 0);
             int n = len.get(ValueLayout.JAVA_INT, 0);
             if (p.equals(MemorySegment.NULL) || n == 0) {
@@ -2247,7 +2300,7 @@ public final class Ngtcp2Bindings {
             outLen.set(ValueLayout.JAVA_LONG, 0, 0L);
             return;
         }
-        MemorySegment p = QuicBindings.SSL_get_servername(st.ssl, 0);
+        MemorySegment p = sslGetServername(st.ssl, 0);
         if (p.equals(MemorySegment.NULL)) {
             out.set(openssl_h.C_POINTER, 0, MemorySegment.NULL);
             outLen.set(ValueLayout.JAVA_LONG, 0, 0L);
@@ -2347,7 +2400,7 @@ public final class Ngtcp2Bindings {
             return;
         }
         CONN_STATES.remove(Long.valueOf(conn.address()));
-        TOKEN_STATES.remove(Long.valueOf(st.token.address()));
+        TOKEN_STATES.remove(Long.valueOf(st.userDataKey.address()));
         for (StreamState ss : st.streams.values()) {
             for (SendChunk c : ss.sends) {
                 closeSendChunk(c);
@@ -2385,15 +2438,19 @@ public final class Ngtcp2Bindings {
 
     private static void extendFlowControl(ConnState st, long id, int n) {
         try {
-            // The stream handle returns int; invokeExact must see that exact
-            // return type or it throws WrongMethodTypeException (which the
-            // old statement-form call did on every read, silently skipping
-            // the stream-window extension).
             int rc = (int) ngtcp2ConnExtendMaxStreamOffset$handle.invokeExact(
                     st.conn, id, (long) n);
-            if (rc != 0) {
+            if (rc != 0 && rc != NGTCP2_ERR_STREAM_NOT_FOUND) {
                 return;
             }
+            // A collected stream (STREAM_NOT_FOUND) no longer has stream-level
+            // credit state, but the connection-level max_data credit for the
+            // bytes already delivered to the application must still be
+            // returned or the connection window leaks. ngtcp2's stream-close
+            // compensation only covers data still inside its own receive
+            // buffer, so extending here is not double-counting. Other errors
+            // (closed/draining connection) keep the previous best-effort
+            // skip.
             ngtcp2ConnExtendMaxOffset$handle.invokeExact(st.conn, (long) n);
         } catch (Throwable t) {
             // Ignore: flow-control extension is best-effort here.
@@ -2543,11 +2600,10 @@ public final class Ngtcp2Bindings {
             if (st != null) {
                 StreamState ss = st.stream(Long.valueOf(id));
                 ss.nativeOpen = true;
-                if ((id & 3) == 3) {
-                    // Local server uni stream: the read side is shut from
-                    // the start and must never produce a read edge.
-                    ss.readShutdown = true;
-                }
+                // ngtcp2 never invokes stream_open for server-initiated
+                // unidirectional streams: they are opened implicitly when the
+                // endpoint writes to them, so no read-side special case (the
+                // previous "(id & 3) == 3" branch was unreachable).
             }
             return 0;
         } catch (Throwable t) {
@@ -2768,13 +2824,13 @@ public final class Ngtcp2Bindings {
 
     private static int ngtcp2ConnServerNew(MemorySegment out, MemorySegment dcid,
             MemorySegment scid, MemorySegment path, int version,
-            MemorySegment settings, MemorySegment params, MemorySegment token) {
+            MemorySegment settings, MemorySegment params, MemorySegment userDataKey) {
         try {
             return (int) ngtcp2ConnServerNew$handle.invokeExact(out, dcid, scid, path,
                     version, NGTCP2_CALLBACKS_V2, CALLBACKS,
                     NGTCP2_SETTINGS_V3, settings,
                     NGTCP2_TRANSPORT_PARAMS_V1, params,
-                    MemorySegment.NULL, token);
+                    MemorySegment.NULL, userDataKey);
         } catch (Throwable t) {
             return -1;
         }
@@ -2949,6 +3005,17 @@ public final class Ngtcp2Bindings {
         }
     }
 
+    private static MemorySegment sslGetServername(MemorySegment ssl, int type) {
+        if (sslGetServername$handle == null) {
+            return MemorySegment.NULL;
+        }
+        try {
+            return (MemorySegment) sslGetServername$handle.invokeExact(ssl, type);
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
     private static MemorySegment cryptoAddress(String symbol) {
         try {
             if (CRYPTO_LOOKUP == null) {
@@ -2970,7 +3037,9 @@ public final class Ngtcp2Bindings {
      * {@code ngtcp2_conn_recv} wrapper:
      * {@code { sockaddr* from; socklen_t from_len; sockaddr* to; socklen_t
      * to_len; }}. It is not a public ngtcp2 1.16 type (1.16 uses
-     * {@code ngtcp2_path} with inline storage); Linux LP64: 32 bytes with
+     * {@code ngtcp2_path}, which holds pointer+length {@code ngtcp2_addr}
+     * entries; the inline-storage variant is {@code ngtcp2_path_storage});
+     * Linux LP64: 32 bytes with
      * 8-byte alignment padding after each socklen_t.
      */
     static final MemoryLayout RECV_INFO_LAYOUT = MemoryLayout.structLayout(
@@ -3292,7 +3361,10 @@ public final class Ngtcp2Bindings {
             MemorySegment s = (MemorySegment) strerror$handle.invokeExact(errnum);
             return s.equals(MemorySegment.NULL) ? null : s.reinterpret(256).getString(0);
         } catch (Throwable t) {
-            throw new AssertionError("should not reach here", t);
+            // Degrade gracefully like the sibling ngtcp2Strerror(): a broken
+            // binding must not turn an endpoint error log path into an
+            // AssertionError.
+            return "errno " + errnum;
         }
     }
 
@@ -3676,6 +3748,28 @@ public final class Ngtcp2Bindings {
     static long sendSegmentedDatagram(int fd, MemorySegment base, int[] lens,
             int count, int stride, int segSize, MemorySegment to, int toLen,
             MemorySegment from, MemorySegment scratch) {
+        // Defend the documented batch preconditions. The iovec array is a
+        // bounded FFM slice, so an over-large count would fail with an
+        // IndexOutOfBoundsException; report it as a clear contract violation
+        // instead. The per-packet length check also prevents a native
+        // over-read through iov_base/iov_len on a caller regression.
+        if (count < 1 || count > GSO_MAX_BATCH) {
+            throw new IllegalArgumentException(
+                    "count must be 1.." + GSO_MAX_BATCH + ": " + count);
+        }
+        if (segSize < 1 || segSize > 65535) {
+            throw new IllegalArgumentException(
+                    "segSize must be 1..65535: " + segSize);
+        }
+        if (lens == null || lens.length < count) {
+            throw new IllegalArgumentException(
+                    "lens must hold at least count entries: " + count);
+        }
+        if (stride <= 0) {
+            throw new IllegalArgumentException(
+                    "stride must be positive: " + stride);
+        }
+        long baseSize = base.byteSize();
         MemorySegment msg = scratch.asSlice(0, MSGHDR_LAYOUT.byteSize());
         MemorySegment iovs = scratch.asSlice(BATCH_IOVS,
                 (long) GSO_MAX_BATCH * IOVEC_LAYOUT.byteSize());
@@ -3683,6 +3777,11 @@ public final class Ngtcp2Bindings {
 
         for (int i = 0; i < count; i++) {
             long slot = (long) i * stride;
+            int len = lens[i];
+            if (len < 0 || slot + len > baseSize) {
+                throw new IllegalArgumentException("packet " + i +
+                        " length " + len + " does not fit the staging region");
+            }
             iovs.set(ValueLayout.ADDRESS, i * IOVEC_LAYOUT.byteSize() + IOVEC_BASE,
                     base.asSlice(slot));
             iovs.set(ValueLayout.JAVA_LONG, i * IOVEC_LAYOUT.byteSize() + IOVEC_LEN,
@@ -3815,8 +3914,8 @@ public final class Ngtcp2Bindings {
     }
 
     /**
-     * Converts an IPv4-mapped IPv6 address ({@code ::ffff/96}, RFC 9000
-     * Section 2.2 / RFC 4291 Section 2.5.5.2) to the plain IPv4 address it
+     * Converts an IPv4-mapped IPv6 address ({@code ::ffff/96}, RFC 4291
+     * Section 2.5.5.2) to the plain IPv4 address it
      * carries. A dual-stack wildcard bind delivers IPv4 datagrams with
      * v4-mapped sockaddrs; the java.net transports report the IPv4 form of
      * such peers, so the display paths (getRemoteAddr()/getLocalAddr(),
@@ -3854,18 +3953,20 @@ public final class Ngtcp2Bindings {
 
     /**
      * Enforces the sockaddr contract of every ngtcp2 entry point that takes
-     * one: ngtcp2's {@code std_addr_from_c} asserts the exact per-family
-     * length (16 for {@code sockaddr_in}, 28 for {@code sockaddr_in6}) and
-     * reaches {@code unimplemented!()} for any other family (ngtcp2 1.16
-     * src/ffi.rs) - a violation never returns from the native call, it
-     * panics and aborts the JVM from the poll thread. Every sockaddr/length
-     * pair crossing into a ngtcp2 call is checked here first so a future
-     * producer regression (a partial length, a foreign family, a length
-     * that no longer matches the stored family) surfaces as an ordinary
-     * catchable Java exception instead of a dead process. The expected
-     * length is re-derived from the stored family here - deliberately not
-     * via {@link #sockaddrLength(MemorySegment)} - so a regression in that
-     * helper cannot certify its own mistake.
+     * one. ngtcp2 copies path addresses with a bare
+     * {@code memcpy(dest, addr, addrlen)} (for example into the fixed-size
+     * {@code ngtcp2_sockaddr_union} path-storage buffer and the handshake
+     * address buffers), guarded only by a debug {@code assert(addrlen <=
+     * sizeof(buf))} that is compiled out in release builds. An over-long
+     * {@code addrlen} is therefore a silent native heap overflow, and an
+     * unknown address family merely breaks ngtcp2's address comparisons. Every
+     * sockaddr/length pair crossing into a ngtcp2 call is checked here first
+     * so a future producer regression (a partial length, a foreign family, a
+     * length that no longer matches the stored family) surfaces as an
+     * ordinary catchable Java exception instead of memory corruption. The
+     * expected length is re-derived from the stored family here - deliberately
+     * not via {@link #sockaddrLength(MemorySegment)} - so a regression in
+     * that helper cannot certify its own mistake.
      *
      * @param sa  The sockaddr about to be passed to ngtcp2
      * @param len The length about to be passed alongside it
@@ -3893,7 +3994,7 @@ public final class Ngtcp2Bindings {
             expected = 28;
         } else {
             throw new IllegalArgumentException(
-                    "Address family " + family + " would abort the JVM in ngtcp2's std_addr_from_c");
+                    "Address family " + family + " is not supported by ngtcp2");
         }
         if (len != expected) {
             throw new IllegalArgumentException("sockaddr length " + len +
@@ -4013,85 +4114,87 @@ public final class Ngtcp2Bindings {
     static {
         boolean gso = false;
         boolean gro = false;
-        try (Arena a = Arena.ofConfined()) {
-            int plain = -1;
-            int groSock = -1;
-            int tx = -1;
-            try {
-                plain = socket(AF_INET,
-                        SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-                groSock = socket(AF_INET,
-                        SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-                tx = socket(AF_INET,
-                        SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-                if (plain >= 0 && groSock >= 0 && tx >= 0) {
-                    MemorySegment saPlain = a.allocate(SOCKADDR_STORAGE_SIZE);
-                    MemorySegment saGro = a.allocate(SOCKADDR_STORAGE_SIZE);
-                    fillSockaddr(saPlain, new InetSocketAddress("127.0.0.1", 0));
-                    fillSockaddr(saGro, new InetSocketAddress("127.0.0.1", 0));
-                    if (bind(plain, saPlain, 16) == 0 && bind(groSock, saGro, 16) == 0) {
-                        // The ephemeral port arrives back only via
-                        // getsockname(): an FFM downcall does not propagate
-                        // bind(2)'s sockaddr write-back to the caller's
-                        // segment, so reading the port off the bind argument
-                        // would see 0 and every send to it EINVALs (exactly
-                        // how this probe once mis-verdicted a GSO-capable
-                        // host as incapable).
-                        MemorySegment namelen = a.allocate(ValueLayout.JAVA_INT);
-                        namelen.set(ValueLayout.JAVA_INT, 0, 16);
-                        if (getsockname(plain, saPlain, namelen) != 0
-                                || getsockname(groSock, saGro, namelen) != 0) {
-                            throw new IllegalStateException("probe getsockname");
-                        }
-                        MemorySegment data = a.allocate(3000);
-                        int[] lens = new int[] { 1500, 1500 };
-                        MemorySegment bscratch = a.allocate(BATCH_SCRATCH_SIZE);
-                        // GSO send + plain receive: the batch must arrive
-                        // split, first read exactly one segment.
-                        long s = sendSegmentedDatagram(tx, data, lens, 2, 1500,
-                                1500, saPlain, 16, null, bscratch);
-                        MemorySegment rbuf = a.allocate(4096);
-                        MemorySegment scratch = allocateScratch(a);
-                        MemorySegment from = a.allocate(SOCKADDR_STORAGE_SIZE);
-                        MemorySegment to = a.allocate(SOCKADDR_STORAGE_SIZE);
-                        MemorySegment toLen = a.allocate(ValueLayout.JAVA_INT);
-                        int[] segOut = new int[1];
-                        long r = recvProbeDatagram(a, plain, rbuf, 4096, scratch,
-                                from, to, toLen, segOut);
-                        gso = s == 3000 && r == 1500;
-                        // GSO send + UDP_GRO-enabled receive: a coalesced
-                        // read must carry the cmsg. Any other outcome (no
-                        // merge, silent merge, set failure) keeps the
-                        // receive option off - safe by construction.
-                        if (gso) {
-                            MemorySegment one = a.allocate(ValueLayout.JAVA_INT);
-                            one.set(ValueLayout.JAVA_INT, 0, 1);
-                            if (setsockopt(groSock, SOL_UDP, UDP_GRO, one, 4) == 0) {
-                                s = sendSegmentedDatagram(tx, data, lens, 2, 1500,
-                                        1500, saGro, 16, null, bscratch);
-                                r = recvProbeDatagram(a, groSock, rbuf, 4096,
-                                        scratch, from, to, toLen, segOut);
-                                gro = s == 3000 && r == 3000 && segOut[0] == 1500;
+        if (NGTCP2_AVAILABLE) {
+            try (Arena a = Arena.ofConfined()) {
+                int plain = -1;
+                int groSock = -1;
+                int tx = -1;
+                try {
+                    plain = socket(AF_INET,
+                            SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+                    groSock = socket(AF_INET,
+                            SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+                    tx = socket(AF_INET,
+                            SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+                    if (plain >= 0 && groSock >= 0 && tx >= 0) {
+                        MemorySegment saPlain = a.allocate(SOCKADDR_STORAGE_SIZE);
+                        MemorySegment saGro = a.allocate(SOCKADDR_STORAGE_SIZE);
+                        fillSockaddr(saPlain, new InetSocketAddress("127.0.0.1", 0));
+                        fillSockaddr(saGro, new InetSocketAddress("127.0.0.1", 0));
+                        if (bind(plain, saPlain, 16) == 0 && bind(groSock, saGro, 16) == 0) {
+                            // The ephemeral port arrives back only via
+                            // getsockname(): an FFM downcall does not propagate
+                            // bind(2)'s sockaddr write-back to the caller's
+                            // segment, so reading the port off the bind argument
+                            // would see 0 and every send to it EINVALs (exactly
+                            // how this probe once mis-verdicted a GSO-capable
+                            // host as incapable).
+                            MemorySegment namelen = a.allocate(ValueLayout.JAVA_INT);
+                            namelen.set(ValueLayout.JAVA_INT, 0, 16);
+                            if (getsockname(plain, saPlain, namelen) != 0
+                                    || getsockname(groSock, saGro, namelen) != 0) {
+                                throw new IllegalStateException("probe getsockname");
+                            }
+                            MemorySegment data = a.allocate(3000);
+                            int[] lens = new int[] { 1500, 1500 };
+                            MemorySegment bscratch = a.allocate(BATCH_SCRATCH_SIZE);
+                            // GSO send + plain receive: the batch must arrive
+                            // split, first read exactly one segment.
+                            long s = sendSegmentedDatagram(tx, data, lens, 2, 1500,
+                                    1500, saPlain, 16, null, bscratch);
+                            MemorySegment rbuf = a.allocate(4096);
+                            MemorySegment scratch = allocateScratch(a);
+                            MemorySegment from = a.allocate(SOCKADDR_STORAGE_SIZE);
+                            MemorySegment to = a.allocate(SOCKADDR_STORAGE_SIZE);
+                            MemorySegment toLen = a.allocate(ValueLayout.JAVA_INT);
+                            int[] segOut = new int[1];
+                            long r = recvProbeDatagram(a, plain, rbuf, 4096, scratch,
+                                    from, to, toLen, segOut);
+                            gso = s == 3000 && r == 1500;
+                            // GSO send + UDP_GRO-enabled receive: a coalesced
+                            // read must carry the cmsg. Any other outcome (no
+                            // merge, silent merge, set failure) keeps the
+                            // receive option off - safe by construction.
+                            if (gso) {
+                                MemorySegment one = a.allocate(ValueLayout.JAVA_INT);
+                                one.set(ValueLayout.JAVA_INT, 0, 1);
+                                if (setsockopt(groSock, SOL_UDP, UDP_GRO, one, 4) == 0) {
+                                    s = sendSegmentedDatagram(tx, data, lens, 2, 1500,
+                                            1500, saGro, 16, null, bscratch);
+                                    r = recvProbeDatagram(a, groSock, rbuf, 4096,
+                                            scratch, from, to, toLen, segOut);
+                                    gro = s == 3000 && r == 3000 && segOut[0] == 1500;
+                                }
                             }
                         }
                     }
+                } finally {
+                    if (plain >= 0) {
+                        close(plain);
+                    }
+                    if (groSock >= 0) {
+                        close(groSock);
+                    }
+                    if (tx >= 0) {
+                        close(tx);
+                    }
                 }
-            } finally {
-                if (plain >= 0) {
-                    close(plain);
-                }
-                if (groSock >= 0) {
-                    close(groSock);
-                }
-                if (tx >= 0) {
-                    close(tx);
-                }
+            } catch (Throwable t) {
+                // Any probe surprise: both features off, every path behaves as
+                // before they existed.
+                gso = false;
+                gro = false;
             }
-        } catch (Throwable t) {
-            // Any probe surprise: both features off, every path behaves as
-            // before they existed.
-            gso = false;
-            gro = false;
         }
         UDP_GSO_SEND = gso;
         UDP_GRO_RECEIVE = gro;

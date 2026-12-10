@@ -212,9 +212,10 @@
 
     <attribute name="h2CompatibleIdentity" required="false">
       <p>A boolean value which controls whether Tomcat advertises the
-      experimental, unregistered <code>H2_COMPATIBLE_IDENTITY</code> setting
-      (identifier <code>0x22</code>). Peers that do not recognise the
-      setting ignore it. The setting is advertised in the connection's
+      unregistered local extension identifier <code>0x22</code> (named
+      <code>H2_COMPATIBLE_IDENTITY</code> in this implementation). No
+      specification defines this identifier or any semantics for it; it is a
+      non-interoperable hook and peers that do not recognise it ignore it. The setting is advertised in the connection's
       SETTINGS frame once, so a runtime change applies to new connections;
       existing connections keep the SETTINGS snapshot they negotiated. If not
       specified, this attribute is set to <code>false</code>.</p>
@@ -685,6 +686,15 @@
       </tr>
     </tbody>
   </table>
+
+  <p>For the quiche transport, <code>optional</code> client-certificate
+  verification requires <strong>caCertificateFile</strong> or
+  <strong>caCertificatePath</strong>, but quiche 0.30.1 always initializes its
+  TLS context with the system default CA store in addition to the configured
+  CA location, and there is no quiche API to suppress it. A client certificate
+  that chains to any CA in the system bundle therefore also verifies, and a
+  warning is logged at bind/reload time. If strict CA-only client-certificate
+  trust is required, use the OpenSSL QUIC transport.</p>
 
   <p>For the OpenSSL QUIC and ngtcp2 transports,
   <strong>caCertificateFile</strong>, <strong>caCertificatePath</strong>,

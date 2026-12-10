@@ -121,6 +121,11 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
      * Default constructor.
      */
     public Ngtcp2Endpoint() {
+        // A fatal native-binding failure inside a certificate callback (SNI,
+        // ALPN, PSK or verify) must fail the whole generation closed, exactly
+        // as the OpenSSL endpoint wires its certificate manager.
+        certManager.setFatalFailureHandler(
+                t -> recordFatalBindingFailure("certificate callback", t));
     }
 
 
@@ -575,6 +580,12 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
     private volatile long pollTimeoutMs = DEFAULT_POLL_TIMEOUT_MS;
     private volatile int readBufferSize = DEFAULT_READ_BUFFER_SIZE;
 
+    /**
+     * Cached value of the {@code pendingLimit} system property; {@code null}
+     * until first resolved.
+     */
+    private volatile Integer pendingLimitOverride;
+
 
     // ------------------------------------- Properties
 
@@ -589,6 +600,15 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
         // initializeConnectionLatch() below). The limit is enforced against
         // the connections/pending maps in the demux path and reported
         // through the getMaxConnections() override above.
+        if (maxConnections < -1) {
+            // Only -1 is the documented unlimited sentinel. Treating other
+            // negative values as unlimited would silently remove the
+            // connection cap for a mistyped configuration (the OpenSSL and
+            // quiche endpoints reject them the same way).
+            throw new IllegalArgumentException(sm.getString(
+                    "ngtcp2Endpoint.maxConnectionsInvalid",
+                    Integer.valueOf(maxConnections)));
+        }
         this.maxConnections = maxConnections;
     }
 
@@ -1018,6 +1038,23 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 // a reused number).
                 Ngtcp2Bindings.close(socketFd);
                 socketFd = -1;
+                // A failure after the wakeup was created must close it here:
+                // a direct bind() caller need not follow with unbind(), and a
+                // stale eventfd/waker targeting the closed socket would
+                // otherwise survive until the next bind/unbind.
+                Ngtcp2Wakeup wakeup = quicWakeup;
+                if (wakeup != null) {
+                    quicWakeup = null;
+                    mailbox.setWaker(null);
+                    try {
+                        wakeup.close();
+                    } catch (Throwable t) {
+                        ExceptionUtils.handleThrowable(t);
+                        if (log.isDebugEnabled()) {
+                            log.debug(sm.getString("ngtcp2Endpoint.wakeupCloseError"), t);
+                        }
+                    }
+                }
                 Arena arena = loopArena;
                 loopArena = null;
                 if (arena != null) {
@@ -1480,10 +1517,11 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             // when join() throws, so keep joining until the deadline and
             // restore the flag afterwards. Proceeding to native cleanup while
             // the poll thread is still alive would be a use-after-free.
-            long joinDeadline = System.currentTimeMillis() + 5000L;
+            long joinDeadline = saturatedAdd(System.nanoTime(),
+                    TimeUnit.MILLISECONDS.toNanos(5000L));
             boolean interrupted = false;
             while (pollThread.isAlive()) {
-                long remaining = joinDeadline - System.currentTimeMillis();
+                long remaining = remainingMillis(joinDeadline);
                 if (remaining <= 0L) {
                     break;
                 }
@@ -1509,7 +1547,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
         try {
             // Run tasks that worker threads submitted but the poll thread did not
             // drain before stopping, so workers waiting on a hop complete.
-            drainWhile(System.currentTimeMillis() + 5000, mailbox::hasPollTasks);
+            drainWhile(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(5000L), mailbox::hasPollTasks);
 
             // Graceful shutdown (RFC 9114 Section 5.2): announce GOAWAY first and
             // give in-flight handlers a bounded drain window. The CONNECTION_CLOSE
@@ -1530,7 +1568,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             // their in-flight responses and surfacing the interrupt as a close
             // failure inside the transport. Handlers that outlive this budget
             // are interrupted by the executor shutdown below.
-            drainWhile(System.currentTimeMillis() + ACTIVE_HANDLER_SHUTDOWN_WAIT_MS,
+            drainWhile(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ACTIVE_HANDLER_SHUTDOWN_WAIT_MS),
                     this::hasActiveRequestHandlers);
 
             try {
@@ -1545,7 +1583,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             // window to unwind while their hop tasks keep being serviced, so
             // their close paths run against live native state rather than
             // stranding in-flight poll tasks.
-            drainWhile(System.currentTimeMillis() + ACTIVE_HANDLER_SHUTDOWN_WAIT_MS,
+            drainWhile(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ACTIVE_HANDLER_SHUTDOWN_WAIT_MS),
                     this::hasActiveRequestHandlers);
 
             // Handlers may have left staged bytes or the held FIN tail in their
@@ -1869,9 +1907,10 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
      * finished, or the budget is used up.
      */
     private void drainConnectionsForShutdown() {
-        long deadline = System.currentTimeMillis() + GRACEFUL_SHUTDOWN_DRAIN_MS;
-        while (hasActiveRequestHandlers() && System.currentTimeMillis() < deadline) {
-            drainWhile(System.currentTimeMillis() + 50, mailbox::hasPollTasks);
+        long deadline = saturatedAdd(System.nanoTime(),
+                TimeUnit.MILLISECONDS.toNanos(GRACEFUL_SHUTDOWN_DRAIN_MS));
+        while (hasActiveRequestHandlers() && System.nanoTime() - deadline < 0) {
+            drainWhile(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(50L), mailbox::hasPollTasks);
             for (Ngtcp2ConnectionWrapper conn : connections.values()) {
                 if (conn.isClosed() || conn.isFreed()) {
                     continue;
@@ -1893,7 +1932,12 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 break;
             }
         }
-        drainWhile(System.currentTimeMillis() + 500, mailbox::hasPollTasks);
+        // The 500 ms flush-retry budget is shared by all connections in this
+        // shutdown pass: a congested connection can consume it before later
+        // connections get a retry, so a later CONNECTION_CLOSE may be dropped
+        // and the peer learns of the shutdown only via idle timeout. This is
+        // best effort; the GOAWAY was already sent by notifyConnectionsGoingAway.
+        drainWhile(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500L), mailbox::hasPollTasks);
     }
 
 
@@ -1903,7 +1947,8 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
      */
     private void queueConnectionClosesForShutdown() {
         long code = getGracefulShutdownErrorCode();
-        long deadline = System.currentTimeMillis() + GRACEFUL_SHUTDOWN_DRAIN_MS;
+        long deadline = saturatedAdd(System.nanoTime(),
+                TimeUnit.MILLISECONDS.toNanos(GRACEFUL_SHUTDOWN_DRAIN_MS));
         for (Ngtcp2ConnectionWrapper conn : connections.values()) {
             try {
                 if (!conn.isClosed() && !conn.isFreed()) {
@@ -1917,7 +1962,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 if (!conn.isFreed()) {
                     boolean retry = flushSend(conn);
                     while (retry && !conn.pendingSends().isEmpty() &&
-                            System.currentTimeMillis() < deadline) {
+                            System.nanoTime() - deadline < 0) {
                         try {
                             Thread.sleep(1);
                         } catch (InterruptedException e) {
@@ -1946,7 +1991,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 if (!conn.isFreed()) {
                     boolean retry = flushSend(conn);
                     while (retry && !conn.pendingSends().isEmpty() &&
-                            System.currentTimeMillis() < deadline) {
+                            System.nanoTime() - deadline < 0) {
                         try {
                             Thread.sleep(1);
                         } catch (InterruptedException e) {
@@ -2148,7 +2193,12 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
     private SSLHostConfig resolveHostConfigForSni(String name) {
         try {
             return getSSLHostConfig(name);
-        } catch (IllegalArgumentException e) {
+        } catch (IllegalStateException e) {
+            // getSSLHostConfig() signals "no matching host" with
+            // IllegalStateException (AbstractEndpoint), never
+            // IllegalArgumentException; the previous catch was dead code and
+            // let the exception escape into the SNI callback, failing the
+            // handshake instead of falling back to the default certificate.
             return null;
         }
     }
@@ -2207,7 +2257,12 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
         for (SSLHostConfigCertificate certificate : sslHostConfig.getCertificates()) {
             org.apache.tomcat.util.net.SSLContext sslContext = certificate.getSslContext();
             if (sslContext == null || sslContext instanceof QuicSSLContext) {
-                certificate.setSslContext(new QuicSSLContext(
+                // Store a generated context, not a provided one: the base
+                // unbind() clears generated contexts but deliberately keeps a
+                // provided context for a restart. Marking this QUIC wrapper as
+                // generated lets the certificate chain be released with the
+                // endpoint while preserving an operator-provided SSLContext.
+                certificate.setSslContextGenerated(new QuicSSLContext(
                         certManager.parseChain(certificate)));
             }
             logCertificate(certificate);
@@ -2266,6 +2321,13 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
      * the previous configuration.
      *
      * @param reason a short description of what triggered the reload
+     *
+     * @implNote When the poll thread is running, the reload is staged and
+     *           installed asynchronously by a poll task: build and swap
+     *           failures are logged but not reported to the management caller
+     *           (the previous configuration stays active). Without a running
+     *           poll thread the install is synchronous and failures propagate
+     *           to the caller.
      */
     private void reloadCertificates(String reason) {
         if (!isSSLEnabled()) {
@@ -2299,9 +2361,14 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 prepared = certManager.prepareConfig(sslHostConfig,
                         findSslHostConfigs(), reason);
             } catch (IOException e) {
-                // Keep the previous config, but never fail silently.
-                log.warn(sm.getString("ngtcp2Endpoint.certificateReloadFailed",
-                        reason), e);
+                // Keep the previous config, but never fail silently. The
+                // adapter (build()) already logged the failure with its cause
+                // at ERROR; log here only at debug so one failure does not
+                // produce two near-identical records from two loggers.
+                if (log.isDebugEnabled()) {
+                    log.debug(sm.getString("ngtcp2Endpoint.certificateReloadFailed",
+                            reason), e);
+                }
                 return;
             }
             // The install task claims the staged generation (it must not
@@ -2332,7 +2399,13 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                         certManager.prepareConfig(sslHostConfig,
                                 findSslHostConfigs(), reason));
             } catch (IOException e) {
-                // Keep the previous configuration.
+                // The synchronous install failed. Keep the previous
+                // configuration and propagate the failure to the management
+                // caller, as the @implNote documents.
+                log.error(sm.getString("ngtcp2Endpoint.certificateReloadFailed",
+                        reason), e);
+                throw new IllegalStateException(sm.getString(
+                        "ngtcp2Endpoint.certificateReloadFailed", reason), e);
             }
         }
     }
@@ -2415,8 +2488,18 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
      * touches); prefer {@link #submitConnPollTask}.
      */
     boolean submitPollTask(Runnable task) {
-        hopInterest.add(HOP_UNKNOWN);
-        return mailbox.submitPollTask(task);
+        // Submit the task first, then announce the interest mark (as
+        // submitConnPollTask does): consuming the mark before the task is
+        // queued would sweep before the task's effect and, because the mark
+        // was consumed, leave that effect stranded until an unrelated
+        // trigger. With this order a mark can only be consumed after the
+        // task exists, so every sweep that follows the mark also follows the
+        // task's execution.
+        boolean submitted = mailbox.submitPollTask(task);
+        if (submitted) {
+            hopInterest.add(HOP_UNKNOWN);
+        }
+        return submitted;
     }
 
 
@@ -2480,6 +2563,16 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
         if (conn.protocolDataPendingTransition(pending)) {
             if (pending) {
                 protocolDataPendingCount.incrementAndGet();
+                if (conn.isClosed() || conn.isFreed()) {
+                    // Teardown raced the mark. Roll back only if we still own
+                    // the mark: if teardown already cleared it, it already
+                    // decremented the tally and decrementing again would drive
+                    // the count negative.
+                    if (conn.protocolDataPendingTransition(false)) {
+                        protocolDataPendingCount.decrementAndGet();
+                    }
+                    return;
+                }
                 // Target the flush sweep at this connection.
                 hopInterest.add(conn);
                 if (!isPollThread()) {
@@ -2670,16 +2763,20 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
 
     /**
      * Drains the poll-task queue repeatedly until {@code hasWork} reports no
-     * more work or {@code deadline} passes, sleeping briefly between drains,
-     * so a worker whose native hop the poll loop would normally service can
-     * complete while the poll loop is stopped. A final unconditional drain
-     * runs on exit. Used by the stop path.
+     * more work or {@code deadlineNanos} passes, sleeping briefly between
+     * drains, so a worker whose native hop the poll loop would normally
+     * service can complete while the poll loop is stopped. A final
+     * unconditional drain runs on exit. Used by the stop path.
+     * <p>
+     * The deadline is a {@link System#nanoTime()} value so a wall-clock step
+     * (NTP, manual clock change) cannot extend or prematurely abort the
+     * shutdown budget.
      *
-     * @param deadline absolute deadline in {@link System#currentTimeMillis()}
+     * @param deadlineNanos absolute {@link System#nanoTime()} deadline
      * @param hasWork  reports whether another drain is worthwhile
      */
-    private void drainWhile(long deadline, BooleanSupplier hasWork) {
-        while (hasWork.getAsBoolean() && System.currentTimeMillis() < deadline) {
+    private void drainWhile(long deadlineNanos, BooleanSupplier hasWork) {
+        while (hasWork.getAsBoolean() && System.nanoTime() - deadlineNanos < 0) {
             drainPollTasks();
             try {
                 Thread.sleep(1);
@@ -2689,6 +2786,45 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             }
         }
         drainPollTasks();
+    }
+
+
+    /**
+     * Returns the number of whole milliseconds remaining until the monotonic
+     * deadline, rounded up, or zero when it has passed.
+     *
+     * @param deadlineNanos The absolute {@link System#nanoTime()} deadline
+     *
+     * @return The remaining milliseconds, saturating at {@link Long#MAX_VALUE}
+     */
+    private static long remainingMillis(long deadlineNanos) {
+        long remainingNanos = deadlineNanos - System.nanoTime();
+        if (remainingNanos <= 0L) {
+            return 0L;
+        }
+        if (remainingNanos > Long.MAX_VALUE - 999_999L) {
+            return Long.MAX_VALUE;
+        }
+        return (remainingNanos + 999_999L) / 1_000_000L;
+    }
+
+
+    /**
+     * Adds two values, saturating at the long range limits instead of
+     * overflowing.
+     *
+     * @param a The first value
+     * @param b The second value
+     *
+     * @return The sum, saturated to {@link Long#MIN_VALUE} or
+     *         {@link Long#MAX_VALUE}
+     */
+    private static long saturatedAdd(long a, long b) {
+        try {
+            return Math.addExact(a, b);
+        } catch (ArithmeticException e) {
+            return a < 0 ? Long.MIN_VALUE : Long.MAX_VALUE;
+        }
     }
 
 
@@ -2840,19 +2976,16 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                     recvPass(exhausted);
                     recvBudgetExhausted = exhausted[0];
                 }
-                // Tasks submitted during the receive pass queue their hop
-                // marks but only run on the next mailbox drain. Drain once
-                // more here, before consuming the post-receive marks: the
-                // sweep below then sees the effects of both the receive pass
-                // and any task it queued, instead of consuming a mark whose
-                // task has not run yet and dropping the only marker that
-                // would have swept the connection afterwards.
-                drainPollTasks();
-                // Hops submitted during the drain or the recv pass (worker
-                // stream I/O reacting to delivered data) mark interest that
-                // the pre-drain consumption missed; consuming again before
-                // gating closes the race that would strand their effects
-                // with no pending sweep.
+                // Tasks submitted during the receive pass (worker stream I/O
+                // reacting to delivered data) queue their hop marks. Consume
+                // the marks BEFORE draining so the drain runs the tasks and
+                // the sweep below sees their effects. The reverse order
+                // (drain then consume) would sweep a task whose effect has
+                // not been applied yet and, because the mark was consumed,
+                // strand that effect until an unrelated trigger. A task
+                // queued during this drain keeps its mark for the next
+                // iteration, whose own consume-then-drain ordering runs the
+                // task before the sweep - never a lost sweep.
                 while ((hopMark = hopInterest.poll()) != null) {
                     if (hopMark == HOP_UNKNOWN) {
                         unknownHops = true;
@@ -2860,10 +2993,11 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                         sweepHopConns.add((Ngtcp2ConnectionWrapper) hopMark);
                     }
                 }
+                drainPollTasks();
                 sweepTouchedConns.addAll(sweepHopConns);
 
                 long nowMs = System.currentTimeMillis();
-                collectDueTimers(nowMs);
+                collectDueTimers(monotonicMillis());
                 // Unattributed hops, queued protocol data (any connection
                 // may hold the flush) and wait failures can touch any
                 // connection: full pass. A mailbox drain that ran work not
@@ -3174,6 +3308,18 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
 
 
     /**
+     * Monotonic millisecond clock used for the timer heap so wall-clock steps
+     * cannot desynchronise it from the native ngtcp2 timers (which advance on
+     * a monotonic clock).
+     *
+     * @return A monotonically increasing millisecond value
+     */
+    private static long monotonicMillis() {
+        return System.nanoTime() / 1_000_000L;
+    }
+
+
+    /**
      * Re-reads a swept connection's ngtcp2 timer and pushes its new deadline
      * entry onto the heap, stamping it (which invalidates every entry pushed
      * for the previous read). Callers run it after every poll-thread action
@@ -3197,7 +3343,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             t = Long.MAX_VALUE;
         }
         conn.setTimerDeadline(t < 0 || t == Long.MAX_VALUE ? Long.MAX_VALUE :
-                System.currentTimeMillis() + Math.max(1, t));
+                monotonicMillis() + Math.max(1, t));
         timerHeap.add(new TimerEntry(conn.getTimerDeadlineMs(),
                 conn.getTimerSeq(), conn));
         if (timerHeap.size() > ((connections.size() + pendingConns.size()) << 2) +
@@ -3294,7 +3440,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
         }
         TimerEntry head = heapPeekFresh();
         if (head != null) {
-            wait = Math.min(wait, head.deadlineMs - System.currentTimeMillis());
+            wait = Math.min(wait, head.deadlineMs - monotonicMillis());
         }
         // Deferred dispatch replays and pending protocol-data flushes keep
         // the service cadence regardless of the fleet timer state.
@@ -3548,7 +3694,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             negotiateVersionIfNeeded(len);
             return;
         }
-        if (typeByte == Ngtcp2Bindings.NGTCP2_PACKET_TYPE_INITIAL &&
+        if (typeByte == Ngtcp2Bindings.FACADE_PKT_INITIAL &&
                 len < MIN_CLIENT_DATAGRAM_SIZE) {
             // RFC 9000 Section 5.2.2: a server MUST discard an Initial packet
             // carried in a UDP datagram smaller than 1200 bytes. Drop it
@@ -3559,8 +3705,29 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
         CidKey dcidKey = new CidKey(hdrDcid, (int) dcidLen);
 
         Ngtcp2ConnectionWrapper conn = cidMap.get(dcidKey);
+        if (conn != null && typeByte == Ngtcp2Bindings.FACADE_PKT_INITIAL &&
+                dcidKey.equals(conn.getOriginalDcidKey())) {
+            // The client-chosen ODCID is registered by an existing connection.
+            // A first Initial from a different peer that reuses the same ODCID
+            // is a different connection attempt (the ODCID is attacker
+            // choosable); feeding it into the hit connection would black-hole
+            // the new attempt. A retransmission of the hit connection's own
+            // Initial comes from the same peer address, so only differing
+            // peers are dropped. Migration cannot reach this path: a migrated
+            // peer addresses the server-issued CID, not the ODCID.
+            InetSocketAddress peer = Ngtcp2Bindings.readSockaddr(saFrom,
+                    Ngtcp2Bindings.sockaddrLength(saFrom));
+            InetSocketAddress known = conn.getRemoteAddress();
+            if (peer != null && known != null && !known.equals(peer)) {
+                if (log.isDebugEnabled()) {
+                    log.debug("Dropping Initial with colliding ODCID from " +
+                            peer + " (registered to " + known + ")");
+                }
+                return;
+            }
+        }
         if (conn == null) {
-            boolean longHeader = typeByte != Ngtcp2Bindings.NGTCP2_PACKET_TYPE_SHORT;
+            boolean longHeader = typeByte != Ngtcp2Bindings.FACADE_PKT_SHORT;
             if (!longHeader) {
                 // Short-header packet with an unknown DCID: stale or
                 // spoofed. Drop. (Emitting a stateless reset for these is
@@ -3572,7 +3739,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 negotiateVersionIfNeeded(len);
                 return;
             }
-            boolean initial = typeByte == Ngtcp2Bindings.NGTCP2_PACKET_TYPE_INITIAL;
+            boolean initial = typeByte == Ngtcp2Bindings.FACADE_PKT_INITIAL;
             if (!initial || dcidLen < 8) {
                 // A connection may be created only from a first Initial
                 // (RFC 9000 Section 5.2).
@@ -3665,11 +3832,6 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             // Short header: no version field, nothing to negotiate.
             return;
         }
-        if ((curPkt.get(ValueLayout.JAVA_BYTE, 0) & 0x40) == 0) {
-            // RFC 9000 Section 17.2: the fixed bit MUST be 1. Never answer
-            // an invalid packet with Version Negotiation.
-            return;
-        }
         int version = curPkt.get(VERSION_FIELD, 1);
         if (version == 0 || Ngtcp2Bindings.ngtcp2_version_is_supported(version)) {
             // A Version Negotiation packet (never answer one, Section 6.1)
@@ -3720,9 +3882,16 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
      * automatic bound).
      */
     private int pendingLimit() {
-        int override = Integer.getInteger(
-                "org.apache.tomcat.util.net.quic.ngtcp2.pendingLimit", -1)
-                .intValue();
+        // The system property is operator configuration that cannot change
+        // without a restart in practice: resolve it once instead of doing a
+        // Properties lookup (with its global lock) on every pending accept.
+        Integer cached = pendingLimitOverride;
+        if (cached == null) {
+            cached = Integer.getInteger(
+                    "org.apache.tomcat.util.net.quic.ngtcp2.pendingLimit", -1);
+            pendingLimitOverride = cached;
+        }
+        int override = cached.intValue();
         if (override > 0) {
             return override;
         }
@@ -3816,6 +3985,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
         conn.addCid(scidKey);
         if (cidMap.putIfAbsent(odcidKey, conn) == null) {
             conn.addCid(odcidKey);
+            conn.setOriginalDcidKey(odcidKey);
         }
         pendingConns.put(conn.getConnAddress(), conn);
         // Schedule the pending-connection pass: it runs after deliverDatagram()
@@ -3869,8 +4039,8 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
         mintedScid.asByteBuffer().put(scid, 0, SERVER_CID_LEN);
         Ngtcp2Bindings.fillSockaddr(saBind, local);
         int localLen = Ngtcp2Bindings.sockaddrLength(saBind);
-        // Boundary check against ngtcp2's std_addr_from_c assert (see the
-        // helper): a violation aborts the JVM from native code, so the
+        // Boundary check against ngtcp2's assert-only address memcpy (see
+        // the helper): an over-long length corrupts native memory, so the
         // pair is verified before the call rather than trusted.
         Ngtcp2Bindings.requireSockaddrContract(saBind, localLen);
         Ngtcp2Bindings.requireSockaddrContract(saFrom, peerLen);
@@ -4041,9 +4211,10 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
     private long recvIntoConn(MemorySegment connPtr, int len,
             MemorySegment toSeg, int toLen) {
         int fromLen = Ngtcp2Bindings.sockaddrLength(saFrom);
-        // Boundary check against ngtcp2's std_addr_from_c assert (see the
-        // helper): ngtcp2_conn_recv dereferences both recv_info addresses,
-        // so a violating pair here aborts the JVM rather than erroring.
+        // Boundary check against ngtcp2's assert-only address memcpy (see the
+        // helper): ngtcp2_conn_recv copies both recv_info addresses into
+        // fixed-size buffers, so an over-long pair corrupts native memory
+        // rather than erroring.
         Ngtcp2Bindings.requireSockaddrContract(saFrom, fromLen);
         Ngtcp2Bindings.requireSockaddrContract(toSeg, toLen);
         recvInfo.set(ValueLayout.ADDRESS, Ngtcp2Bindings.RECV_INFO_FROM, saFrom);
@@ -4958,9 +5129,11 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             }
         }
 
+        // RESET_LOCAL is not a terminal state for ngtcp2 client uni streams:
+        // ngtcp2 never sets it on the read side of a client-initiated stream
+        // (they cannot be locally stopped), so only FIN and peer reset apply.
         boolean terminal = stream.isFinReceived() ||
-                stream.getReadState() == QuicStream.ReadState.RESET_REMOTE ||
-                stream.getReadState() == QuicStream.ReadState.RESET_LOCAL;
+                stream.getReadState() == QuicStream.ReadState.RESET_REMOTE;
         if (terminal) {
             QuicConnectionManager.ConnectionState state = connManager.getState(conn);
             if (state != null && state.isCriticalClientUniStream(streamId)) {
@@ -6777,14 +6950,14 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
         }
         Runnable dispatch = () -> runStreamDispatch(wrapper, stream, conn, event, true);
         java.util.concurrent.Executor executor = conn != null ? getExecutor() : null;
-        AtomicBoolean queuedClaim = new AtomicBoolean(executor != null && conn != null);
+        Ngtcp2ConnectionWrapper.QueuedDispatch queuedDispatch = null;
         if (executor != null && conn != null) {
             // The active-handler reference above is now held by a queued
-            // task. If the executor is shut down with shutdownNow(), the
-            // task is discarded without running its finally block; the stop
-            // path balances this count (see discardQueuedDispatches()).
+            // task. The task and the stop path race on the record's claim:
+            // only a task that never starts is balanced by the stop path
+            // (see discardQueuedDispatches()).
             try {
-                conn.incrQueuedDispatch(stream);
+                queuedDispatch = conn.incrQueuedDispatch(stream);
             } catch (Error e) {
                 // The queued record could not be created. Release the claim
                 // and active-handler reference taken above before propagating
@@ -6827,9 +7000,15 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             return;
         }
         try {
+            final Ngtcp2ConnectionWrapper.QueuedDispatch owned = queuedDispatch;
             Runnable queued = () -> {
-                if (conn != null && queuedClaim.compareAndSet(true, false)) {
-                    conn.decrQueuedDispatch(stream);
+                if (owned != null && !owned.tryClaim()) {
+                    // The stop path claimed the record first and already
+                    // balanced this task; it must not run.
+                    return;
+                }
+                if (owned != null && conn != null) {
+                    conn.decrQueuedDispatch(owned);
                 }
                 dispatch.run();
             };
@@ -6842,7 +7021,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             releaseFailedDispatch(stream, conn,
                     sm.getString("ngtcp2Endpoint.dispatchRejected",
                             Long.valueOf(stream.getStreamId())),
-                    ree, queuedClaim);
+                    ree, queuedDispatch);
         } catch (RuntimeException re) {
             // Any other executor failure also means the task was not
             // accepted. Release the same ownership instead of leaving the
@@ -6850,7 +7029,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             releaseFailedDispatch(stream, conn,
                     sm.getString("ngtcp2Endpoint.dispatchFailure",
                             Long.valueOf(stream.getStreamId())),
-                    re, queuedClaim);
+                    re, queuedDispatch);
         } catch (Error e) {
             // An Error from the executor facade must not leave the claim,
             // active-handler or queued-dispatch accounting behind. The task
@@ -6858,7 +7037,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             releaseFailedDispatch(stream, conn,
                     sm.getString("ngtcp2Endpoint.dispatchFailure",
                             Long.valueOf(stream.getStreamId())),
-                    e, queuedClaim);
+                    e, queuedDispatch);
             throw e;
         }
     }
@@ -6868,30 +7047,28 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
      * Releases the ownership taken by {@link #dispatchToExecutor()} when the
      * executor did not accept its task.
      *
-     * @param stream      The stream whose dispatch failed
-     * @param conn        The stream's connection (may be {@code null})
-     * @param message     The failure message
-     * @param failure     The executor failure
-     * @param queuedClaim The claim of the queued-dispatch record; the caller
-     *                    must pass a claim that is still owned by this
-     *                    dispatch attempt, or {@code null}
+     * @param stream         The stream whose dispatch failed
+     * @param conn           The stream's connection (may be {@code null})
+     * @param message        The failure message
+     * @param failure        The executor failure
+     * @param queuedDispatch The queued-dispatch record, or {@code null} when
+     *                       no record was created
      */
     private void releaseFailedDispatch(Ngtcp2StreamWrapper stream,
             Ngtcp2ConnectionWrapper conn, String message, Throwable failure,
-            AtomicBoolean queuedClaim) {
-        if (queuedClaim != null && !queuedClaim.compareAndSet(true, false)) {
-            // The executor accepted the task before reporting the failure:
-            // the task already owns the processing claim and active-handler
-            // reference and will release them itself.
-            log.warn(message, failure);
+            Ngtcp2ConnectionWrapper.QueuedDispatch queuedDispatch) {
+        log.warn(message, failure);
+        if (queuedDispatch != null && !queuedDispatch.tryClaim()) {
+            // The task (or the stop path) already claimed the record and
+            // owns the processing claim and active-handler accounting. This
+            // catch must not balance the same accounting a second time.
             return;
         }
-        log.warn(message, failure);
         stream.clearProcessing();
         wakeClaimWaiters(stream, conn);
         if (conn != null) {
-            if (queuedClaim != null) {
-                conn.decrQueuedDispatch(stream);
+            if (queuedDispatch != null) {
+                conn.decrQueuedDispatch(queuedDispatch);
             }
             // Same deferred-free completion as the no-executor branch.
             finishStreamDispatch(conn);
@@ -7333,10 +7510,12 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 // Return the processor to the cache only after this run's
                 // cleanup has finished; never push on the re-queued path,
                 // whose event is now owned by scheduleStreamDispatch().
-                if (!requeued && processorCache != null) {
-                    SocketProcessorBase<QuicStream> sc = this;
-                    processorCache.push(sc);
-                }
+                // This endpoint does not cache SocketProcessor instances:
+                // processorCache is never initialised for QUIC, so no push is
+                // performed here. A future cache implementation must clear
+                // socketWrapper/event before pushing to avoid retaining a
+                // closed stream wrapper and its connection (the OpenSSL QUIC
+                // endpoint documents the same requirement).
             }
         }
     }

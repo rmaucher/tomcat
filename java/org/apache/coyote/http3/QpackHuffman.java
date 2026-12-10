@@ -20,6 +20,7 @@ import java.nio.ByteBuffer;
 
 import org.apache.coyote.http2.HPackHuffman;
 import org.apache.coyote.http2.HpackException;
+import org.apache.tomcat.util.res.StringManager;
 
 
 /**
@@ -37,6 +38,8 @@ import org.apache.coyote.http2.HpackException;
  */
 final class QpackHuffman {
 
+    private static final StringManager sm = StringManager.getManager(QpackHuffman.class);
+
     private QpackHuffman() {
         // Hide default constructor
     }
@@ -53,16 +56,30 @@ final class QpackHuffman {
      * was encoded, and RFC 9204 Section 3.2 places no character-level
      * restriction on dynamic table insertions.
      *
-     * @param data The byte buffer
+     * @param data The byte buffer; it must contain at least {@code length}
+     *             bytes
      * @param length The number of bytes to decode
      * @param target The target StringBuilder
-     * @throws QpackException If the Huffman coding is invalid
+     * @throws QpackException If the Huffman coding is invalid or the buffer
+     *                        does not contain {@code length} bytes
      */
     public static void decode(ByteBuffer data, int length, StringBuilder target)
             throws QpackException {
+        if (length < 0 || data.remaining() < length) {
+            throw new QpackException(sm.getString("qpack.huffmanInputTooShort",
+                    Integer.valueOf(length),
+                    Integer.valueOf(data.remaining())));
+        }
+        int start = data.position();
         try {
             HPackHuffman.decode(data, length, target);
         } catch (HpackException e) {
+            // HPackHuffman.decode() consumes the literal's bytes while walking
+            // the tree and only validates EOS/padding at the end. Restore the
+            // caller's position so a failure leaves the buffer untouched,
+            // matching the incomplete-input rewind contract of the QPACK
+            // decoder.
+            data.position(start);
             throw new QpackException(e.getMessage(), e);
         }
     }

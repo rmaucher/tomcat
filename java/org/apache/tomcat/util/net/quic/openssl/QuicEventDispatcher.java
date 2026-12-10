@@ -23,8 +23,10 @@ package org.apache.tomcat.util.net.quic.openssl;
  * <p>
  * {@code SSL_poll()} reports an OR of event flags per item. The endpoint
  * services each item by handling the highest-priority bucket that has any flag
- * set, following the OpenSSL reference order {@code ERROR -> IN -> OUT}: within
- * a bucket exactly one handler runs, the buckets are mutually exclusive per
+ * set, following an {@code ERROR -> IN -> OUT} priority (an endpoint design
+ * choice; {@code SSL_poll(3)} leaves servicing order to the application since
+ * all events are level-triggered): within a bucket exactly one handler runs,
+ * the buckets are mutually exclusive per
  * iteration, and handling a bucket counts as progress except where noted. A
  * poll-failure flag ({@code F}) is handled by the endpoint before classification
  * (it evicts a failing stream or connection; a failing listener is retained),
@@ -40,11 +42,11 @@ final class QuicEventDispatcher {
     //
     // F is part of the ERROR composite even though the endpoint handles it
     // before calling classify(): per SSL_poll(3) it is one of the error
-    // flags, so a revents mask that still carries F (unreachable through
-    // the endpoint, whose poll loop evicts F first) deliberately falls into
-    // the error bucket: on a non-listener item it yields ERROR_OTHER, which
-    // counts as progress, rather than being routed to an IN/OUT handler of
-    // an item SSL_poll() could not poll.
+    // flags. A revents mask that carries F together with a more specific
+    // error flag (EL/EC/ECD/ER/EW) is classified by that specific flag; F
+    // yields ERROR_OTHER only when it is the sole error flag set. ERROR_OTHER
+    // is deliberately not counted as progress, so the sweep backs off instead
+    // of spinning on an item SSL_poll() could not poll.
     private static final long SSL_POLL_ERROR = QuicPoll.SSL_POLL_EVENT_F |
             QuicPoll.SSL_POLL_EVENT_EL |
             QuicPoll.SSL_POLL_EVENT_EC |
@@ -143,6 +145,7 @@ final class QuicEventDispatcher {
             if ((revents & QuicPoll.SSL_POLL_EVENT_R) != 0) {
                 return QuicEvent.READABLE;
             }
+            // Unreachable: every bit of SSL_POLL_IN (IC|IS|R) is handled above.
             return QuicEvent.NONE;
         }
         if ((revents & SSL_POLL_OUT) != 0) {
@@ -152,6 +155,8 @@ final class QuicEventDispatcher {
             if ((revents & QuicPoll.SSL_POLL_EVENT_W) != 0) {
                 return QuicEvent.WRITABLE;
             }
+            // Unreachable: SSL_POLL_OUT only aggregates OS|W (the IN bucket
+            // above has the analogous IC|IS|R chain).
             return QuicEvent.NONE;
         }
         return QuicEvent.NONE;

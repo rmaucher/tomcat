@@ -70,6 +70,15 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
     private static final int WRITE_TERMINAL = -2;
 
     /**
+     * Maximum size of the staging buffer used by a direct-path read. A single
+     * native read returns at most one received STREAM-frame chunk, so staging
+     * the caller's whole remaining space (up to the HTTP/3 processor's 64 KiB
+     * input buffer) amplified transient allocation for every read. Reads
+     * report partial results, so a bounded staging buffer is correct.
+     */
+    private static final int DIRECT_READ_STAGING_LIMIT = 16 * 1024;
+
+    /**
      * The endpoint that owns this wrapper.
      */
     private final QuicheEndpoint endpoint;
@@ -109,7 +118,10 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
         // The write staging buffer only feeds doWrite(), which forwards to the
         // quiche transmit queue; matching the configured application write
         // buffer avoids a per-request 64 KiB allocation for the common small
-        // response.
+        // response. This trades a higher poll-thread hand-off frequency on
+        // large responses (one hop per staging-buffer fill) for the smaller
+        // per-stream allocation; the OpenSSL transport makes the opposite
+        // trade-off with a 64 KiB floor.
         this.socketBufferHandler = new SocketBufferHandler(
                 endpoint.getSocketProperties().getAppReadBufSize(),
                 Math.max(8192, endpoint.getSocketProperties().getAppWriteBufSize()),
@@ -160,6 +172,21 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
     }
 
 
+    @Override
+    public boolean hasBufferedReadData() {
+        if (super.hasBufferedReadData()) {
+            return true;
+        }
+        // The stream's prefetch buffer is a second, wrapper-owned read buffer
+        // that the endpoint fills on the poll thread; bytes left there are
+        // served by the next read from this wrapper and must count for the
+        // HTTP/3 clean-FIN probe, as they do for the OpenSSL transport.
+        QuicheStreamWrapper stream = getSocket();
+        return stream != null && !stream.isFreed() && !stream.isDeregistered() &&
+                stream.hasBufferedReadData();
+    }
+
+
     /**
      * Returns the stream backing this wrapper iff its transport state is
      * safe to touch: the stream is present, not freed, and the parent
@@ -167,7 +194,8 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
      * {@code null} result into their own contract: read paths throw
      * {@code EOFException}, write paths throw {@code IOException}, and
      * best-effort paths ({@code concludeStream}, {@code resetStream},
-     * {@code processSendfile}) return silently.
+     * {@code shutdownRead}) return silently. {@code processSendfile} does not
+     * call this method (it fails closed before any native I/O).
      *
      * @return the live stream, or {@code null} if it must not be touched
      */
@@ -331,7 +359,7 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                 // the just-pumped datagrams can be consumed on the retry.
                 return pauseBriefly(deadlineNanos);
             }
-            return awaitWakeRemaining(readWaiter(), readWakeups(), seq, deadlineNanos);
+            return awaitWakeRemaining(readWakeups(), seq, deadlineNanos);
         } finally {
             readWaiter().compareAndSet(self, null);
             if (conn != null) {
@@ -372,7 +400,7 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
             if (endpoint.isPollThread()) {
                 return pauseBriefly(deadlineNanos);
             }
-            return awaitWakeRemaining(writeWaiter(), writeWakeups(), seq, deadlineNanos);
+            return awaitWakeRemaining(writeWakeups(), seq, deadlineNanos);
         } finally {
             writeWaiter().compareAndSet(self, null);
             if (conn != null) {
@@ -384,8 +412,8 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
 
     /*
      * The stream for the park-time re-arm index registration (the re-arm
-     * sweep work set). Null when the stream is already detached, in which
-     * case there is no sweep that could serve this wait anyway.
+     * sweep work set). This always returns the wrapper's stream: detachment is
+     * carried by the freed/deregistered flags, which the re-arm sweeps check.
      */
     private QuicheStreamWrapper rearmStream() {
         return getSocket();
@@ -505,7 +533,7 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                     if (to.remaining() >= limit) {
                         // Direct path: read straight from the QUIC stream into
                         // the caller's buffer, up to its full remaining space.
-                        nRead = fillReadBufferDirect(to);
+                        nRead = fillReadBufferDirectCopy(to);
                     } else {
                         nRead = fillReadBuffer();
                         if (nRead > 0) {
@@ -546,6 +574,36 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
 
     private int fillReadBufferDirect(ByteBuffer buffer) throws IOException {
         return onPollThread(() -> fillReadBufferDirect0(buffer));
+    }
+
+
+    /**
+     * Direct read into the caller's destination buffer. The hop task must never
+     * hold the caller's buffer: an abandoned hop can still execute on the poll
+     * thread and would then mutate a buffer whose owner has already given up,
+     * without holding {@code readLock} (the OpenSSL transport fills a staging
+     * buffer for the same reason). Fill a fresh staging buffer in the task and
+     * copy into the caller's buffer on this thread after the hop returns, so
+     * bytes landing after an abandoned wait are discarded with the staging
+     * buffer.
+     *
+     * @param to The caller's destination buffer
+     *
+     * @return The number of bytes read, or -1 for EOF
+     *
+     * @throws IOException If the hop or the read fails
+     */
+    private int fillReadBufferDirectCopy(ByteBuffer to) throws IOException {
+        // Bound the staging allocation: one native read returns at most a
+        // STREAM-frame chunk, not the caller's whole remaining space.
+        ByteBuffer staging = ByteBuffer.allocate(
+                Math.min(to.remaining(), DIRECT_READ_STAGING_LIMIT));
+        int nRead = onPollThread(() -> fillReadBufferDirect0(staging));
+        if (nRead > 0) {
+            staging.flip();
+            to.put(staging);
+        }
+        return nRead;
     }
 
 
@@ -593,14 +651,17 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
         // but fail with INVALID_STREAM_STATE. Report the cached state
         // instead, so reads after EOF always return -1 (or the recorded
         // reset/close as EOFException) rather than a spurious IOException.
-        if (stream.isFinReceived()) {
-            return -1;
-        }
         QuicStream.ReadState readState = stream.getReadState();
         if (readState == QuicStream.ReadState.RESET_LOCAL ||
                 readState == QuicStream.ReadState.RESET_REMOTE ||
                 readState == QuicStream.ReadState.CONN_CLOSED) {
+            // Check the terminal state before the FIN cache: a FIN that
+            // arrived before a later reset must not mask the reset as a
+            // clean EOF.
             throw new EOFException(sm.getString("socketWrapper.quicStreamClosed"));
+        }
+        if (stream.isFinReceived()) {
+            return -1;
         }
 
         int remaining = buffer.remaining();
@@ -941,15 +1002,31 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                 ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(blockingWriteTimeoutMs())
                 : 0L;
 
+        // Copy the remaining bytes once per doWrite() call into an immutable
+        // snapshot: every retry sends a slice of this snapshot instead of the
+        // caller's live staging buffer. An abandoned hop can still be executing
+        // on the poll thread after the caller gives up (the future is cancelled,
+        // the task is not interrupted), and the caller may then reuse or mutate
+        // its buffer, so the task must read stable bytes.
+        ByteBuffer snapshot = null;
+        int snapshotBase = 0;
         while (buffer.hasRemaining()) {
             // Anchor progress to the position at the start of this iteration:
             // writeChunk() consumes all remaining bytes, but quiche may accept
             // only a prefix of them.
             int iterPos = buffer.position();
+            if (snapshot == null) {
+                snapshotBase = iterPos;
+                snapshot = ByteBuffer.allocate(buffer.remaining());
+                snapshot.put(buffer.duplicate());
+                snapshot.flip();
+            }
+            ByteBuffer chunk = snapshot.duplicate();
+            chunk.position(iterPos - snapshotBase);
 
             int written;
             try {
-                written = writeChunk(stream, buffer);
+                written = writeChunk(chunk);
             } catch (IOException ioe) {
                 buffer.position(iterPos);
                 throw new IOException(sm.getString("socketWrapper.quicWriteError"), ioe);
@@ -1012,16 +1089,18 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
 
 
     /**
-     * Writes the accepted prefix of the buffer's remaining bytes to the
+     * Writes the accepted prefix of the owned, immutable snapshot to the
      * stream on the poll thread via quiche_conn_stream_send(). The caller
-     * advances its buffer by the returned count.
+     * advances its live buffer by the returned count.
+     *
+     * @param snapshot The immutable snapshot slice to send from
      *
      * @return the number of bytes written, {@code -1} if the write would
      *         block, or {@link #WRITE_TERMINAL} if the stream/connection is
      *         in a terminal write state
      * @throws IOException if the native write fails unexpectedly
      */
-    private int writeChunk(QuicheStreamWrapper stream, ByteBuffer buffer) throws IOException {
+    private int writeChunk(ByteBuffer snapshot) throws IOException {
         return onPollThread(() -> {
             // Re-check liveness on the poll thread: the caller's liveStream()
             // check may have happened before its hop was queued, and the
@@ -1051,10 +1130,10 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
             // Copy only the accepted prefix into the native staging buffer.
             // Copying the entire remaining buffer here made repeated
             // flow-control retries of a large write O(n^2) in heap copying.
-            int toSend = (int) Math.min(capacity, buffer.remaining());
+            int toSend = (int) Math.min(capacity, snapshot.remaining());
             try (Arena localArena = Arena.ofConfined()) {
                 MemorySegment dataSeg = localArena.allocate(toSend);
-                ByteBuffer source = buffer.duplicate();
+                ByteBuffer source = snapshot.duplicate();
                 source.limit(source.position() + toSend);
                 dataSeg.asByteBuffer().put(source);
                 MemorySegment errPtr = localArena.allocate(ValueLayout.JAVA_LONG);
@@ -1140,6 +1219,12 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
             // readable level-wise is serviced without waiting for new traffic.
             QuicheConnectionWrapper conn = stream.getConnection();
             conn.addReadInterestRearm(stream);
+            // If a close (setDeregistered() clears the latch and releases the
+            // entry) races this add, a stale entry with the latch cleared can
+            // remain; the next rearmReadWaiters sweep removes entries whose
+            // stream no longer has read interest, so no immediate self-heal
+            // is needed here (unlike registerWriteInterest(), which removes
+            // its own entry explicitly).
             QuicheEndpoint ep = conn.getEndpoint();
             if (ep != null) {
                 ep.kickPollLoop(conn);
@@ -1152,9 +1237,11 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
     public void registerWriteInterest() {
         QuicheStreamWrapper stream = getSocket();
         if (stream != null && stream.setWriteInterestIfAbsent()) {
-            // The false→true transition: register the stream in the
-            // connection's write re-arm index (re-arm sweep work set) before
-            // the latch becomes observable to the writable sweep.
+            // The false→true transition: latch first, then register the
+            // stream in the connection's write re-arm index. The writable
+            // sweep walks the index rather than the latch, so a not-yet-indexed
+            // stream is skipped until the next level-triggered pass; the
+            // post-add deregistered/freed check below closes the close race.
             QuicheConnectionWrapper conn = stream.getConnection();
             conn.addWriteRearm(stream);
             if (stream.isDeregistered() || stream.isFreed()) {
@@ -1177,7 +1264,7 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
     }
 
 
-    // ------------------------------------- Sendfile (emulated via read+write for QUIC)
+    // ------------------------------------- Sendfile (not supported for QUIC)
 
     @Override
     public SendfileDataBase createSendfileData(String filename, long pos, long length) {
@@ -1204,7 +1291,8 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
 
 
     /**
-     * Sendfile data for QUIC streams, emulated via read+write.
+     * Sendfile data for QUIC streams. There is no emulation: processSendfile()
+     * fails closed with SendfileState.ERROR (HTTP/3 has no sendfile path).
      */
     private static class QuicSendfileData extends SendfileDataBase {
 
@@ -1302,6 +1390,13 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                 } finally {
                     readLock.unlock();
                 }
+                // Bytes staged in nonBlockingWriteBuffer by non-blocking
+                // writes are released when this wrapper becomes unreachable
+                // (WriteBuffer.clear() is package-private in
+                // org.apache.tomcat.util.net and not accessible here). No
+                // functional path reads them after close: hasBufferedWrites()
+                // short-circuits on the null handler and the shutdown flush
+                // skips closed wrappers.
             }
         } finally {
             writeLock.unlock();
@@ -1428,8 +1523,8 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
 
     /**
      * SSLSupport implementation for QUIC streams on the quiche transport.
-     * The quiche C API exposes no negotiated cipher suite or legacy session
-     * id, and only a leaf peer certificate plus a serialized session (not the
+     * The quiche C API exposes no negotiated cipher suite, legacy session id
+     * or serialized session, and only a leaf peer certificate (not the
      * Java-style peer chain), so those report "unavailable" ({@code null}),
      * matching what {@code QuicOpenSSLSocketWrapper}'s support does for its
      * unknowns. QUIC always runs over TLS 1.3 (RFC 9001 Section 4.2).

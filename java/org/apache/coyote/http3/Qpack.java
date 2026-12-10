@@ -22,14 +22,21 @@ import org.apache.tomcat.util.res.StringManager;
 
 
 /**
- * Core QPACK utilities per RFC 9204: static table, integer encoding/decoding.
+ * Core HTTP/3/QPACK coding utilities: static table (RFC 9204 Appendix A),
+ * QUIC variable-length integers (RFC 9000), HTTP/3 frame headers (RFC 9114),
+ * prefixed integers and string literals (RFC 9204), and dynamic-table
+ * entry-size accounting (RFC 9204 Section 3.2.1).
  */
 final class Qpack {
 
     private static final StringManager sm = StringManager.getManager(Qpack.class);
 
     /**
-     * Default dynamic table capacity.
+     * Default maximum dynamic table capacity (SETTINGS_QPACK_MAX_TABLE_CAPACITY
+     * / decoder hard limit, RFC 9204 Sections 3.2.3 and 5). The dynamic table
+     * itself starts at capacity zero (RFC 9204 Section 3.2.2) and the RFC
+     * default for this setting is zero; 4096 is Tomcat's local default, which
+     * is always advertised explicitly in the SETTINGS frame.
      */
     static final int DEFAULT_TABLE_SIZE = 4096;
 
@@ -205,8 +212,12 @@ final class Qpack {
 
     /**
      * Decodes a QUIC variable-length integer (RFC 9000 Section 16).
-     * Used for HTTP/3 frame types and frame lengths (RFC 9114 Section 7.1)
-     * and for SETTINGS identifiers and values (RFC 9114 Section 7.2.4).
+     * Used for HTTP/3 frame types and frame lengths (RFC 9114 Section 7.1),
+     * SETTINGS identifiers and values (RFC 9114 Section 7.2.4),
+     * unidirectional stream type identification (RFC 9114 Section 6.2),
+     * push-ID payloads (GOAWAY, MAX_PUSH_ID, CANCEL_PUSH, RFC 9114
+     * Sections 7.2.3, 7.2.6 and 7.2.7) and PRIORITY_UPDATE element IDs
+     * (RFC 9218 Section 7.2).
      * <p>
      * 2-bit prefix encodes the length:
      * <ul>
@@ -489,6 +500,12 @@ final class Qpack {
      */
     public static void decodeRawLiteral(ByteBuffer source, int length,
             StringBuilder target) {
+        if (length < 0) {
+            // Consistency with QpackHuffman.decode: a negative length is a
+            // caller bug, not an empty literal.
+            throw new IllegalArgumentException(
+                    "negative raw-literal length: " + length);
+        }
         for (int i = 0; i < length; i++) {
             target.append((char) (source.get() & 0xFF));
         }

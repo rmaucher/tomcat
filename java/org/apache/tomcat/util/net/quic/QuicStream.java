@@ -23,9 +23,11 @@ import java.nio.ByteBuffer;
  * <p>
  * QUIC multiplexes the data of an application protocol over one transport
  * connection, so the stream is the unit of I/O the application protocol
- * works with. Every stream belongs to a parent {@link QuicConnection} and
- * is either readable, writable or both, depending on how it was created and
- * by which peer (RFC 9000 Section 2).
+ * works with. Every stream normally belongs to a parent
+ * {@link QuicConnection} (the only null-returning implementation is a test
+ * double; production streams always have one) and is either readable,
+ * writable or both, depending on
+ * how it was created and by which peer (RFC 9000 Section 2).
  * <p>
  * This interface is part of the QUIC abstraction in this package that the
  * application protocol implementation (HTTP/3 in practice) depends on. The
@@ -43,8 +45,9 @@ import java.nio.ByteBuffer;
 public interface QuicStream {
 
     /**
-     * The state of the read side of a QUIC stream (RFC 9000 Section 2.4,
-     * the receive part of the stream state machine).
+     * The state of the read side of a QUIC stream (RFC 9000 Section 3.2),
+     * extended with a local {@link #CONN_CLOSED} state for the case where the
+     * owning connection is gone.
      */
     enum ReadState {
         /**
@@ -85,8 +88,10 @@ public interface QuicStream {
     /**
      * Returns the connection this stream belongs to.
      *
-     * @return The parent QUIC connection, or {@code null} if the stream was
-     *         created without one
+     * @return The parent QUIC connection; production implementations always
+     *         return a non-null connection (the only null-returning
+     *         implementation is a test double), so production callers may
+     *         dereference it without a null check
      */
     QuicConnection getConnection();
 
@@ -104,7 +109,11 @@ public interface QuicStream {
      * Returns whether the transport resources backing this stream have been
      * released. Operations against a freed stream are undefined; code paths
      * that may race with stream teardown must check this first and fail
-     * fast.
+     * fast. Implementations must make the transition to freed and the native
+     * release mutually exclusive, but the check is advisory: a {@code false}
+     * read does not guarantee that the stream stays alive for the duration of
+     * the subsequent operation, and a post-check failure must be treated as
+     * fatal rather than retried.
      *
      * @return {@code true} if the stream's transport resources have been
      *         released
@@ -116,6 +125,13 @@ public interface QuicStream {
      * Returns whether this stream wrapper was created for a late readable
      * edge on a request that already completed. Such a dispatch carries no
      * new request and must be closed without protocol processing.
+     * <p>
+     * Transports whose event delivery cannot re-fire an edge for a finalised
+     * stream (edge-driven poll sets with deregistration, or a read shutdown
+     * that removes the stream from the readable set) may always return
+     * {@code false}; a transport that can re-fire such an edge must mark the
+     * wrapper so the protocol layer can close it without protocol
+     * processing.
      *
      * @return {@code true} if this is a late duplicate edge
      */
@@ -126,14 +142,22 @@ public interface QuicStream {
 
     /**
      * Returns the data the transport has queued as pending to be written on
-     * this stream, or a buffer with nothing to write when no data is pending.
-     * The pending bytes are {@code [position, limit)}; the transport may
-     * create or maintain the buffer in read mode or in a write-mode view with
-     * the same current position/limit. The buffer is owned by the transport;
-     * readers must not modify it besides consuming it with relative get
-     * operations.
+     * this stream in read mode, or {@code null} when no data is pending. The
+     * pending bytes are {@code [position, limit)}. The buffer is owned by the
+     * transport; readers must not mutate it in any way - position, limit,
+     * mark or contents - because the transport still has to send exactly the
+     * bytes in {@code [position, limit)}; reading must use only relative or
+     * absolute {@code get()} and {@code remaining()}. Consuming bytes is done
+     * by the transport's write path, not by the caller. The buffer is the
+     * transport's live object: its position/limit may change between calls and
+     * callers must not cache the reference across a write. The buffer
+     * reference is published to the worker that dispatches the stream; the
+     * transport guarantees the visibility (ngtcp2 and quiche use a volatile
+     * field, OpenSSL relies on the poll-thread confinement and executor
+     * happens-before).
      *
-     * @return The pending write data, may be {@code null}
+     * @return The pending write data in read mode, or {@code null} when no
+     *         data is pending
      */
     ByteBuffer getWriteBuffer();
 }

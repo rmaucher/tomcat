@@ -17,6 +17,9 @@
 package org.apache.tomcat.util.net.quic.openssl;
 
 import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -35,6 +38,7 @@ import org.apache.tomcat.util.net.SSLHostConfigPreSharedKey;
 import org.apache.tomcat.util.net.openssl.OpenSSLPreSharedKeySelector;
 import org.apache.tomcat.util.net.openssl.panama.CertificateLoader;
 import org.apache.tomcat.util.net.openssl.panama.CertificateLoader.CertificateEntry;
+import org.apache.tomcat.util.openssl.openssl_h;
 import org.apache.tomcat.util.res.StringManager;
 
 /**
@@ -45,7 +49,13 @@ import org.apache.tomcat.util.res.StringManager;
  * OpenSSL-heap certificate objects are not arena-owned and are released
  * only by {@link #free()}. The collection structure is immutable, but the
  * {@link CertificateEntry#chain} array is a mutable Java-side view (see its
- * documentation).
+ * documentation). The pre-shared-key selectors are not deep snapshots: they
+ * copy the identity-to-object map but read the key/digest live from the
+ * {@code SSLHostConfigPreSharedKey} at handshake time. There is no JMX write
+ * path for the PSK objects and their fields are not volatile, so a PSK
+ * changed at runtime is not guaranteed to be visible to the poll thread: a
+ * PSK change requires a certificate/configuration reload to rebuild the
+ * selector and the native snapshot.
  * <p>
  * The snapshot is built once by {@link #buildCertConfig(SSLHostConfig,
  * SSLHostConfig[])} on top of {@link CertificateLoader#loadCertEntry} for the
@@ -170,8 +180,9 @@ public class QuicCertConfig {
      *                              configured and no host offers a
      *                              certificate
      * @param cipherSuites          TLS 1.3 cipher suites for the native context
-     * @param arena                 Arena owning the native objects of this
-     *                              snapshot
+     * @param arena                 Arena owning the DER staging allocations of
+     *                              this snapshot; the native certificate
+     *                              objects are released by {@link #free()}
      */
     public QuicCertConfig(String defaultHostName, List<CertificateEntry> defaultCerts,
             Map<String, List<CertificateEntry>> certsByHost,
@@ -251,7 +262,7 @@ public class QuicCertConfig {
      *
      * @throws IllegalStateException If the snapshot cannot be built
      */
-    static QuicCertConfig buildCertConfigOrThrow(SSLHostConfig defaultHostConfig,
+    public static QuicCertConfig buildCertConfigOrThrow(SSLHostConfig defaultHostConfig,
             SSLHostConfig[] hostConfigs) {
         return buildCertConfigInternal(defaultHostConfig, hostConfigs, true);
     }
@@ -274,8 +285,30 @@ public class QuicCertConfig {
             Map<String, List<CertificateEntry>> certsByHost = new HashMap<>();
             Map<String, OpenSSLPreSharedKeySelector> pskByHost = new HashMap<>();
             Map<String, QuicClientAuthConfig> clientAuthByHost = new HashMap<>();
+            Map<String, String> originalHostNames = new HashMap<>();
             for (SSLHostConfig hostConfig : hostConfigs) {
                 String hostName = hostConfig.getHostName().toLowerCase(Locale.ENGLISH);
+                String original = originalHostNames.putIfAbsent(hostName,
+                        hostConfig.getHostName());
+                if (original != null &&
+                        !original.equals(hostConfig.getHostName())) {
+                    // SNI host names are case-insensitive. The current
+                    // SSLHostConfig API cannot produce two configurations
+                    // whose names differ only in case (setHostName() stores
+                    // the lower-cased name and the base endpoint keys its map
+                    // by it), so this guard is defensive against a future or
+                    // reflectively modified SSLHostConfig invariant. This
+                    // snapshot lower-cases them into one key, and the winner
+                    // would depend on the map's unspecified iteration order.
+                    // Fail closed instead of serving whichever policy
+                    // happened to be applied last. Exact duplicates keep the
+                    // established "later replaces earlier" behaviour (the
+                    // base endpoint rejects them through its public API).
+                    failBuild(sm.getString("quicEndpoint.duplicateHostName",
+                            hostConfig.getHostName()), throwOnFailure, loaded,
+                            loadedClientAuth, arena);
+                    return null;
+                }
                 if (hostConfig != defaultHostConfig &&
                         !hostConfig.getCipherSuites().equals(
                                 defaultHostConfig.getCipherSuites())) {
@@ -283,7 +316,16 @@ public class QuicCertConfig {
                             hostConfig.getHostName()));
                 }
                 String groups = hostConfig.getGroups();
-                if (groups != null && !groups.trim().isEmpty()) {
+                // A groups value inherited from the jdk.tls.namedGroups JVM
+                // default is not a host configuration: warning about it per
+                // host would mis-state the configuration. The distinction is
+                // made by comparison here rather than by adding an
+                // "explicitly set" flag to SSLHostConfig. An explicitly
+                // configured value that happens to equal the JVM default is
+                // indistinguishable (accepted corner case).
+                if (groups != null && !groups.trim().isEmpty() &&
+                        !isInheritedJvmDefaultGroups(groups,
+                                System.getProperty("jdk.tls.namedGroups"))) {
                     // The native context never calls SSL_CTX_set1_groups_list(),
                     // so a key-exchange group restriction would otherwise be
                     // silently replaced by OpenSSL's default group list.
@@ -291,10 +333,20 @@ public class QuicCertConfig {
                             hostConfig.getHostName(), groups));
                 }
                 Set<String> protocols = hostConfig.getProtocols();
-                if (protocols != null && !protocols.isEmpty() &&
-                        !protocols.contains("TLSv1.3")) {
+                boolean tls13Enabled = false;
+                if (protocols != null) {
+                    for (String protocol : protocols) {
+                        if ("TLSv1.3".equalsIgnoreCase(protocol)) {
+                            tls13Enabled = true;
+                            break;
+                        }
+                    }
+                }
+                if (protocols != null && !tls13Enabled) {
                     // QUIC mandates TLS 1.3 (RFC 9001); a protocol set that
-                    // excludes it cannot be honoured by this transport.
+                    // excludes it cannot be honoured by this transport. An
+                    // explicitly empty set is warned about too: it is exactly
+                    // the configuration least compatible with QUIC.
                     log.warn(sm.getString("quicEndpoint.protocolsUnsupported",
                             hostConfig.getHostName(), protocols.toString()));
                 }
@@ -334,6 +386,24 @@ public class QuicCertConfig {
                 for (SSLHostConfigCertificate certificate : hostConfig.getCertificates()) {
                     CertificateEntry entry = CertificateLoader.loadCertEntry(certificate, arena);
                     if (entry != null) {
+                        if (!validateCertKeyPair(entry)) {
+                            // A readable but mismatched certificate/private
+                            // key pair passes SSL_use_certificate() and
+                            // SSL_use_PrivateKey() (they do not check the
+                            // pair) but fails later during the handshake for
+                            // every client that selects this host. Reject it
+                            // as a configuration error, like the TCP OpenSSL
+                            // engine's SSL_CTX_check_private_key() does in
+                            // OpenSSLContext.applyCertEntry().
+                            String certFileForLog =
+                                    certificateFileForLog(certificate);
+                            CertificateLoader.freeCertEntry(entry);
+                            return failBuild(sm.getString(
+                                    "certificateLoader.certKeyMismatch",
+                                    hostConfig.getHostName(), certFileForLog),
+                                    throwOnFailure, loaded, loadedClientAuth,
+                                    arena);
+                        }
                         entries.add(entry);
                         loaded.add(entry);
                         if (log.isInfoEnabled()) {
@@ -478,10 +548,14 @@ public class QuicCertConfig {
             log.error(sm.getString("certificateLoader.certificateBuildError"), e);
             return null;
         } catch (Throwable t) {
-            ExceptionUtils.handleThrowable(t);
+            // Release everything loaded so far before propagating, including a
+            // VirtualMachineError: the entries and arena already own native
+            // memory and must not leak because handleThrowable() rethrows the
+            // VM error.
             freeLoadedClientAuths(loadedClientAuth);
             freeLoadedEntries(loaded);
             CertificateLoader.closeQuietly(arena);
+            ExceptionUtils.handleThrowable(t);
             if (throwOnFailure) {
                 throw new IllegalStateException(
                         sm.getString("certificateLoader.certificateBuildError"), t);
@@ -496,8 +570,10 @@ public class QuicCertConfig {
      * Records a build failure. When {@code throwOnFailure} is {@code false},
      * this method releases the partially built entries and closes the arena
      * before returning {@code null}. When it is {@code true}, the method throws
-     * before releasing; {@code build()}'s outer catch owns the release and
-     * rethrows, so the material is released exactly once.
+     * before releasing;
+     * {@link #buildCertConfigInternal(SSLHostConfig, SSLHostConfig[], boolean)}'s
+     * outer catch owns the release and rethrows, so the material is released
+     * exactly once.
      *
      * @param message        The specific failure message
      * @param throwOnFailure Whether to throw or return {@code null}
@@ -637,6 +713,148 @@ public class QuicCertConfig {
         if (file == null) {
             return sm.getString("certificateLoader.inMemoryKeyManager");
         }
-        return file;
+        // Absolute locators may be URIs whose userinfo carries credentials
+        // (user:secret@host); never log them in the clear.
+        return redactUriUserInfo(file);
+    }
+
+
+    /**
+     * Removes the userinfo component from an absolute URI for logging, leaving
+     * the locator recognizable (scheme, host, path) without credentials. A
+     * plain file path is returned unchanged.
+     *
+     * @param locator The configured certificate/keystore locator
+     *
+     * @return The locator with any URI userinfo omitted
+     */
+    private static String redactUriUserInfo(String locator) {
+        try {
+            URI uri = new URI(locator);
+            if (uri.getScheme() == null || uri.getRawUserInfo() == null) {
+                return locator;
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.append(uri.getScheme()).append("://");
+            if (uri.getHost() != null) {
+                sb.append(uri.getHost());
+            }
+            if (uri.getRawPath() != null) {
+                sb.append(uri.getRawPath());
+            }
+            return sb.toString();
+        } catch (URISyntaxException e) {
+            // Not parseable as a URI (for example a locator accepted by a
+            // custom ConfigFileLoader): still apply a best-effort userinfo
+            // strip so an embedded user:password@ is not logged in the clear.
+            return stripUserInfoFallback(locator);
+        }
+    }
+
+
+    /**
+     * Best-effort userinfo strip for a locator that is not a valid URI. Only a
+     * scheme-qualified value can carry userinfo; a plain file path is returned
+     * unchanged. The userinfo is the authority component before the last '@'
+     * that precedes any path, query or fragment.
+     *
+     * @param locator The locator string
+     *
+     * @return The locator with a userinfo component removed, if one was found
+     */
+    private static String stripUserInfoFallback(String locator) {
+        int scheme = locator.indexOf("://");
+        if (scheme < 0) {
+            return locator;
+        }
+        int authorityStart = scheme + 3;
+        int authorityEnd = locator.length();
+        for (int i = authorityStart; i < locator.length(); i++) {
+            char c = locator.charAt(i);
+            if (c == '/' || c == '?' || c == '#') {
+                authorityEnd = i;
+                break;
+            }
+        }
+        int at = locator.lastIndexOf('@', authorityEnd - 1);
+        if (at < authorityStart) {
+            return locator;
+        }
+        return locator.substring(0, authorityStart) + locator.substring(at + 1);
+    }
+
+
+    /**
+     * Verifies that the private key of a loaded entry matches its leaf
+     * certificate, using a temporary, otherwise unused SSL_CTX (the same
+     * check the TCP OpenSSL engine performs with
+     * {@code SSL_CTX_check_private_key()} in
+     * {@code OpenSSLContext.applyCertEntry()}). Without it a readable but
+     * mismatched pair would pass the snapshot build and fail for every client
+     * that selects the host during the handshake, instead of being rejected
+     * as a configuration error.
+     * <p>
+     * Failing to create the temporary context does not fail the build (the
+     * real certificate application path reports its own errors); if the pair
+     * cannot be installed into the temporary context, or the installed key
+     * does not match the certificate, the entry is rejected.
+     *
+     * @param entry The loaded certificate/private-key entry
+     *
+     * @return {@code true} if the key matches the certificate (or the check
+     *         could not be run), {@code false} if the pair does not match
+     */
+    private static boolean validateCertKeyPair(CertificateEntry entry) {
+        MemorySegment ctx = MemorySegment.NULL;
+        try {
+            ctx = openssl_h.SSL_CTX_new(openssl_h.TLS_server_method());
+            if (ctx == null || ctx.equals(MemorySegment.NULL)) {
+                return true;
+            }
+            // SSL_CTX_use_PrivateKey() checks the private key against the
+            // certificate of the same type already installed in the context
+            // and fails with "key values mismatch" for a mismatched pair.
+            if (openssl_h.SSL_CTX_use_certificate(ctx, entry.leaf) != 1 ||
+                    openssl_h.SSL_CTX_use_PrivateKey(ctx, entry.key) != 1) {
+                return false;
+            }
+            return openssl_h.SSL_CTX_check_private_key(ctx) == 1;
+        } catch (Throwable t) {
+            ExceptionUtils.handleThrowable(t);
+            return true;
+        } finally {
+            if (ctx != null && !ctx.equals(MemorySegment.NULL)) {
+                openssl_h.SSL_CTX_free(ctx);
+            }
+            // A key mismatch (or an SSL_CTX_new failure) leaves errors on
+            // this thread's OpenSSL error queue; drop them so they do not
+            // surface later as an unrelated bind/reload diagnostic.
+            openssl_h.ERR_clear_error();
+        }
+    }
+
+
+    /**
+     * Returns whether the configured TLS named-groups list is the inherited
+     * {@code jdk.tls.namedGroups} JVM default rather than a host
+     * configuration. The OpenSSL QUIC transport does not apply the group
+     * list, so the per-host warning must not fire for the JVM-wide default.
+     *
+     * @param groups            The configured groups string, may be
+     *                          {@code null}
+     * @param jvmDefaultGroups  The JVM default, may be {@code null}
+     *
+     * @return {@code true} if the configured value equals the trimmed JVM
+     *         default
+     */
+    static boolean isInheritedJvmDefaultGroups(String groups,
+            String jvmDefaultGroups) {
+        if (groups == null || jvmDefaultGroups == null) {
+            return false;
+        }
+        String trimmed = groups.trim();
+        String dflt = jvmDefaultGroups.trim();
+        return !trimmed.isEmpty() && !dflt.isEmpty() &&
+                trimmed.equals(dflt);
     }
 }

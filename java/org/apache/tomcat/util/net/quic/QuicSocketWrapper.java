@@ -41,10 +41,10 @@ import org.apache.tomcat.util.res.StringManager;
  * machinery the transport implementations share: the event-driven wake-up of
  * threads blocked in synchronous reads and writes, the configured blocking
  * timeout resolution, the closed-stream guard and the stream address
- * population. The concrete transport implementation (OpenSSL and quiche each
- * provide one in a sub-package) supplies the native operations behind the
- * abstract methods; application protocol code must not reference those
- * transport packages.
+ * population. The concrete transport implementation (OpenSSL, ngtcp2 and
+ * quiche each provide one in a sub-package) supplies the native operations
+ * behind the abstract methods; application protocol code must not reference
+ * those transport packages.
  */
 public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
 
@@ -52,8 +52,9 @@ public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
 
     /**
      * How long a blocking operation waits for QUIC flow control to recover
-     * before giving up when no per-connection timeout is configured. Also
-     * bounds the emulated sendfile paths.
+     * before giving up when no per-connection timeout is configured. Sendfile
+     * is not supported by the QUIC transports (they fail closed), so this
+     * constant only bounds blocking read/write stalls.
      */
     protected static final long STALL_TIMEOUT_MS = 30000;
 
@@ -138,10 +139,14 @@ public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
      *
      * @param deadlineNanos Absolute deadline from {@link System#nanoTime()}
      *
-     * @return {@code true} if the caller should retry the read (a signal was
-     *         received before the deadline), {@code false} to give up. When
+     * @return {@code true} if the caller should retry the read: a wake-up
+     *         signal was received, or local readiness (prefetched bytes or a
+     *         terminal read state observed in the wrapper or stream buffer)
+     *         was detected; {@code false} to give up. When
      *         {@code false} is returned, read interest has been armed so the
-     *         transport delivers a regular read event once data does arrive
+     *         transport delivers a regular read event once data does arrive,
+     *         unless the endpoint is stopping, in which case no poll loop
+     *         remains and no interest is armed
      */
     public abstract boolean awaitReadableData(long deadlineNanos);
 
@@ -154,29 +159,60 @@ public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
      * Callers that need to know whether bytes are actually pending (for
      * example the HTTP/3 clean-FIN probe) must use this method instead of
      * treating EOF readiness as buffered data.
+     * <p>
+     * Contract: implementations must include any transport-owned prefetch
+     * buffer whose bytes will be served by the next read from this wrapper
+     * (the clean-FIN probe depends on it), and the method may be called from
+     * any thread, including the transport's poll thread. It must therefore
+     * never block on a lock that a worker may hold while waiting for a
+     * poll-thread hop; an implementation whose buffers are guarded by such a
+     * lock must use a non-blocking probe (tryLock and answer from the data it
+     * can safely observe), as the OpenSSL implementation does.
      *
      * @return {@code true} if at least one buffered byte is waiting to be
      *         read from this wrapper
      */
     public boolean hasBufferedReadData() {
         SocketBufferHandler handler = getSocketBufferHandler();
-        return handler != null && !handler.isReadBufferEmpty();
+        if (handler != null && !handler.isReadBufferEmpty()) {
+            return true;
+        }
+        return hasPrefetchReadData();
     }
 
 
     /**
-     * Returns whether the write side of the stream has been concluded (the
-     * FIN has been sent).
+     * Returns whether a transport-owned prefetch buffer holds bytes that the
+     * next read from this wrapper will serve. The default is {@code false};
+     * transports with a prefetch buffer override this hook, which lets them
+     * reuse the base buffer check instead of reimplementing the whole probe.
+     * Like {@link #hasBufferedReadData()}, it must be non-blocking.
      *
-     * @return {@code true} if this stream has been concluded
+     * @return {@code true} if a transport prefetch buffer holds bytes
+     */
+    protected boolean hasPrefetchReadData() {
+        return false;
+    }
+
+
+    /**
+     * Returns whether the write side of the stream has been finalised. This is
+     * best effort: most transports send a FIN, but a transport may substitute
+     * a stream reset (with an error code) for the FIN when the send cannot
+     * complete within its write timeout; the write side is finalised in
+     * either case.
+     *
+     * @return {@code true} if this stream's write side has been finalised
      */
     public abstract boolean isStreamConcluded();
 
 
     /**
-     * Concludes the stream by sending a FIN (stream-level close, RFC 9000
-     * Section 2.4). No error code is transmitted; the peer sees a graceful
-     * end of stream.
+     * Concludes the stream, normally by sending a FIN (stream-level close,
+     * RFC 9000 Section 2.4). This is best effort: a transport may substitute a
+     * stream reset with an error code when the FIN tail cannot be sent within
+     * its write timeout (the ngtcp2 implementation does this), so the peer is
+     * not guaranteed to see a graceful end of stream.
      *
      * @throws IOException If an I/O error occurs
      */
@@ -330,10 +366,12 @@ public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
 
 
     /**
-     * Wakes a worker parked in {@link #awaitReadableData(long)}. Called by
-     * the transport's poll thread on a read event for this stream and on
-     * every terminal stream/connection state change. Safe to call with no
-     * waiter present.
+     * Wakes a worker parked in {@link #awaitReadableData(long)}. Called on a
+     * read event for this stream and on every terminal stream/connection
+     * state change. Safe to call from any thread: the wake counter is
+     * incremented before the unpark and a parked waiter re-validates its
+     * sequence baseline, so a signal from a worker (for example a reset
+     * handler) cannot be lost. Calls are not restricted to the poll thread.
      */
     public void signalReadWaiter() {
         readWakeups.incrementAndGet();
@@ -342,10 +380,11 @@ public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
 
 
     /**
-     * Wakes a worker parked in the transport's write wait. Called by the
-     * transport's poll thread on a write event for this stream and on every
-     * terminal stream/connection state change. Safe to call with no waiter
-     * present.
+     * Wakes a worker parked in the transport's write wait. Called on a write
+     * event for this stream and on every terminal stream/connection state
+     * change. Safe to call from any thread (worker-thread callers such as a
+     * reset handler are supported); see {@link #signalReadWaiter()} for the
+     * sequence-counter guarantee.
      */
     public void signalWriteWaiter() {
         writeWakeups.incrementAndGet();
@@ -378,7 +417,7 @@ public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
     /**
      * The read wake-up sequence counter. Subclasses read it as the baseline
      * before registering and compare against it via {@link
-     * #awaitWakeRemaining(AtomicReference, AtomicLong, long, long)}.
+     * #awaitWakeRemaining(AtomicLong, long, long)}.
      *
      * @return The read wake-up counter
      */
@@ -417,15 +456,14 @@ public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
      * (which registers before driving the state machine so a signal racing
      * that drive cannot be lost).
      *
-     * @param waiter        The waiter slot the caller registered on
-     * @param wakeups       The wake-up counter paired with {@code waiter}
+     * @param wakeups       The wake-up counter the caller registered against
      * @param seq           The counter value read before registering
      * @param deadlineNanos Absolute deadline from {@link System#nanoTime()}
      *
      * @return {@code true} if a signal arrived before the deadline and the
      *         caller was not interrupted
      */
-    protected boolean awaitWakeRemaining(AtomicReference<Thread> waiter, AtomicLong wakeups,
+    protected boolean awaitWakeRemaining(AtomicLong wakeups,
             long seq, long deadlineNanos) {
         Thread self = Thread.currentThread();
         // Re-check after registering and driving the state machine: the drive

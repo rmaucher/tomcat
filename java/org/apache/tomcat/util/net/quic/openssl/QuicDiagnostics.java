@@ -28,6 +28,13 @@ import org.apache.tomcat.util.openssl.openssl_h;
  * OpenSSL error queue, never endpoint state. Payload dumps are deliberately
  * absent: transports log what happened (event, size), not the bytes, so
  * request data cannot leak into the log.
+ * <p>
+ * Both helpers act on the calling thread's error queue (OpenSSL keeps it per
+ * thread), so a dump taken on a thread other than the one that hit the failure
+ * renders that other thread's queue, usually {@code "<empty>"}.
+ * {@link #dumpErrorQueue()} also destroys the queue as a side effect; use
+ * {@link #clearErrorQueue()} when the caller still needs to inspect the queue
+ * (e.g. before {@code ERR_peek_error()}).
  */
 final class QuicDiagnostics {
 
@@ -46,11 +53,16 @@ final class QuicDiagnostics {
      * the diagnostics themselves would mask the real error.
      *
      * @return The rendered error queue, or {@code "<empty>"} when the queue is
-     *         empty
+     *         empty or could not be read (the read failure is swallowed per
+     *         the never-throws contract above)
      */
     static String dumpErrorQueue() {
         StringBuilder sb = new StringBuilder();
         try (Arena localArena = Arena.ofConfined()) {
+            // One reusable, zero-initialized buffer for the per-entry reason
+            // strings; ERR_error_string_n() overwrites it each iteration.
+            MemorySegment buf = localArena.allocate(256);
+            buf.fill((byte) 0);
             for (int i = 0; i < MAX_ERROR_QUEUE_ENTRIES; i++) {
                 long code;
                 try {
@@ -66,7 +78,6 @@ final class QuicDiagnostics {
                 if (code == 0) {
                     break;
                 }
-                MemorySegment buf = localArena.allocate(256);
                 try {
                     QuicBindings.ERR_error_string_n(code, buf, 256L);
                     sb.append(buf.getString(0)).append(' ');

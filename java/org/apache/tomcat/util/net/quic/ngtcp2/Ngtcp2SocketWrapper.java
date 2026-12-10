@@ -53,9 +53,9 @@ import org.apache.tomcat.util.res.StringManager;
  * <p>
  * This is modelled on
  * {@code org.apache.tomcat.util.net.quic.quiche.QuicheSocketWrapper}, not the
- * OpenSSL wrapper: it uses queue-based terminal writes and the same
- * {@code hasBufferedWrites} contract, with the native calls expressed through
- * the ngtcp2 stream API on the parent connection
+ * OpenSSL wrapper: it uses the same {@code hasBufferedWrites} contract, with
+ * the native calls expressed through the ngtcp2 stream API on the parent
+ * connection
  * ({@code ngtcp2_conn_stream_recv/send/shutdown}) instead of quiche's
  * per-stream handle. The held-back FIN tail is an optional frame-efficiency
  * optimization; normal HTTP/3 response flushes release it without the FIN,
@@ -68,10 +68,20 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
     private static final StringManager sm = StringManager.getManager(Ngtcp2SocketWrapper.class);
 
     /**
-     * writeChunk() result: the stream is in a terminal state (reset,
+     * writeBytes() result: the stream is in a terminal state (reset,
      * finished or connection closed).
      */
     private static final int WRITE_TERMINAL = -2;
+
+    /**
+     * Maximum size of the staging buffer used by a direct-path read. A single
+     * native read returns at most the stream prefetch buffer or one received
+     * STREAM-frame chunk, so staging the caller's whole remaining space (up to
+     * the HTTP/3 processor's 64 KiB input buffer) amplified transient
+     * allocation for every read by up to ~64x. Read requests report partial
+     * results, so a bounded staging buffer is functionally correct.
+     */
+    private static final int DIRECT_READ_STAGING_LIMIT = 16 * 1024;
 
     /**
      * The endpoint that owns this wrapper.
@@ -81,7 +91,7 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
     /**
      * SSL session support for this stream.
      */
-    private Ngtcp2SSLSupport sslSupport;
+    private volatile Ngtcp2SSLSupport sslSupport;
 
     /**
      * Serializes every operation that touches the shared write staging
@@ -186,6 +196,21 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
     }
 
 
+    @Override
+    public boolean hasBufferedReadData() {
+        if (super.hasBufferedReadData()) {
+            return true;
+        }
+        // The stream's prefetch buffer is a second, wrapper-owned read buffer
+        // that the endpoint fills on the poll thread; bytes left there are
+        // served by the next read from this wrapper and must count for the
+        // HTTP/3 clean-FIN probe, as they do for the OpenSSL transport.
+        Ngtcp2StreamWrapper stream = getSocket();
+        return stream != null && !stream.isFreed() && !stream.isDeregistered() &&
+                stream.hasBufferedReadData();
+    }
+
+
     /**
      * Returns the stream backing this wrapper iff its transport state is
      * safe to touch: the stream is present, not freed, not deregistered, and
@@ -283,17 +308,34 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
 
     /**
      * Whether this wrapper still has outbound data waiting for stream write
-     * capacity (the wrapper staging buffer or the non-blocking write buffer).
+     * capacity: the wrapper staging buffer, the non-blocking write buffer, or
+     * the held-back FIN tail ({@code finTail}).
      *
      * @return {@code true} if a flush would have something to send
      */
     boolean hasBufferedWrites() {
         SocketBufferHandler handler = socketBufferHandler;
-        // doClose() clears the handler without taking the write lock for
-        // readers; a poll-thread write re-arm can race that store.
+        // This probe reads the handler field without the write lock;
+        // doClose()'s clear (taken under writeLock and readLock) can race this
+        // unsynchronized load, which is benign because the field is volatile
+        // and null-checked here.
         return finTail != null ||
                 (handler != null && !handler.isWriteBufferEmpty()) ||
                 !nonBlockingWriteBuffer.isEmpty();
+    }
+
+
+    /**
+     * {@inheritDoc}
+     * <p>
+     * Also reports a held-back FIN tail ({@code finTail}), which the base
+     * implementation cannot see: up to {@code FIN_TAIL_SIZE} bytes may be
+     * waiting in the wrapper's tail stash while the base probe reports "no
+     * pending writes".
+     */
+    @Override
+    public boolean hasDataToWrite() {
+        return super.hasDataToWrite() || finTail != null;
     }
 
 
@@ -305,9 +347,10 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
      *
      * @param deadlineNanos Absolute deadline from {@link System#nanoTime()}
      *
-     * @return {@code true} to retry the read, {@code false} to give up
-     *         (interest is armed either way, so the poll loop delivers a
-     *         regular read event when data does arrive)
+     * @return {@code true} to retry the read, {@code false} to give up.
+     *         Interest is armed on the retry path; the endpoint-stopping
+     *         early return exits without arming anything (the base contract
+     *         documents the same exception).
      */
     @Override
     public boolean awaitReadableData(long deadlineNanos) {
@@ -352,7 +395,7 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                 // the just-pumped datagrams can be consumed on the retry.
                 return pauseBriefly(deadlineNanos);
             }
-            return awaitWakeRemaining(readWaiter(), readWakeups(), seq, deadlineNanos);
+            return awaitWakeRemaining(readWakeups(), seq, deadlineNanos);
         } finally {
             readWaiter().compareAndSet(self, null);
             if (conn != null) {
@@ -393,7 +436,7 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
             if (endpoint.isPollThread()) {
                 return pauseBriefly(deadlineNanos);
             }
-            return awaitWakeRemaining(writeWaiter(), writeWakeups(), seq, deadlineNanos);
+            return awaitWakeRemaining(writeWakeups(), seq, deadlineNanos);
         } finally {
             writeWaiter().compareAndSet(self, null);
             if (conn != null) {
@@ -569,7 +612,7 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                     if (to.remaining() >= limit) {
                         // Direct path: read straight from the QUIC stream into
                         // the caller's buffer, up to its full remaining space.
-                        nRead = fillReadBufferDirect(to);
+                        nRead = fillReadBufferDirectCopy(to);
                     } else {
                         nRead = fillReadBuffer();
                         if (nRead > 0) {
@@ -613,6 +656,39 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
     }
 
 
+    /**
+     * Direct read into the caller's destination buffer. The hop task must
+     * never hold the caller's buffer: an abandoned hop can still execute to
+     * completion on the poll thread (the future is cancelled, the task is
+     * not), and would then mutate a buffer whose owner has already given up,
+     * without holding {@code readLock}. The write path defends against the
+     * same hazard with an immutable snapshot, and the OpenSSL transport fills
+     * a staging buffer instead of the caller's buffer. Fill a fresh staging
+     * buffer in the task and copy into the caller's buffer on this thread
+     * after the hop returns, so bytes landing after an abandoned wait are
+     * simply discarded with the staging buffer.
+     *
+     * @param to The caller's destination buffer
+     *
+     * @return The number of bytes read, or -1 for EOF
+     *
+     * @throws IOException If the hop fails or the read fails
+     */
+    private int fillReadBufferDirectCopy(ByteBuffer to) throws IOException {
+        // Bound the staging allocation: one native read returns at most a
+        // prefetch-buffer or STREAM-frame chunk, not the caller's whole
+        // remaining space (see DIRECT_READ_STAGING_LIMIT).
+        ByteBuffer staging = ByteBuffer.allocate(
+                Math.min(to.remaining(), DIRECT_READ_STAGING_LIMIT));
+        int nRead = onPollThread(() -> fillReadBufferDirect0(staging));
+        if (nRead > 0) {
+            staging.flip();
+            to.put(staging);
+        }
+        return nRead;
+    }
+
+
     private int fillReadBufferDirect0(ByteBuffer buffer) throws IOException {
         Ngtcp2StreamWrapper stream = liveStream();
         if (stream == null) {
@@ -650,14 +726,17 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
         // but fail with INVALID_STREAM_STATE. Report the cached state
         // instead, so reads after EOF always return -1 (or the recorded
         // reset/close as EOFException) rather than a spurious IOException.
-        if (stream.isFinReceived()) {
-            return -1;
-        }
         QuicStream.ReadState readState = stream.getReadState();
         if (readState == QuicStream.ReadState.RESET_LOCAL ||
                 readState == QuicStream.ReadState.RESET_REMOTE ||
                 readState == QuicStream.ReadState.CONN_CLOSED) {
+            // Check the terminal state before the FIN cache: a FIN that
+            // arrived before a later RESET_STREAM must not mask the reset
+            // as a clean EOF.
             throw new EOFException(sm.getString("socketWrapper.quicStreamClosed"));
+        }
+        if (stream.isFinReceived()) {
+            return -1;
         }
 
         int remaining = buffer.remaining();
@@ -704,6 +783,16 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                 stream.setReadState(QuicStream.ReadState.RESET_REMOTE);
                 throw new EOFException(sm.getString("socketWrapper.quicStreamClosed"));
             }
+            if (rc == Ngtcp2Bindings.NGTCP2_ERR_CALLBACK_FAILURE) {
+                // A failing Java upcall (the receive callback) is a fatal
+                // binding failure for the whole QUIC generation, exactly as in
+                // the write path; a per-request IOException would leave the
+                // generation running with a broken binding.
+                endpoint.recordFatalBindingFailure("stream recv",
+                        new AssertionError("ngtcp2_conn_stream_recv binding failure"));
+                throw new IOException(sm.getString(
+                        "socketWrapper.quicBindingFailure", "stream recv"));
+            }
             // No NGTCP2_ERR_STREAM_STOPPED branch: ngtcp2's read path
             // (do_stream_recv / recv_buf.emit_or_discard) can only surface
             // Done, data, or StreamReset - StreamStopped belongs to the send
@@ -742,8 +831,10 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
     // ------------------------------------- Write
 
     /**
-     * Concludes this QUIC stream by sending a FIN (stream-level close) as an
-     * empty write with the fin flag set.
+     * Concludes this QUIC stream by sending its held-back tail (if any) with
+     * the fin flag set, falling back to an empty fin-write when no tail is
+     * held. If the tail cannot be delivered within the write timeout the
+     * stream is reset instead.
      */
     @Override
     public void concludeStream() throws IOException {
@@ -758,6 +849,10 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
         writeLock.lock();
         try {
             concludeStream(stream);
+            // setConcluded() records that the write side is finalised even
+            // when the held tail could not be drained and the stream was reset
+            // instead (the reset signals the truncation to the client). It
+            // does not mean "a clean FIN was sent".
             stream.setConcluded();
         } finally {
             writeLock.unlock();
@@ -1057,6 +1152,12 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
         int endLimit = buffer.limit();
         int total = endLimit - startPos;
         byte[] newTail = null;
+        // Copied once per doWrite() call, not once per retry iteration: every
+        // retry sends a slice of this immutable snapshot. Copying the whole
+        // remaining buffer on each iteration made repeated flow-control
+        // retries of a large write O(n^2) in heap copying. An abandoned hop
+        // still reads stable bytes from this snapshot.
+        byte[] snapshot = null;
         if (total > 0 && !stream.isConcluded()) {
             int keep = Math.min(FIN_TAIL_SIZE, total);
             ByteBuffer view = buffer.duplicate();
@@ -1084,13 +1185,19 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                 }
 
                 // Anchor progress to the position at the start of this
-                // iteration: writeChunk() consumes all remaining bytes, but
-                // ngtcp2 may accept only a prefix of them.
+                // iteration: the snapshot slice covers all remaining bytes,
+                // but ngtcp2 may accept only a prefix of them.
                 int iterPos = buffer.position();
 
+                if (snapshot == null) {
+                    snapshot = new byte[remaining];
+                    ByteBuffer view = buffer.duplicate();
+                    view.get(snapshot);
+                }
                 int written;
                 try {
-                    written = writeChunk(stream, buffer);
+                    written = writeBytes(stream, snapshot,
+                            iterPos - startPos, remaining, false);
                 } catch (IOException ioe) {
                     buffer.position(iterPos);
                     throw new IOException(sm.getString("socketWrapper.quicWriteError"), ioe);
@@ -1198,23 +1305,6 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
             }
         }
         return true;
-    }
-
-
-    /**
-     * Writes the remaining bytes of the buffer to the stream on the poll
-     * thread via ngtcp2_conn_stream_send().
-     *
-     * @return the number of bytes written, {@code -1} if the write would
-     *         block, or {@link #WRITE_TERMINAL} if the stream/connection is
-     *         in a terminal write state
-     * @throws IOException if the native write fails unexpectedly
-     */
-    private int writeChunk(Ngtcp2StreamWrapper stream, ByteBuffer buffer) throws IOException {
-        int remaining = buffer.remaining();
-        byte[] data = new byte[remaining];
-        buffer.get(data);
-        return writeBytes(stream, data, 0, data.length, false);
     }
 
 
@@ -1392,6 +1482,12 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
             // new traffic.
             Ngtcp2ConnectionWrapper conn = stream.getConnection();
             conn.addReadInterestRearm(stream);
+            // If a close (setDeregistered() clears the latch and releases the
+            // entry) races this add, a stale entry with the latch cleared can
+            // remain; the next readable sweep removes entries whose stream no
+            // longer has read interest, so no immediate self-heal is needed
+            // here (unlike registerWriteInterest(), which removes its own
+            // entry explicitly).
             Ngtcp2Endpoint ep = conn.getEndpoint();
             if (ep != null) {
                 ep.kickPollLoop(conn);
@@ -1454,7 +1550,7 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
     }
 
 
-    // ------------------------------------- Sendfile (emulated via read+write for QUIC)
+    // ------------------------------------- Sendfile (not supported for QUIC)
 
     @Override
     public SendfileDataBase createSendfileData(String filename, long pos, long length) {
@@ -1481,7 +1577,10 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
 
 
     /**
-     * Sendfile data for QUIC streams, emulated via read+write.
+     * Placeholder sendfile-data carrier for QUIC streams. Sendfile is not
+     * supported on QUIC streams: the HTTP/3 connector disables it and
+     * {@link #processSendfile(SendfileDataBase)} reports
+     * {@code SendfileState.ERROR} until framed emulation exists.
      */
     private static class QuicSendfileData extends SendfileDataBase {
 
@@ -1749,7 +1848,16 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                             // flushNonBlocking() uses tryLock(), so it cannot
                             // block here, and the NIO2 machinery keeps at most one
                             // operation state per wrapper in flight.
-                            writeLock.lock();
+                            if (!writeLock.tryLock()) {
+                                // doClose() holds writeLock across its blocking
+                                // poll-thread hop. Blocking here would stall the
+                                // poll loop until that hop times out; defer the
+                                // operation and let the writable sweep re-run it
+                                // once the lock is free.
+                                inline = false;
+                                registerWriteInterest();
+                                return;
+                            }
                             try {
                                 for (int i = 0; i < length; i++) {
                                     int start = buffers[offset + i].position();
@@ -1938,6 +2046,14 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
             outPointer.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
             int length = openssl_h.i2d_X509(x509, outPointer);
             if (length <= 0) {
+                // Clear the error-queue entry left by the failed i2d_X509 so it
+                // cannot be misattributed in a later diagnostic dump (matches
+                // the OpenSSL transport).
+                try {
+                    openssl_h.ERR_clear_error();
+                } catch (Throwable t) {
+                    // Diagnostics only; never mask the certificate failure.
+                }
                 MemorySegment buffer = outPointer.get(ValueLayout.ADDRESS, 0);
                 if (!buffer.equals(MemorySegment.NULL)) {
                     openssl_h.CRYPTO_free(buffer, MemorySegment.NULL, 0);

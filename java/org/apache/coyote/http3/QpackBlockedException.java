@@ -32,9 +32,15 @@ import org.apache.tomcat.util.res.StringManager;
  * {@code qpackBlockedStreams} property of {@code AbstractHttp3Protocol}, which
  * also drives the advertised {@code QPACK_BLOCKED_STREAMS} value. With a
  * positive value the caller blocks the stream until the required entries
- * have been inserted (or the wait times out); with the default value of
- * {@code 0} the caller fails the connection with
+ * have been inserted; if the wait times out, the per-connection blocked-stream
+ * slot allowance is exhausted, or blocking is disabled (the default value of
+ * {@code 0}), the caller fails the connection with
  * {@code H3_QPACK_DECOMPRESSION_FAILED} instead.
+ * <p>
+ * A field section that is still blocked after the wait (it would have to
+ * block a second time) is also a QPACK decompression failure: the re-decode
+ * throws a new {@code QpackBlockedException}, which the caller maps to the
+ * connection error {@code H3_QPACK_DECOMPRESSION_FAILED}.
  */
 public class QpackBlockedException extends QpackException {
 

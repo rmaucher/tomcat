@@ -16,7 +16,6 @@
  */
 package org.apache.tomcat.util.net.quic.openssl;
 
-import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
 import java.lang.foreign.MemorySegment;
@@ -295,8 +294,9 @@ public class QuicBindings {
      *              {@code 0} accepts whichever is pending next. ({@code
      *              SSL_ACCEPT_STREAM_NO_BLOCK} is not used here.) The
      *              directional flags were added in OpenSSL 3.6: an OpenSSL 3.5
-     *              library defines no such flags and ignores them, accepting
-     *              the next pending stream of any direction.
+     *              library either ignores them (accepting the next pending
+     *              stream of any direction) or fails the call; callers must
+     *              route by the observed stream type either way.
      * @return The SSL object for the accepted stream, or {@code NULL} if none is pending
      */
     public static MemorySegment SSL_accept_stream(MemorySegment conn, long flags) {
@@ -684,7 +684,9 @@ public class QuicBindings {
 
     /**
      * {@code int SSL_set_value_uint(SSL *s, uint32_t class_, uint32_t id, uint64_t v)}
-     * Sets a QUIC value (e.g., idle timeout, stream write buffer size). The
+     * Sets a QUIC value (e.g., idle timeout). Not every SSL_VALUE_* is
+     * settable: some (for example the stream write buffer size) are read-only
+     * and the native call rejects them.
      * uint32_t parameters are marshalled as C ints, which FFM sign-extends
      * correctly for values below 2^31 (all defined identifiers are).
      */
@@ -730,22 +732,23 @@ public class QuicBindings {
      *         failure.
      */
     public static long SSL_get_stream_write_buf_stat(MemorySegment ssl, int id) {
-        try (Arena localArena = Arena.ofConfined()) {
-            MemorySegment value = localArena.allocate(ValueLayout.JAVA_LONG);
-            value.set(ValueLayout.JAVA_LONG, 0, 0L);
-            if (SSL_get_value_uint(ssl, SSL_VALUE_CLASS_GENERIC, id, value) != 1) {
-                // SSL_get_value_uint() raises SSL_R_UNSUPPORTED_CONFIG_VALUE
-                // when the statistic is unavailable. Callers treat the
-                // negative result as a handled condition (keep the stream and
-                // warn at most once), so drain the error-queue entry here:
-                // otherwise it can overwrite an older root cause in the
-                // fixed-size per-thread ERR ring or be misattributed in a
-                // later diagnostic dump.
-                QuicDiagnostics.clearErrorQueue();
-                return -1L;
-            }
-            return value.get(ValueLayout.JAVA_LONG, 0);
+        // Reuse the calling thread's 8-byte value scratch instead of
+        // allocating a confined arena per call: this method runs once per
+        // stream per drain pass from the mailbox drain loop.
+        MemorySegment value = QuicPoll.getValueScratch();
+        value.set(ValueLayout.JAVA_LONG, 0, 0L);
+        if (SSL_get_value_uint(ssl, SSL_VALUE_CLASS_GENERIC, id, value) != 1) {
+            // SSL_get_value_uint() raises SSL_R_STREAM_RECV_ONLY /
+            // SSL_R_NO_STREAM when the statistic is unavailable. Callers
+            // treat the negative result as a handled condition (keep the
+            // stream and warn at most once), so drain the error-queue entry
+            // here: otherwise it can overwrite an older root cause in the
+            // fixed-size per-thread ERR ring or be misattributed in a later
+            // diagnostic dump.
+            QuicDiagnostics.clearErrorQueue();
+            return -1L;
         }
+        return value.get(ValueLayout.JAVA_LONG, 0);
     }
 
     /**
@@ -1426,7 +1429,10 @@ public class QuicBindings {
      *
      * @param stack The stack
      * @param value The value to push
-     * @return The number of elements after the push, or zero on failure
+     * @return The number of elements after the push, zero on failure, or -1 if
+     *         the stack is {@code NULL} (callers must NULL-check the stack; a
+     *         {@code == 0}-style failure test does not catch the NULL-stack
+     *         case)
      */
     public static int OPENSSL_sk_push(MemorySegment stack, MemorySegment value) {
         try {
@@ -1500,10 +1506,13 @@ public class QuicBindings {
     /**
      * {@code SSL_MODE} bit applied via {@code SSL_CTX_ctrl(SSL_CTRL_MODE)}.
      * The QUIC endpoint sets {@code SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER}
-     * together with partial writes: a would-blocking call arms a retry state
-     * in OpenSSL, and this package re-stages the unwritten remainder into a
-     * fresh native buffer for the retry, so the retried address differs from
-     * the original one.
+     * together with {@code SSL_MODE_ENABLE_PARTIAL_WRITE}. The retry-state
+     * rationale is narrower than it sounds: with partial writes enabled the
+     * all-or-nothing retry path is not used at all, and even on the
+     * all-or-nothing path OpenSSL requires the retried length to equal the
+     * original full length regardless of this mode. The mode is kept set for
+     * parity with the TLS stack and as defence in depth, not as the
+     * mechanism that makes fresh-buffer retries work.
      */
     public static final int SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER = 0x00000002;
 
@@ -1546,7 +1555,10 @@ public class QuicBindings {
      *
      * @param s    The SSL object
      * @param type The type of name to retrieve
-     * @return The server name, or {@code NULL} if none was indicated
+     * @return The server name, or {@code NULL} if none was indicated. The
+     *         returned segment borrows native memory owned by the SSL object
+     *         (NUL-terminated); read it before the SSL object is freed and do
+     *         not retain the segment.
      */
     public static MemorySegment SSL_get_servername(MemorySegment s, int type) {
         try {
@@ -1694,10 +1706,14 @@ public class QuicBindings {
      * {@code size_t SSL_get_quic_ready_channels(SSL *listener, SSL **channels,
      *                                           size_t max_channels)}
      * <p>
-     * This is an optional OpenSSL 4.x extension. It is bound without being
-     * included in {@link #QUIC_AVAILABLE}'s required-symbol set so that an
-     * OpenSSL build without the extension still runs the endpoint on its
-     * previous all-items poll path.
+     * This is forward-compatibility scaffolding for an API that no released
+     * OpenSSL version (3.5.x, 3.6.x, 4.0.x, 4.1.x or master at the time of
+     * writing) provides; no OpenSSL header declares this symbol. It is bound
+     * through {@link #createOptionalHandle(String, FunctionDescriptor)}
+     * without being included in {@link #QUIC_AVAILABLE}'s required-symbol set,
+     * so every real environment takes the previous all-items poll path and
+     * the ready-channel path in the endpoint is dead code until OpenSSL ships
+     * the API.
      */
     public static final MethodHandle SSL_get_quic_ready_channels$handle =
             createOptionalHandle("SSL_get_quic_ready_channels",

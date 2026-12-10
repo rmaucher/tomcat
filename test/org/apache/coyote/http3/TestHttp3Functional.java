@@ -3996,6 +3996,8 @@ public class TestHttp3Functional extends Http3TestBase {
         // Content-Length or Transfer-Encoding. Its DATA frames are raw tunnel
         // bytes, so representation metadata and content coding must not be
         // applied either, even when connector compression is enabled.
+        // (The connector currently concludes the stream after the response;
+        // tunnel DATA flow is future work.)
         AbstractHttp3Protocol protocol = newHttp3Protocol();
         protocol.setCompression("on");
         protocol.setCompressionMinSize(0);
@@ -4070,8 +4072,8 @@ public class TestHttp3Functional extends Http3TestBase {
                 ((Boolean) trailersAllowed.invoke(processor)).booleanValue());
 
         processor.getRequest().getResponse().setStatus(200);
-        Assert.assertFalse("A 2xx CONNECT response is a tunnel and must not "
-                + "carry trailers",
+        Assert.assertFalse("A 2xx CONNECT response is shaped as a tunnel and "
+                + "must not carry trailers",
                 ((Boolean) trailersAllowed.invoke(processor)).booleanValue());
     }
 
@@ -6038,6 +6040,66 @@ public class TestHttp3Functional extends Http3TestBase {
         } catch (Http3Exception e) {
             Assert.assertEquals(Http3Error.H3_EXCESSIVE_LOAD, e.getError());
         }
+    }
+
+
+    @Test
+    public void testControlFrameLargerThanInitialBufferWithinWindow()
+            throws Exception {
+        // The OpenSSL transport starts client uni-stream read buffers at
+        // 1 KiB and grows them to the configured read buffer size once the
+        // buffer is full. A conforming SETTINGS frame larger than that
+        // initial buffer but within the re-assembly window must be retained
+        // until more data arrives, not failed with H3_EXCESSIVE_LOAD.
+        Http3ConnectionManager manager =
+                new Http3ConnectionManager(newHttp3Protocol());
+        StubQuicConnection connection = new StubQuicConnection();
+        connection.readBufferSize = 16384;
+        manager.connectionOpen(connection);
+
+        // A SETTINGS frame with 1000 unique unknown settings, three bytes
+        // each (two-byte identifier varint plus one-byte value): a 3000-byte
+        // payload, above the 1 KiB initial buffer but below the 16 KiB
+        // window.
+        ByteBuffer stream = ByteBuffer.allocate(1 + 8 + 3000);
+        stream.put((byte) Constants.H3_STREAM_TYPE_CONTROL);
+        Qpack.encodeQuicInteger(stream, Constants.H3_SETTINGS);
+        Qpack.encodeQuicInteger(stream, 3000);
+        for (int i = 0; i < 1000; i++) {
+            Qpack.encodeQuicInteger(stream, 0x100 + i);
+            Qpack.encodeQuicInteger(stream, 0);
+        }
+        stream.flip();
+        int total = stream.remaining();
+        Assert.assertTrue("The test frame must exceed the initial 1 KiB "
+                + "buffer and fit the 16 KiB window",
+                total > 1024 && total < 16384);
+
+        byte[] all = new byte[total];
+        stream.get(all);
+
+        // First read: the endpoint presents its full 1 KiB initial buffer.
+        ByteBuffer first = ByteBuffer.allocate(1024);
+        first.put(all, 0, 1024).flip();
+        try {
+            manager.processClientUniStreamData(connection, 2L, first);
+        } catch (Http3Exception e) {
+            Assert.fail("A frame within the re-assembly window must not be "
+                    + "failed with " + e.getError() + ": " + e.getMessage());
+        }
+        Assert.assertEquals("The incomplete frame must be retained", 1,
+                first.position());
+
+        // Second read: the endpoint has grown the buffer to the window,
+        // compacted the retained bytes and appended the rest of the frame.
+        ByteBuffer second = ByteBuffer.allocate(16384);
+        second.put(all, first.position(), 1024 - first.position());
+        second.put(all, 1024, total - 1024);
+        second.flip();
+        manager.processClientUniStreamData(connection, 2L, second);
+        Assert.assertTrue("The SETTINGS frame must be processed once the "
+                + "whole payload is available",
+                manager.getState(connection).isClientSettingsReceived());
     }
 
 
@@ -8661,9 +8723,16 @@ public class TestHttp3Functional extends Http3TestBase {
 
         private volatile Long failureCode;
 
+        private volatile int readBufferSize;
+
         @Override
         public QuicConnectionManager getQuicConnectionManager() {
             return null;
+        }
+
+        @Override
+        public int getReadBufferSize() {
+            return readBufferSize;
         }
 
         @Override

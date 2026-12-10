@@ -295,8 +295,9 @@ public class TestHttp3Section_6_2 extends Http3TestBase {
     public void testClientSettingsReservedIdRejected() throws Exception {
         startHttp3Server();
 
-        // Setting ID 2 was defined in HTTP/2 (PUSH_PROMISE) with no
-        // HTTP/3 counterpart: per RFC 9114 Section 7.2.4.1 and
+        // Setting ID 2 (SETTINGS_ENABLE_PUSH in HTTP/2; PUSH_PROMISE is the
+        // HTTP/2 frame type, not a setting) has no HTTP/3 counterpart: per
+        // RFC 9114 Section 7.2.4.1 and
         // Section 11.2.2 its receipt MUST be treated as a connection
         // error of type H3_SETTINGS_ERROR.
         ClientOutput output = runClient(rawCommandWith(

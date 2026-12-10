@@ -229,8 +229,9 @@ public class QuicConnectionWrapper implements QuicConnection {
     private final AtomicBoolean retentionWarningLogged = new AtomicBoolean(false);
 
     /**
-     * Number of executor worker threads currently executing the HTTP handler
-     * for a stream on this connection. While greater than zero, the native
+     * Dispatches scheduled for this connection that have not completed yet:
+     * running handler threads, executor-queued tasks that have not started,
+     * and parked claim-retry waiters. While greater than zero, the native
      * connection SSL object (and the stream SSLs it owns) must NOT be freed,
      * because a worker may still be about to make a native call on the poll
      * thread. The connection SSL free is deferred until this count reaches
@@ -252,10 +253,10 @@ public class QuicConnectionWrapper implements QuicConnection {
             new ConcurrentLinkedQueue<>();
 
     /**
-     * Set when the poll thread wants to free this connection's SSL but must
-     * wait for {@link #activeHandlers} to reach zero. The worker that decrements
-     * the count to zero clears this flag and schedules the free on the poll
-     * thread.
+     * Set when any thread (poll thread, stop thread or a retaining worker) has
+     * claimed the deferred free and must wait for {@link #activeHandlers} to
+     * reach zero. The worker that decrements the count to zero clears this
+     * flag and schedules the free on the poll thread.
      */
     private final AtomicBoolean pendingFree = new AtomicBoolean(false);
 
@@ -306,8 +307,8 @@ public class QuicConnectionWrapper implements QuicConnection {
      * accept queue has been drained. While peer-opened streams are still
      * queued for acceptance, that sum understates the initial limit.
      */
-    private volatile int acceptedBidiStreams;
-    private volatile int acceptedUniStreams;
+    private volatile long acceptedBidiStreams;
+    private volatile long acceptedUniStreams;
 
     /**
      * Whether the transport stream limits have been reconciled for this
@@ -382,7 +383,7 @@ public class QuicConnectionWrapper implements QuicConnection {
      *
      * @return The accepted client bidirectional stream count
      */
-    int getAcceptedBidiStreams() {
+    long getAcceptedBidiStreams() {
         return acceptedBidiStreams;
     }
 
@@ -392,7 +393,7 @@ public class QuicConnectionWrapper implements QuicConnection {
      *
      * @return The accepted client unidirectional stream count
      */
-    int getAcceptedUniStreams() {
+    long getAcceptedUniStreams() {
         return acceptedUniStreams;
     }
 
@@ -419,8 +420,7 @@ public class QuicConnectionWrapper implements QuicConnection {
      * for emission on this connection. Set from worker threads via
      * {@link #setProtocolDataPending(boolean)} and cleared by the poll thread
      * when the flush drains the queue; the endpoint's protocol-data sweep
-     * skips connections whose flag is clear and counts the set flags so an
-     * endpoint with nothing queued skips the sweep entirely.
+     * skips connections whose flag is clear.
      */
     private final AtomicBoolean protocolDataPending = new AtomicBoolean();
 
@@ -429,8 +429,10 @@ public class QuicConnectionWrapper implements QuicConnection {
     public void setProtocolDataPending(boolean pending) {
         if (pending && (isClosed() || isFreed())) {
             // A late worker/manager mark on a connection that has already
-            // been torn down cannot be flushed and would otherwise strand
-            // the endpoint-wide pending counter. A false transition is still
+            // been torn down cannot be flushed and would otherwise strand the
+            // per-connection flag plus this hop's mark until the next sweep
+            // prunes it (there is no endpoint-wide pending counter). A false
+            // transition is still
             // allowed so an existing mark can be balanced.
             return;
         }
@@ -479,8 +481,6 @@ public class QuicConnectionWrapper implements QuicConnection {
         this.ssl = ssl;
         this.connectionId = Long.toHexString(
                 CONNECTION_ID_SEQUENCE.incrementAndGet());
-        this.closing = false;
-        this.closed = false;
 
         // Pass the shared freed flag (not 'this') to the State so the Cleaner
         // does not keep this wrapper strongly reachable.
@@ -739,7 +739,7 @@ public class QuicConnectionWrapper implements QuicConnection {
      */
     String readSniHostName() {
         String name = readSniHostNameNative(ssl);
-        return name == null || name == INVALID_SNI ? "" : name;
+        return name == null || INVALID_SNI.equals(name) ? "" : name;
     }
 
 
@@ -1267,7 +1267,7 @@ public class QuicConnectionWrapper implements QuicConnection {
         }
         QuicStreamWrapper s = (QuicStreamWrapper) stream;
         QuicConnectionWrapper conn = (QuicConnectionWrapper) s.getConnection();
-        if (s.isFreed() || (conn != null &&
+        if (s.isFreed() || s.isDeregistered() || (conn != null &&
                 (conn.isClosed() || conn.isFreed() ||
                         conn.hasConnectionFreeFailure()))) {
             // The stream or its connection has already been torn down. Do not
@@ -1321,9 +1321,34 @@ public class QuicConnectionWrapper implements QuicConnection {
                 }
                 QuicOpenSSLEndpoint ep = endpoint;
                 if (ep != null) {
-                    ep.submitPollTask(
-                            () -> ep.failConnectionForStreamWriteError(this, sslError));
+                    // Fail the connection the stream actually belongs to; the
+                    // liveness guard above checked that connection, so the
+                    // hard-error path must not silently target the receiver
+                    // (they are the same today, but the guard and the failure
+                    // path must agree).
+                    QuicConnectionWrapper receiver = conn != null ? conn : this;
+                    if (!ep.submitPollTask(
+                            () -> ep.failConnectionForStreamWriteError(receiver, sslError))) {
+                        // The mailbox is closed (endpoint stopping/stopped), so
+                        // the failure task will never run: fail closed here like
+                        // the endpoint==null branch so the caller drops its
+                        // pending state instead of retrying a write that can
+                        // never reach the wire.
+                        receiver.setClosed();
+                        data.position(startPos + len);
+                        return len;
+                    }
                 } else {
+                    // endpoint is always wired before the protocol layer can
+                    // reach this method (setEndpoint() runs in
+                    // handleIncomingConnection() before connectionOpen()), so
+                    // this branch is not reachable in production. If it were,
+                    // no connection failure could be scheduled: fail closed
+                    // anyway by marking the connection closed and consuming
+                    // the bytes so the caller drops its pending state instead
+                    // of retrying a write that can never reach the wire.
+                    QuicConnectionWrapper receiver = conn != null ? conn : this;
+                    receiver.setClosed();
                     data.position(startPos + len);
                     return len;
                 }
@@ -1360,6 +1385,13 @@ public class QuicConnectionWrapper implements QuicConnection {
      */
     public QuicOpenSSLEndpoint getEndpoint() {
         return endpoint;
+    }
+
+
+    @Override
+    public int getReadBufferSize() {
+        QuicOpenSSLEndpoint ep = endpoint;
+        return ep == null ? 0 : ep.getReadBufferSize();
     }
 
 
@@ -1423,7 +1455,11 @@ public class QuicConnectionWrapper implements QuicConnection {
      */
     public void closeAllStreams() {
         boolean failed = hasStreamFreeFailure();
+        int discardedWaiters = 0;
         for (QuicStreamWrapper stream : streams.values()) {
+            while (stream.pollClaimWaiter() != null) {
+                discardedWaiters++;
+            }
             // Mark the stream non-live first so a failure below cannot leave a
             // poll item dispatching handler code against a half-torn stream.
             stream.setDeregistered();
@@ -1444,6 +1480,22 @@ public class QuicConnectionWrapper implements QuicConnection {
                         item.dispose();
                     }
                 }
+            } catch (Throwable t) {
+                // Poll-set bookkeeping failure. It must not mark the sticky
+                // stream-free-failure flag: the stream SSL free below is
+                // independent of the bookkeeping and can still proceed, while
+                // marking the flag would retain the connection (and its SSL)
+                // forever. The item's native memory is reclaimed with the poll
+                // set in releaseBindResources().
+                if (endpoint != null) {
+                    endpoint.recordFatalBindingFailure("closeAllStreams", t);
+                }
+                ExceptionUtils.handleThrowable(t);
+                log.warn(sm.getString(
+                        "quicEndpoint.streamPollSetBookkeepingError",
+                        Long.toHexString(stream.getStreamId())), t);
+            }
+            try {
                 // The single teardown primitive; its javadoc explains why the
                 // claim is an atomic CAS. Losing the claim defers the free to
                 // the worker's finishStreamDispatch() (see this method's
@@ -1464,6 +1516,13 @@ public class QuicConnectionWrapper implements QuicConnection {
                 log.warn(sm.getString("quicEndpoint.streamTeardownError",
                         Long.toHexString(stream.getStreamId())), t);
             }
+        }
+        // A parked claim-retry waiter owns one active-handler reference. The
+        // connection is going away, so those waiters will never run; release
+        // their references here instead of retaining the connection forever
+        // (the ngtcp2/quiche twins do the same in closeAllStreams()).
+        if (discardedWaiters > 0) {
+            activeHandlers.addAndGet(-discardedWaiters);
         }
         if (!failed && !hasStreamFreeFailure()) {
             streams.clear();

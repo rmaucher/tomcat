@@ -27,8 +27,9 @@ import org.apache.tomcat.util.res.StringManager;
  * QPACK decoder per RFC 9204.
  * <p>
  * The decoder consumes encoder instructions from the encoder stream, decodes
- * field sections from request/response streams and maintains the dynamic
- * table. It does not write the decoder stream itself. Section Acknowledgment
+ * field sections received on request streams (request headers and trailers)
+ * and maintains the dynamic table. It does not write the decoder stream
+ * itself. Section Acknowledgment
  * and Stream Cancellation instructions are queued by the processor through
  * the connection manager's {@code note*} methods when it acknowledges or
  * abandons a field section. Insert Count Increment instructions are not
@@ -69,7 +70,7 @@ public class QpackDecoder {
      * strictly increasing absolute index and evicted oldest-first, so the
      * live entries always occupy a contiguous range of absolute indices and
      * their slots never collide while the array holds at least
-     * {@link #dynamicTableSize} slots. A reference resolves in O(1) with no
+     * {@link #dynamicTableEntryCount} slots. A reference resolves in O(1) with no
      * per-reference copying (compare the former ArrayDeque-based lookup).
      */
     private Qpack.HeaderField[] dynamicTable = new Qpack.HeaderField[INITIAL_RING_BUFFER_SIZE];
@@ -94,8 +95,9 @@ public class QpackDecoder {
      * Total number of entries inserted into the dynamic table so far
      * (never decremented on eviction). Per RFC 9204 Section 3.2.4, the
      * i-th inserted entry (0-based) has absolute index i. Volatile because
-     * it may be read outside the decoder's monitor (e.g. by the processor
-     * checking whether a blocked stream can be unblocked).
+     * it may be read outside the decoder's monitor: the connection manager's
+     * decoder-stream flush derives the Insert Count Increment from it
+     * (Http3ConnectionManager.flushPendingDecoderInstructions).
      */
     private volatile long totalInserts = 0;
 
@@ -112,14 +114,16 @@ public class QpackDecoder {
      * the absolute index space is unbounded over a connection's lifetime
      * (RFC 9204 Section 3.2.4: TotalNumberOfInserts never decreases, so
      * absolute indices grow past 2^31 on connections with more than 2^31
-     * lifetime inserts).
+     * lifetime inserts), or -1 when not decoding a field section (e.g. while
+     * processing encoder instructions).
      */
-    private long currentBase;
+    private long currentBase = -1;
 
     /**
-     * Current size of dynamic table (number of entries).
+     * Number of live entries currently in the dynamic table. The byte size is
+     * tracked separately by {@link #currentTableSize}.
      */
-    private int dynamicTableSize = 0;
+    private int dynamicTableEntryCount = 0;
 
     /**
      * Maximum number of headers.
@@ -420,20 +424,20 @@ public class QpackDecoder {
         }
 
         while (currentTableSize + entrySize > maxTableSize) {
-            if (dynamicTableSize == 0) {
+            if (dynamicTableEntryCount == 0) {
                 break;
             }
             evictOldest();
         }
 
-        ensureCapacity(dynamicTableSize + 1);
+        ensureCapacity(dynamicTableEntryCount + 1);
         Qpack.HeaderField entry = new Qpack.HeaderField(name, value);
         // The next insert takes absolute index totalInserts (RFC 9204
         // Section 3.2.4); its slot is fixed by the modulo once the array is
         // large enough to hold it alongside every live entry.
         dynamicTable[slot(totalInserts)] = entry;
         currentTableSize += entrySize;
-        dynamicTableSize++;
+        dynamicTableEntryCount++;
         totalInserts++;
         // Wake any request stream blocked waiting for this insert
         // (RFC 9204 Section 2.1.2). The monitor is held by the caller
@@ -448,17 +452,17 @@ public class QpackDecoder {
      * least one entry is live.
      */
     private void evictOldest() {
-        long oldestAbsolute = totalInserts - dynamicTableSize;
+        long oldestAbsolute = totalInserts - dynamicTableEntryCount;
         int slot = slot(oldestAbsolute);
         Qpack.HeaderField removed = dynamicTable[slot];
         dynamicTable[slot] = null;
         currentTableSize -= Qpack.entrySize(removed.name, removed.value);
-        dynamicTableSize--;
+        dynamicTableEntryCount--;
     }
 
 
     private void evictToSize(int maxSize) {
-        while (currentTableSize > maxSize && dynamicTableSize > 0) {
+        while (currentTableSize > maxSize && dynamicTableEntryCount > 0) {
             evictOldest();
         }
     }
@@ -479,7 +483,7 @@ public class QpackDecoder {
             newLength = newLength * 2;
         }
         Qpack.HeaderField[] newTable = new Qpack.HeaderField[newLength];
-        long oldestAbsolute = totalInserts - dynamicTableSize;
+        long oldestAbsolute = totalInserts - dynamicTableEntryCount;
         for (long absolute = oldestAbsolute; absolute < totalInserts; absolute++) {
             newTable[(int) (absolute % newLength)] = dynamicTable[(int) (absolute % dynamicTable.length)];
         }
@@ -534,7 +538,12 @@ public class QpackDecoder {
      * @return The referenced entry
      * @throws QpackBlockedException If the entry has not been inserted yet
      *         (RFC 9204 Section 2.2.1: the field section is blocked, this
-     *         is not an error)
+     *         is not an error). Defensive only: the field-section prefix check
+     *         blocks a section whose declared Required Insert Count exceeds
+     *         the decoder's insert count before any field line is decoded, and
+     *         references at or above that count are rejected by the guard
+     *         above, so this signal is unreachable from decodeHeaderBlock();
+     *         it remains for other callers of this primitive.
      * @throws QpackException If the reference is invalid (negative index or
      *         reference to an evicted entry)
      */
@@ -564,7 +573,7 @@ public class QpackDecoder {
         // in which case it has been evicted. Per RFC 9204 Section 2.2.3 a
         // reference to an evicted entry is a connection error of type
         // QPACK_DECOMPRESSION_FAILED.
-        if (absolute < totalInserts - dynamicTableSize) {
+        if (absolute < totalInserts - dynamicTableEntryCount) {
             throw new QpackException(sm.getString("qpackdecoder.dynamicTableIndexInvalid"));
         }
         // O(1) ring-array access: the live absolute index maps directly to its
@@ -770,6 +779,19 @@ public class QpackDecoder {
                     Long.valueOf(encodedInsertCount)));
         }
 
+        // Per RFC 9204 Section 2.2.1, a field section whose Required Insert
+        // Count exceeds the decoder's Insert Count is blocked, not an error.
+        // This check must precede the Base validation below: when the encoder
+        // stream lags by more than MaxEntries inserts, the reconstruction is
+        // ambiguous and reports the smallest candidate count (see
+        // reconstructReqInsertCount()), which may be smaller than the real
+        // count - validating the Base against it would turn a conforming,
+        // merely-blocked section into a connection error.
+        if (requiredInsertCount > totalInserts) {
+            buffer.position(blockStart);
+            throw new QpackBlockedException(requiredInsertCount);
+        }
+
         // Per RFC 9204 Section 4.5.1.2, a field block with a Sign bit of 1
         // is invalid if the Required Insert Count is less than or equal to
         // the Delta Base.
@@ -796,24 +818,15 @@ public class QpackDecoder {
         currentBase = sectionBase;
         currentRic = requiredInsertCount;
 
-        // Reset the per-section state on every exit path - including the
-        // blocked-stream signal below. The decoder is shared by all
-        // streams of the connection: a stale RIC would otherwise make the
-        // dynamic-reference guard reject a legal subsequent encoder stream
-        // insert (RFC 9204 Sections 3.2.1, 4.5.1).
+        // Reset the per-section state on every exit path after currentBase/
+        // currentRic are assigned: the blocked-stream signal at the section
+        // prefix is thrown before the assignment and needs no reset; the
+        // defensive mid-decode signal (unreachable by construction) would
+        // also be covered. The decoder is shared by all streams of the
+        // connection: a stale RIC would otherwise make the dynamic-reference
+        // guard reject a legal subsequent encoder stream insert
+        // (RFC 9204 Sections 3.2.1, 4.5.1).
         try {
-            // Per RFC 9204 Section 2.2.1, if the Required Insert Count
-            // exceeds the number of entries inserted so far, the stream is
-            // blocked (this is not an error). Restore the buffer to the
-            // start of the field section before signalling: the prefix has
-            // already been consumed, and a caller that re-decodes the
-            // section after the inserts arrive must restart from the block
-            // start (the contract documented on decodeHeaderBlock()).
-            if (requiredInsertCount > totalInserts) {
-                buffer.position(blockStart);
-                throw new QpackBlockedException(requiredInsertCount);
-            }
-
             if (log.isDebugEnabled()) {
                 log.debug("QPACK Header Block Prefix: RequiredInsertCount=" + requiredInsertCount
                         + ", Sign=" + sign + ", DeltaBase=" + deltaBase + ", Base=" + sectionBase);
@@ -1104,11 +1117,15 @@ public class QpackDecoder {
      *
      * @param encoded The encoded insert count (iRP m=8 value)
      * @return The Required Insert Count, or -1 if the value could not have
-     *         been produced by a conformant encoder. Long because the count
-     *         lives in the unbounded absolute index space of RFC 9204
-     *         Section 3.2.4 (TotalNumberOfInserts never decreases, so it
-     *         grows past 2^31 on connections with more than 2^31 lifetime
-     *         inserts).
+     *         been produced by a conformant encoder. When the encoder stream
+     *         lags by more than MaxEntries inserts, the encoding is ambiguous
+     *         (RFC 9204 Section 2.2.1 allows such lag, which is why blocked
+     *         streams exist): the smallest candidate count is returned so the
+     *         caller blocks the stream instead of failing the connection.
+     *         Long because the count lives in the unbounded absolute index
+     *         space of RFC 9204 Section 3.2.4 (TotalNumberOfInserts never
+     *         decreases, so it grows past 2^31 on connections with more than
+     *         2^31 lifetime inserts).
      */
     private long reconstructReqInsertCount(long encoded) {
         if (encoded == 0) {
@@ -1139,7 +1156,16 @@ public class QpackDecoder {
         // wrapped one fewer time
         if (ric > maxValue) {
             if (ric <= fullRange) {
-                return -1;
+                // The encoding is ambiguous, not invalid: a conformant encoder
+                // whose encoder stream lags by more than MaxEntries inserts can
+                // produce it (RFC 9204 Section 2.2.1 explicitly allows such
+                // lag, which is why blocked streams exist). MaxWrapped is zero
+                // in this branch, so `ric` (= encoded - 1) is the smallest
+                // candidate Required Insert Count and, being above MaxValue,
+                // it exceeds TotalNumberOfInserts: the caller blocks the
+                // stream and re-runs the reconstruction once further inserts
+                // have arrived instead of failing the connection.
+                return ric;
             }
             ric -= fullRange;
         }

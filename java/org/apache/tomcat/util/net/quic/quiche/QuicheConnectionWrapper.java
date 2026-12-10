@@ -30,13 +30,17 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.apache.juli.logging.Log;
+import org.apache.juli.logging.LogFactory;
 import org.apache.tomcat.util.ExceptionUtils;
 import org.apache.tomcat.util.net.quic.QuicConnection;
 import org.apache.tomcat.util.net.quic.QuicConnectionManager;
 import org.apache.tomcat.util.net.quic.QuicStream;
+import org.apache.tomcat.util.res.StringManager;
 
 /**
  * Wraps a QUIC connection (a {@code quiche_conn *} between a client and the
@@ -58,6 +62,9 @@ import org.apache.tomcat.util.net.quic.QuicStream;
  */
 public class QuicheConnectionWrapper implements QuicConnection {
 
+    private static final Log log = LogFactory.getLog(QuicheConnectionWrapper.class);
+    private static final StringManager sm =
+            StringManager.getManager(QuicheConnectionWrapper.class);
     private static final Cleaner cleaner = Cleaner.create();
 
     /**
@@ -95,8 +102,9 @@ public class QuicheConnectionWrapper implements QuicConnection {
      * The SNI host name sent by the client. Read once on the poll thread
      * during connection setup and cached so worker threads never make a
      * native call on the connection. {@code null} only if the setup-time
-     * read has not (successfully) happened; an empty string means the client
-     * sent no SNI.
+     * read has not (successfully) happened; an empty string means either that
+     * the client sent no SNI or that the value could not be determined, so
+     * callers must treat it as "no usable SNI".
      */
     private volatile String sniHostName;
 
@@ -172,32 +180,24 @@ public class QuicheConnectionWrapper implements QuicConnection {
     private static final int FREE_STATE_FREED = 3;
 
     /**
-     * Number of executor worker threads currently executing the HTTP
-     * handler for a stream on this connection. While greater than zero, the
-     * native connection must NOT be freed, because a worker may still be
-     * about to make a native call on the poll thread. The free is deferred
-     * until this count reaches zero (see {@link #pendingFree}).
+     * Number of dispatch references on this connection: running HTTP
+     * handlers, queued dispatch tasks that have not started, and parked
+     * claim-retry waiters. While greater than zero, the native connection
+     * must NOT be freed, because a worker may still be about to make a native
+     * call on the poll thread. The free is deferred until this count reaches
+     * zero (see {@link #pendingFree}).
      */
     private final AtomicInteger activeHandlers = new AtomicInteger(0);
 
     /**
-     * Active-handler references held by tasks that are queued in the executor
-     * but have not started yet. shutdownNow() discards such tasks without
-     * ever running their finally block; the stop path uses this count to
-     * balance those references instead of leaving the connection retained
-     * forever.
+     * Queued dispatch records whose task may not have started yet. Each
+     * record owns one active-handler reference until either its task starts
+     * or the stop path discards it. The per-record claim makes that transfer
+     * race-free: exactly one of the task and the stop path wins and owns the
+     * accounting (see {@link #discardQueuedDispatches()}).
      */
-    private final AtomicInteger queuedDispatches = new AtomicInteger(0);
-
-    /**
-     * Streams whose dispatch task is currently queued in the executor. The
-     * stop path uses this to clear the processing flag of a dispatch that
-     * shutdownNow() discarded without running (see
-     * {@link #discardQueuedDispatches()}); otherwise a parked claim waiter
-     * keeps the connection retained forever.
-     */
-    private final Set<QuicheStreamWrapper> queuedDispatchStreams =
-            ConcurrentHashMap.newKeySet();
+    private final ConcurrentLinkedQueue<QueuedDispatch> queuedDispatchStreams =
+            new ConcurrentLinkedQueue<>();
 
     /**
      * Set when the poll thread wants to free this connection but must wait
@@ -270,7 +270,8 @@ public class QuicheConnectionWrapper implements QuicConnection {
         if (pending && (isClosed() || isFreed())) {
             // A late worker/manager mark on a connection that has already
             // been torn down cannot be flushed and would otherwise strand
-            // the endpoint-wide pending counter. A false transition is still
+            // the per-connection flag plus this hop's marks (there is no
+            // endpoint-wide pending counter). A false transition is still
             // allowed so an existing mark can be balanced.
             return;
         }
@@ -431,6 +432,9 @@ public class QuicheConnectionWrapper implements QuicConnection {
                 ExceptionUtils.handleThrowable(t);
                 // The poll thread is not (or no longer) reachable: the SNI
                 // host name is not critical, report "no SNI".
+                if (log.isDebugEnabled()) {
+                    log.debug("Failed to read the SNI host name", t);
+                }
                 result = "";
             }
         }
@@ -485,11 +489,32 @@ public class QuicheConnectionWrapper implements QuicConnection {
             if (data.equals(MemorySegment.NULL) || len == 0) {
                 return "";
             }
+            // The TLS SNI field has a 16-bit length ceiling. Reject a value
+            // outside that range rather than reinterpreting an out-of-range
+            // native length (defense against a quiche regression/ABI drift).
+            if (len < 0 || len > 65535) {
+                return "";
+            }
             byte[] bytes = data.reinterpret(len).toArray(ValueLayout.JAVA_BYTE);
             // Host names are case-insensitive and the endpoint's SSL host
             // config look-ups are keyed by lower-cased names.
-            return new String(bytes, java.nio.charset.StandardCharsets.US_ASCII)
+            String name = new String(bytes,
+                    java.nio.charset.StandardCharsets.US_ASCII)
                     .toLowerCase(Locale.ENGLISH);
+            // quiche accepts control and non-ASCII bytes in the SNI name. The
+            // name is logged by the HTTP/3 processor (strictSni mismatch) and
+            // used by the certificate manager, so a client could otherwise
+            // inject CR/LF into the log; US_ASCII decoding maps every byte
+            // >= 0x80 to U+FFFD, which is also rejected. RFC 6066 host names
+            // are ASCII. Treat a malformed name like a missing one; the
+            // OpenSSL transport rejects it the same way.
+            for (int i = 0; i < name.length(); i++) {
+                char c = name.charAt(i);
+                if (c > 0x7F || Character.isISOControl(c)) {
+                    return "";
+                }
+            }
+            return name;
         }
     }
 
@@ -527,6 +552,9 @@ public class QuicheConnectionWrapper implements QuicConnection {
             // close JVM-side and wake the loop: its teardown sweep picks up
             // closed connections that are still registered and releases
             // their state.
+            if (log.isDebugEnabled()) {
+                log.debug("failConnection poll-thread hop failed", t);
+            }
             setClosed();
             endpoint.kickPollLoop(this);
         }
@@ -690,6 +718,13 @@ public class QuicheConnectionWrapper implements QuicConnection {
      * Both explicit cleanup and the Cleaner call this. A failed free leaves
      * {@link #FREE_STATE_FAILED}; a later explicit call (or the Cleaner) may
      * retry it, while a successful or concurrent call is a no-op.
+     * <p>
+     * Retrying is safe for quiche specifically: {@code quiche_conn_free} is a
+     * total {@code void} C free reached through a symbol resolved at
+     * class-init, so a catchable failure cannot occur after partially freeing
+     * the object (it either completes or faults the JVM). This differs from
+     * the OpenSSL and ngtcp2 transports, which latch a sticky failure and
+     * never retry a partially-run native free.
      */
     public void freeConnOnce() {
         int state = freeState.get();
@@ -753,11 +788,20 @@ public class QuicheConnectionWrapper implements QuicConnection {
      * (a GSO batch is atomic: when it fails, all of it is still unsent).
      * Drained by the next send flush, in order, before anything newer is
      * pulled from quiche, so wire order survives a full socket buffer.
-     * Poll-thread confined (the send loop is the only toucher), so a plain
-     * deque suffices. Bounded by {@link #MAX_PENDING_SENDS} with oldest-first
+     * Poll-thread confined while the loop runs; {@code closeAllStreams()} also
+     * drains it, but only after the send loop has stopped
+     * (shutdown/deferred-free paths), so a plain deque suffices. Bounded by
+     * {@link #MAX_PENDING_SENDS} with oldest-first
      * loss - the queue merely moves the kernel's drop point into the heap.
      */
     private final ArrayDeque<PendingSend> pendingSends = new ArrayDeque<>();
+
+    /**
+     * Reusable copy of the bytes passed to {@code QuicConnection.writeToStream}.
+     * Only touched on the poll thread (or the stop thread after the poll loop
+     * has stopped), so no synchronization is needed.
+     */
+    private byte[] writeScratch;
 
     /** Pending-send queue cap (packets). */
     static final int MAX_PENDING_SENDS = 64;
@@ -787,6 +831,36 @@ public class QuicheConnectionWrapper implements QuicConnection {
             this.to = to;
             this.toLen = toLen;
             this.from = from;
+        }
+    }
+
+
+    /**
+     * One queued dispatch task's claim state. The task and the stop path race
+     * on {@link AtomicBoolean#compareAndSet(boolean, boolean)}: exactly one of
+     * them wins. The loser must not touch the stream claim or the
+     * active-handler reference because the winner owns that accounting.
+     */
+    static final class QueuedDispatch {
+
+        private final QuicheStreamWrapper stream;
+        private final AtomicBoolean claimed = new AtomicBoolean();
+
+        QueuedDispatch(QuicheStreamWrapper stream) {
+            this.stream = stream;
+        }
+
+        QuicheStreamWrapper getStream() {
+            return stream;
+        }
+
+        /**
+         * Attempts to claim this dispatch for either starting or discarding.
+         *
+         * @return {@code true} if this caller won the claim
+         */
+        boolean tryClaim() {
+            return claimed.compareAndSet(false, true);
         }
     }
 
@@ -944,10 +1018,11 @@ public class QuicheConnectionWrapper implements QuicConnection {
 
 
     /**
-     * Checks whether any executor worker is currently running the HTTP
-     * handler for a stream on this connection.
+     * Checks whether any dispatch reference is outstanding on this connection
+     * (a running handler, a queued dispatch task, or a parked claim-retry
+     * waiter).
      *
-     * @return {@code true} if at least one handler is active
+     * @return {@code true} if at least one dispatch reference is outstanding
      */
     public boolean hasActiveHandlers() {
         return activeHandlers.get() > 0;
@@ -958,46 +1033,61 @@ public class QuicheConnectionWrapper implements QuicConnection {
      * Records that a dispatch task carrying an active-handler reference was
      * queued in the executor for {@code stream}.
      *
-     * @param stream The stream whose dispatch was queued
-     */
-    void incrQueuedDispatch(QuicheStreamWrapper stream) {
-        queuedDispatches.incrementAndGet();
-        queuedDispatchStreams.add(stream);
-    }
-
-
-    /**
-     * Records that a queued dispatch task for {@code stream} started running
-     * (or was rejected).
+     * @param stream The stream whose processing flag the task owns
      *
-     * @param stream The stream whose dispatch left the queue
+     * @return The claim record shared with the task and the stop path
      */
-    void decrQueuedDispatch(QuicheStreamWrapper stream) {
-        queuedDispatchStreams.remove(stream);
-        queuedDispatches.decrementAndGet();
+    QueuedDispatch incrQueuedDispatch(QuicheStreamWrapper stream) {
+        QueuedDispatch queued = new QueuedDispatch(stream);
+        queuedDispatchStreams.add(queued);
+        return queued;
     }
 
 
     /**
-     * Balances the active-handler references of dispatch tasks that the
-     * executor discarded during shutdownNow() and returns the streams whose
-     * processing claims those tasks held. The caller clears the claims and
-     * releases any parked claim-retry waiters; a parked waiter waits on that
-     * claim and holding it would retain the connection forever even though no
-     * handler will ever run. Called by the stop/start paths after the executor
-     * has terminated.
+     * Removes a queued dispatch record when its task starts (or when the
+     * executor rejects it).
+     *
+     * @param queued The queued dispatch record
+     */
+    void decrQueuedDispatch(QueuedDispatch queued) {
+        queuedDispatchStreams.remove(queued);
+    }
+
+
+    /**
+     * Balances the active-handler references of dispatch tasks that never
+     * started and returns the streams whose processing claims those tasks
+     * still hold. A task that won its claim and started is left alone: it
+     * owns its active-handler reference and will release it when it finishes,
+     * even if this method runs concurrently with its start. The caller clears
+     * the returned streams' processing claims and releases any parked
+     * claim-retry waiters; a parked waiter waits on that claim and holding it
+     * would retain the connection forever even though no handler will ever
+     * run. Called by the stop/start paths after the executor has terminated.
+     * <p>
+     * Caller invariant: balancing the returned streams' references does not
+     * complete a deferred native free (this method decrements the active-handler
+     * count directly instead of routing through finishStreamDispatch's
+     * "reached zero && clearPendingFree()" completion). The caller must
+     * subsequently drive any pending free (closeAllStreams() + freeConnOnce())
+     * itself; a caller that only balances the count would leave the connection
+     * with pendingFree set, no active handlers and no trigger to free it.
      *
      * @return The streams whose queued dispatch tasks were discarded unrun
      */
     List<QuicheStreamWrapper> discardQueuedDispatches() {
-        int discarded = queuedDispatches.getAndSet(0);
-        if (discarded > 0) {
-            activeHandlers.addAndGet(-discarded);
+        List<QuicheStreamWrapper> streams = new ArrayList<>();
+        QueuedDispatch queued;
+        while ((queued = queuedDispatchStreams.poll()) != null) {
+            if (queued.tryClaim()) {
+                // The task did not start. Balance the active-handler reference
+                // that was added when the task was queued and let the caller
+                // release the processing claim.
+                streams.add(queued.getStream());
+                activeHandlers.decrementAndGet();
+            }
         }
-        List<QuicheStreamWrapper> streams =
-                new ArrayList<>(queuedDispatchStreams.size());
-        streams.addAll(queuedDispatchStreams);
-        queuedDispatchStreams.clear();
         return streams;
     }
 
@@ -1061,7 +1151,9 @@ public class QuicheConnectionWrapper implements QuicConnection {
     /**
      * Writes the remaining bytes of the given buffer to the provided stream
      * in one native {@code quiche_conn_stream_send()} call. Must be called
-     * on the QUIC poll thread (quiche connections are not thread-safe).
+     * on the QUIC poll thread (quiche connections are not thread-safe), or by
+     * the stop thread's shutdown-drain after the poll loop has stopped (the
+     * ngtcp2/OpenSSL wrappers document the same extension).
      * <p>
      * As required by the {@link QuicConnection#writeToStream} contract, the
      * buffer's position is advanced by exactly the number of accepted bytes.
@@ -1086,21 +1178,31 @@ public class QuicheConnectionWrapper implements QuicConnection {
     @Override
     public int writeToStream(QuicStream stream, ByteBuffer data) {
         int startPos = data.position();
-        byte[] bytes = new byte[data.remaining()];
-        data.get(bytes);
-        if (bytes.length == 0) {
+        int len = data.remaining();
+        if (len == 0) {
             return 0;
         }
+        // Reuse a per-connection copy instead of allocating a fresh byte[] on
+        // every QPACK decoder-instruction flush.
+        if (writeScratch == null || writeScratch.length < len) {
+            writeScratch = new byte[Math.max(len, 1024)];
+        }
+        byte[] bytes = writeScratch;
+        data.get(bytes, 0, len);
         QuicheStreamWrapper s = (QuicheStreamWrapper) stream;
         if (isClosed() || isFreed() || s.isFreed() || s.isDeregistered()) {
             // The connection/stream went away while the caller held the data:
             // consume the buffer so the protocol stops retrying it, rather
             // than handing a freed quiche_conn pointer to the native calls.
-            data.position(startPos + bytes.length);
-            return bytes.length;
+            data.position(startPos + len);
+            return len;
         }
         try (Arena localArena = Arena.ofConfined()) {
             long capacity = QuicheBindings.quiche_conn_stream_capacity(conn, s.getStreamId());
+            // DONE here can be transient: quiche reports Done while the
+            // stream's tx_cap is zero under congestion, so the stream_finished
+            // gate below is load-bearing (dropping it would drop QPACK decoder
+            // instructions). See quiche 0.30.1 stream_do_send.
             // A positive capacity smaller than the buffer is a partial write,
             // not a reason to accept nothing: send the prefix the peer's
             // stream/connection credit currently admits, so receiving it can
@@ -1111,8 +1213,8 @@ public class QuicheConnectionWrapper implements QuicConnection {
             // INVALID_STREAM_STATE). Attempt the full send there and classify
             // the result: STREAM_LIMIT/FLOW_CONTROL/DONE are retryable, while
             // STOPPED/RESET/INVALID_STREAM_STATE/FINAL_SIZE are terminal.
-            int toSend = bytes.length;
-            if (capacity > 0 && capacity < bytes.length) {
+            int toSend = len;
+            if (capacity > 0 && capacity < len) {
                 toSend = (int) capacity;
             }
             MemorySegment dataSeg = localArena.allocate(toSend);
@@ -1134,11 +1236,16 @@ public class QuicheConnectionWrapper implements QuicConnection {
                 // cannot recreate a stream ID it has collected). The generic
                 // contract requires terminal streams to consume the caller's
                 // bytes so the protocol stops retrying; mark the wrapper
-                // terminal so later writes are dropped as well.
+                // terminal so later writes are dropped as well. This branch is
+                // gated on TYPE_WRITE because writeToStream's only production
+                // caller is the server unidirectional QPACK decoder stream;
+                // bidirectional request streams use QuicheSocketWrapper's
+                // write path. Broaden the gate if writeToStream is ever used
+                // for another stream type.
                 s.setDeregistered();
                 s.setFreed();
-                data.position(startPos + bytes.length);
-                return bytes.length;
+                data.position(startPos + len);
+                return len;
             }
             if (written == 0 ||
                     written == QuicheBindings.QUICHE_ERR_FLOW_CONTROL ||
@@ -1156,14 +1263,20 @@ public class QuicheConnectionWrapper implements QuicConnection {
                 // Terminal send error: consume the whole caller buffer so the
                 // protocol drops its pending state rather than retrying bytes
                 // the stream can never accept.
-                data.position(startPos + bytes.length);
-                return bytes.length;
+                data.position(startPos + len);
+                return len;
             }
             if (isClosed() || isFreed()) {
-                data.position(startPos + bytes.length);
-                return bytes.length;
+                data.position(startPos + len);
+                return len;
             }
-            // Unknown error: treat as would-block and retry later.
+            // Unknown error: treat as would-block and retry later, but make the
+            // unclassified code visible so a permanently failing send does not
+            // depend silently on a caller-side backlog cap.
+            if (log.isDebugEnabled()) {
+                log.debug(sm.getString("quicheEndpoint.unclassifiedSendError",
+                        Long.valueOf(written)));
+            }
             data.position(startPos);
             return 0;
         }
@@ -1221,6 +1334,13 @@ public class QuicheConnectionWrapper implements QuicConnection {
      */
     public QuicheEndpoint getEndpoint() {
         return endpoint;
+    }
+
+
+    @Override
+    public int getReadBufferSize() {
+        QuicheEndpoint ep = endpoint;
+        return ep == null ? 0 : ep.getReadBufferSize();
     }
 
 
@@ -1329,7 +1449,8 @@ public class QuicheConnectionWrapper implements QuicConnection {
             // the endpoint's maps and no poll-loop iteration can touch it.
             // A failed free is retried once here: the wrapper is unreachable,
             // so this pass is the last practical chance to release the native
-            // connection.
+            // connection. The retry is safe for quiche (see freeConnOnce()):
+            // quiche_conn_free cannot partially execute and throw.
             int state = freeState.get();
             if (state != FREE_STATE_LIVE && state != FREE_STATE_FAILED) {
                 return;

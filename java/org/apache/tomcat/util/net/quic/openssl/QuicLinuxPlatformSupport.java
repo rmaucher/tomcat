@@ -43,11 +43,13 @@ import org.apache.tomcat.util.res.StringManager;
  * <p>
  * This class is the only place in the OpenSSL QUIC package that knows Linux
  * libc symbol names, Linux socket constants or the Linux {@code sockaddr} and
- * ABI layouts. It supports glibc and musl on 64-bit Linux architectures whose
- * socket/eventfd flags use the asm-generic/x86 values listed below
- * ({@code amd64}, {@code aarch64}, {@code riscv64}, {@code ppc64le}/{@code
- * ppc64}); other architectures are reported unavailable by the static gate
- * and the platform selector.
+ * ABI layouts. It supports glibc and musl on the 64-bit Linux architectures
+ * enumerated in {@code SUPPORTED_ARCHITECTURES} ({@code amd64},
+ * {@code aarch64}, {@code riscv64}, {@code ppc64le}/{@code ppc64}), which all
+ * use the asm-generic/x86 values for the socket/eventfd flags. Other
+ * architectures - even ones that happen to share those values, e.g.
+ * {@code s390x} - are reported unavailable by the static gate and the platform
+ * selector.
  */
 final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
 
@@ -87,8 +89,7 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
      * non-blocking/close-on-exec flags to socket(2)/eventfd(2).
      */
     private static final Set<String> SUPPORTED_ARCHITECTURES = Set.of(
-            "amd64", "x86_64", "aarch64", "arm64", "riscv64",
-            "ppc64le", "ppc64");
+            "amd64", "aarch64", "riscv64", "ppc64le", "ppc64");
 
     private static final MemoryLayout POLLFD_LAYOUT = MemoryLayout.structLayout(
             ValueLayout.JAVA_INT.withName("fd"),
@@ -139,12 +140,6 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
             ValueLayout.JAVA_LONG,
             TV_SEC_OFFSET,
             TV_USEC_OFFSET,
-            POLLFD_LAYOUT,
-            ValueLayout.JAVA_INT,
-            ValueLayout.JAVA_SHORT,
-            ValueLayout.JAVA_SHORT,
-            POLLFD_EVENTS_OFFSET,
-            POLLFD_REVENTS_OFFSET,
             SSL_POLL_ITEM_LAYOUT,
             SSL_POLL_ITEM_STRIDE,
             DESC_TYPE_OFFSET,
@@ -395,6 +390,9 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
 
     private MemorySegment buildSockaddrIn6(Arena arena, InetAddress address, int port) {
         MemorySegment sockaddr = arena.allocate(28);
+        if (port < 0 || port > 65535) {
+            throw new IllegalArgumentException("port out of range: " + port);
+        }
         sockaddr.set(ValueLayout.JAVA_SHORT, 0, (short) AF_INET6);
         sockaddr.set(ValueLayout.JAVA_BYTE, 2, (byte) (port >> 8));
         sockaddr.set(ValueLayout.JAVA_BYTE, 3, (byte) (port & 0xFF));
@@ -410,6 +408,9 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
 
     private MemorySegment buildSockaddrIn4(Arena arena, InetAddress address, int port) {
         MemorySegment sockaddr = arena.allocate(16);
+        if (port < 0 || port > 65535) {
+            throw new IllegalArgumentException("port out of range: " + port);
+        }
         sockaddr.set(ValueLayout.JAVA_SHORT, 0, (short) AF_INET);
         sockaddr.set(ValueLayout.JAVA_BYTE, 2, (byte) (port >> 8));
         sockaddr.set(ValueLayout.JAVA_BYTE, 3, (byte) (port & 0xFF));
@@ -581,6 +582,14 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
         private boolean closed;
         private final MemorySegment pollfds;
         private final MemorySegment counter;
+        /**
+         * Dedicated read target for consume(): kick() uses {@link #counter} as
+         * the source of its 8-byte write from arbitrary threads; if consume()
+         * read into that same segment, the drained aggregate value would
+         * replace the constant 1 and later kicks would multiply the kernel
+         * counter.
+         */
+        private final MemorySegment scratch;
 
         LinuxWakeup(SocketHandle socket) throws QuicPlatformException {
             this.arena = Arena.ofShared();
@@ -592,9 +601,10 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
                 }
                 fd = (int) eventfd$handle.invokeExact(0,
                         EFD_NONBLOCK | EFD_CLOEXEC);
-            } catch (QuicPlatformException e) {
-                throw e;
             } catch (Throwable t) {
+                // The arena was created before the eventfd acquisition;
+                // release it so a failed acquisition cannot leak it.
+                arena.close();
                 throw new AssertionError("should not reach here", t);
             }
             if (fd < 0) {
@@ -613,6 +623,7 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
                         POLLFD_SIZE + POLLFD_EVENTS_OFFSET, POLLIN);
                 this.counter = arena.allocate(ValueLayout.JAVA_LONG);
                 counter.set(ValueLayout.JAVA_LONG, 0, 1L);
+                this.scratch = arena.allocate(ValueLayout.JAVA_LONG);
             } catch (RuntimeException | Error t) {
                 closeFd(fd);
                 arena.close();
@@ -718,6 +729,13 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
                 if ((sockRevents & POLLIN) != 0) {
                     events |= EVENT_SOCK;
                 }
+                // The OpenSSL transport treats poll error/hangup events as
+                // fatal only when nothing readable is reported; the
+                // ngtcp2/quiche wakeups instead map them to "readable". The
+                // difference is documented as an intentional divergence: an
+                // error event here means the wake primitive itself is broken
+                // (the endpoint backs off on -1), while the twins let the
+                // poll loop consume the event and continue.
                 if (events == 0 && ((wakeRevents | sockRevents) &
                         (POLLERR | POLLHUP | POLLNVAL)) != 0) {
                     if (log.isDebugEnabled()) {
@@ -734,17 +752,16 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
         @Override
         public void consume() {
             try {
+                // Read into the dedicated scratch segment: kick() uses
+                // {@link #counter} as the source of its 8-byte write from
+                // arbitrary threads; if consume() read into that same segment,
+                // the drained aggregate would replace the constant 1 and later
+                // kicks would multiply the kernel counter (a bounded,
+                // self-healing spurious wake-up, but still wrong).
                 long ignored = (long) read$handle.invokeExact(wakeFd,
-                        counter, 8L);
+                        scratch, 8L);
             } catch (Throwable t) {
                 throw new AssertionError("should not reach here", t);
-            } finally {
-                // eventfd read() overwrites the counter buffer with the
-                // accumulated count. kick() writes that buffer as the next
-                // increment, so leaving the observed count in place makes
-                // batches of kicks multiply the kernel counter. Restore the
-                // constant one used by every kick.
-                counter.set(ValueLayout.JAVA_LONG, 0, 1L);
             }
         }
 
@@ -761,6 +778,7 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
                     try {
                         arena.close();
                     } catch (Throwable t) {
+                        ExceptionUtils.handleThrowable(t);
                         if (log.isDebugEnabled()) {
                             log.debug(sm.getString(
                                     "quicEndpoint.wakeupCloseError"), t);

@@ -72,6 +72,30 @@ import org.apache.tomcat.util.res.StringManager;
  * rejected for QUIC because no synchronous OCSP request may be made during the
  * handshake.
  * <p>
+ * Note that quiche's {@code Config::new()} always loads the system default CA
+ * store into its TLS context (there is no C API to suppress it), and the
+ * configured CA location is added on top of it. For {@code OPTIONAL}
+ * client-certificate verification this means a presented certificate that
+ * chains to any CA in the system bundle verifies in addition to one that
+ * chains to the configured CA; strict CA-only trust requires the OpenSSL QUIC
+ * transport. A warning is logged at config build time. Unlike the OpenSSL
+ * QUIC transport, this transport requires an explicit native CA location for
+ * {@code OPTIONAL} verification instead of falling back to the system default
+ * paths with a warning; that is a deliberate conservative policy.
+ * <p>
+ * The configured certificate file is passed to the native BoringSSL PEM
+ * loader. The Java-side certificate parsing does not inspect or reject
+ * private-key PEM blocks, so a combined certificate+private-key file is not
+ * rejected up front (whether the native loader accepts it depends on
+ * BoringSSL's PEM tolerance); put the private key in
+ * {@code certificateKeyFile} to keep the two separate.
+ * <p>
+ * Relative {@code certificateFile}, {@code certificateKeyFile},
+ * {@code certificateChainFile} and {@code caCertificateFile} values resolve
+ * through {@code ConfigFileLoader} (JVM working directory, with URI support),
+ * while a relative {@code caCertificatePath} resolves relative to
+ * {@code CATALINA_BASE}; see the HTTP/3 configuration documentation.
+ * <p>
  * The config swap/free is serialized by this manager's monitor (like the
  * OpenSSL transport's {@code QuicCertificateManager.swapConfig}); when the
  * poll thread is running, the swap is additionally serialized on that thread
@@ -148,16 +172,6 @@ class QuicheCertificateManager {
         private final File materializedPem;
         private final File materializedKey;
         private final File materializedCa;
-        /**
-         * The effective client-certificate verification mode ({@code NONE}
-         * or {@code OPTIONAL}) and the native CA locations loaded for it.
-         * Kept on the immutable generation so the supported TLS surface is
-         * explicit; no per-connection verify policy is needed because quiche
-         * has one config and one host.
-         */
-        private final SSLHostConfig.CertificateVerification verification;
-        private final String caCertificateFile;
-        private final String caCertificatePath;
         private final long generation;
         // The reload trigger that built this generation; part of the object
         // so the install-time log line names the trigger of the generation
@@ -167,17 +181,11 @@ class QuicheCertificateManager {
         private final String reason;
 
         Config(MemorySegment ptr, File materializedPem, File materializedKey,
-                File materializedCa,
-                SSLHostConfig.CertificateVerification verification,
-                String caCertificateFile, String caCertificatePath,
-                long generation, String reason) {
+                File materializedCa, long generation, String reason) {
             this.ptr = ptr;
             this.materializedPem = materializedPem;
             this.materializedKey = materializedKey;
             this.materializedCa = materializedCa;
-            this.verification = verification;
-            this.caCertificateFile = caCertificateFile;
-            this.caCertificatePath = caCertificatePath;
             this.generation = generation;
             this.reason = reason;
         }
@@ -351,14 +359,29 @@ class QuicheCertificateManager {
         String truststoreFile = trimToNull(sslHostConfig.getTruststoreFile());
         String trustManagerClassName =
                 trimToNull(sslHostConfig.getTrustManagerClassName());
-        boolean javaTrust = truststoreFile != null ||
+        // A truststoreFile inherited from the javax.net.ssl.trustStore JVM
+        // default is not a host configuration and is irrelevant to the quiche
+        // transport (which has no Java trust path); only a value that differs
+        // from the JVM default blocks the native-CA configuration. The
+        // distinction is made by comparison here rather than by adding an
+        // "explicitly set" flag to SSLHostConfig. An explicitly configured
+        // value that happens to equal the JVM default is indistinguishable
+        // (accepted corner case: the transport cannot use it either way, and
+        // OPTIONAL still requires a native CA).
+        boolean truststoreInherited = isInheritedJvmDefaultTruststore(
+                truststoreFile, System.getProperty("javax.net.ssl.trustStore"));
+        boolean javaTrust = (truststoreFile != null && !truststoreInherited) ||
                 trustManagerClassName != null;
-        if (!javaTrust) {
+        if (!javaTrust && truststoreFile == null) {
             // SSLHostConfig.setTrustStore(KeyStore) is a Java trust source
             // even though it sets neither of the string attributes above.
-            // quiche has no Java trust path, so a mixed native-CA/in-memory
-            // KeyStore configuration must fail closed instead of silently
-            // ignoring the KeyStore.
+            // Only consult getTruststore() when no file is configured:
+            // getTruststore() loads truststoreFile, so consulting it for an
+            // inherited JVM-default file would defeat the exclusion above
+            // (and make an unrelated JVM flag block OPTIONAL endpoints).
+            // The corner case "inherited file plus an in-memory KeyStore" is
+            // therefore ignored; quiche cannot use either source anyway, and
+            // OPTIONAL still requires a native CA.
             javaTrust = sslHostConfig.getTruststore() != null;
         }
         String crlFile =
@@ -384,8 +407,15 @@ class QuicheCertificateManager {
                 break;
             case OPTIONAL:
                 if (caFile == null && caPath == null) {
-                    // A presented certificate must be verifiable; without a
-                    // native CA location quiche would accept any certificate.
+                    // A presented certificate must be verifiable. quiche's
+                    // Config::new() loads the system default CA store, so
+                    // without a configured CA the certificate would be
+                    // verified against the system CAs rather than accepted
+                    // unconditionally. Requiring an explicit native CA is a
+                    // deliberate conservative policy: client authentication
+                    // against public web CAs is almost never intended.
+                    // OpenSSL-QUIC instead falls back to the default paths
+                    // with a warning (see the class javadoc).
                     throw new IOException(sm.getString(
                             "quicheEndpoint.optionalRequiresCa", hostName));
                 }
@@ -395,7 +425,8 @@ class QuicheCertificateManager {
                     // fail-open downgrade. Name the configured source so a
                     // programmatic in-memory KeyStore is diagnosed too.
                     String trustSource = trustManagerClassName != null ?
-                            "trustManagerClassName" : truststoreFile != null ?
+                            "trustManagerClassName" : (truststoreFile != null &&
+                                    !truststoreInherited) ?
                                     "truststoreFile" : "in-memory KeyStore";
                     throw new IOException(sm.getString(
                             "quicheEndpoint.javaTrustUnsupported", hostName,
@@ -406,6 +437,14 @@ class QuicheCertificateManager {
                     // configuration cannot be honoured.
                     throw new IOException(sm.getString(
                             "quicheEndpoint.crlUnsupported", hostName));
+                }
+                if (sslHostConfig.isCertificateVerificationDepthConfigured()) {
+                    // BoringSSL's verification depth is not exposed through
+                    // quiche, so the configured limit would silently not be
+                    // applied. Follow the class's fail-closed policy for
+                    // unsupported security-relevant settings.
+                    throw new IOException(sm.getString(
+                            "quicheEndpoint.depthUnsupported", hostName));
                 }
                 break;
             case OPTIONAL_NO_CA:
@@ -425,54 +464,60 @@ class QuicheCertificateManager {
         File materializedCa = null;
         String caFilePath = null;
         String caDirPath = null;
-        try {
-            if (caFile != null) {
-                URI caUri = configFileUri(caFile);
-                if ("file".equalsIgnoreCase(caUri.getScheme())) {
-                    caFilePath = Paths.get(caUri).toString();
-                } else {
-                    materializedCa = materializePem(
-                            readConfigFileBytes(caFile), "quiche-ca-", false);
-                    caFilePath = materializedCa.getAbsolutePath();
+        if (verification != SSLHostConfig.CertificateVerification.NONE) {
+            try {
+                if (caFile != null) {
+                    URI caUri = configFileUri(caFile);
+                    if ("file".equalsIgnoreCase(caUri.getScheme())) {
+                        caFilePath = Paths.get(caUri).toString();
+                    } else {
+                        materializedCa = materializePem(
+                                readConfigFileBytes(caFile), "quiche-ca-", false);
+                        caFilePath = materializedCa.getAbsolutePath();
+                    }
                 }
+                if (caPath != null) {
+                    caDirPath = SSLHostConfig.adjustRelativePath(caPath);
+                }
+            } catch (IOException e) {
+                deleteQuietly(materializedCa);
+                throw e;
             }
-            if (caPath != null) {
-                caDirPath = SSLHostConfig.adjustRelativePath(caPath);
-            }
-        } catch (IOException e) {
-            deleteQuietly(materializedCa);
-            throw e;
-        }
-
-        SSLHostConfigCertificate certificate = resolveCertificate(sslHostConfig);
-
-        String certFile = certificate.getCertificateFile();
-        String keyFile = certificate.getCertificateKeyFile();
-        if (certFile == null || certFile.length() == 0) {
-            throw new IOException(sm.getString("quicheEndpoint.certificateLoadFailed",
-                    sslHostConfig.getHostName(),
-                    "certificateFile is required by the quiche transport " +
-                    "(keystore and PKCS#12 sources are not supported)"));
-        }
-        if (keyFile == null || keyFile.length() == 0) {
-            // Documented Certificate attribute default: the key is in the
-            // certificate file when certificateKeyFile is not configured.
-            keyFile = certFile;
-        }
-        if (certFile.toLowerCase(java.util.Locale.ENGLISH).endsWith(".p12") ||
-                certFile.toLowerCase(java.util.Locale.ENGLISH).endsWith(".pkcs12")) {
-            throw new IOException(sm.getString("quicheEndpoint.certificateLoadFailed",
-                    sslHostConfig.getHostName(),
-                    "PKCS#12 certificate sources are not supported by the quiche " +
-                    "transport (PEM files required)"));
         }
 
         File materializedPem = null;
         File materializedKey = null;
-        String chainFile = certificate.getCertificateChainFile();
         String certPath;
         String keyPath;
         try {
+            SSLHostConfigCertificate certificate = resolveCertificate(sslHostConfig);
+            String certFile = certificate.getCertificateFile();
+            String keyFile = certificate.getCertificateKeyFile();
+            if (certFile == null || certFile.length() == 0) {
+                throw new IOException(sm.getString(
+                        "quicheEndpoint.certificateLoadFailed",
+                        sslHostConfig.getHostName(),
+                        "certificateFile is required by the quiche transport " +
+                        "(keystore and PKCS#12 sources are not supported)"));
+            }
+            if (keyFile == null || keyFile.length() == 0) {
+                // Mirrors the documented Certificate attribute default: the
+                // key is loaded from the certificate file. The Java-side
+                // parsing does not reject a combined PEM, so this fallback
+                // relies on the native BoringSSL loader accepting a
+                // certificate+key file (certificateKeyFile is the safe
+                // configuration).
+                keyFile = certFile;
+            }
+            if (certFile.toLowerCase(java.util.Locale.ENGLISH).endsWith(".p12") ||
+                    certFile.toLowerCase(java.util.Locale.ENGLISH).endsWith(".pkcs12")) {
+                throw new IOException(sm.getString(
+                        "quicheEndpoint.certificateLoadFailed",
+                        sslHostConfig.getHostName(),
+                        "PKCS#12 certificate sources are not supported by the " +
+                        "quiche transport (PEM files required)"));
+            }
+            String chainFile = certificate.getCertificateChainFile();
             URI certUri = configFileUri(certFile);
             boolean certIncludesChain = certificateCount(certFile) > 1;
             boolean useChainFile = chainFile != null && chainFile.length() > 0 &&
@@ -508,8 +553,20 @@ class QuicheCertificateManager {
             throw e;
         }
 
-        MemorySegment cfg = QuicheBindings.quiche_config_new(
-                QuicheBindings.QUICHE_PROTOCOL_VERSION);
+        MemorySegment cfg;
+        try {
+            cfg = QuicheBindings.quiche_config_new(
+                    QuicheBindings.QUICHE_PROTOCOL_VERSION);
+        } catch (RuntimeException | Error e) {
+            // The native config was never created to own the materialized
+            // files, one of which contains the private key. Delete them before
+            // propagating (a binding Error is wrapped in an AssertionError by
+            // the quiche bindings, and OOM is possible here too).
+            deleteQuietly(materializedPem);
+            deleteQuietly(materializedKey);
+            deleteQuietly(materializedCa);
+            throw e;
+        }
         if (cfg.equals(MemorySegment.NULL)) {
             IOException ioe = new IOException(
                     sm.getString("quicheEndpoint.configCreateError"));
@@ -538,6 +595,15 @@ class QuicheCertificateManager {
                         "quiche_config_load_priv_key_from_pem_file(" + keyPath +
                         ") failed: " + quicheErrorName(rc)));
             }
+            if (materializedKey != null) {
+                // The native loader has copied the key into the config; the
+                // materialized file is no longer needed and must not outlive
+                // this build (it would otherwise remain on disk for the whole
+                // generation lifetime). Clear the field so Config/release do
+                // not try to delete it a second time.
+                deleteKeyMaterial(materializedKey);
+                materializedKey = null;
+            }
 
             if (verification == SSLHostConfig.CertificateVerification.OPTIONAL) {
                 if (caFilePath != null) {
@@ -563,6 +629,16 @@ class QuicheCertificateManager {
                 // and fail when one is presented but does not verify; a
                 // client that presents none is still allowed (OPTIONAL).
                 QuicheBindings.quiche_config_verify_peer(cfg, true);
+                // quiche's Config::new() always loads the system default CA
+                // store (SSL_CTX_set_default_verify_paths) into the TLS
+                // context before the configured CA location is added. There
+                // is no quiche C API to clear it, so an OPTIONAL host
+                // silently trusts the system CAs in addition to the
+                // configured ones. Warn so operators can see the effective
+                // policy (strict CA-only trust requires the OpenSSL QUIC
+                // transport).
+                log.warn(sm.getString(
+                        "quicheEndpoint.optionalTrustsSystemCa", hostName));
             }
 
             QuicProtocol protocol = protocolSupplier.get();
@@ -636,7 +712,7 @@ class QuicheCertificateManager {
             throw e;
         }
         return new Config(cfg, materializedPem, materializedKey, materializedCa,
-                verification, caFilePath, caDirPath, gen, reason);
+                gen, reason);
     }
 
 
@@ -647,7 +723,11 @@ class QuicheCertificateManager {
      */
     private SSLHostConfigCertificate resolveCertificate(SSLHostConfig sslHostConfig)
             throws IOException {
-        Collection<SSLHostConfigCertificate> certificates = sslHostConfig.getCertificates();
+        // Snapshot the live host set: an admin certificate change during a
+        // reload could otherwise raise ConcurrentModificationException and
+        // bypass the caller's temp-file cleanup.
+        Collection<SSLHostConfigCertificate> certificates =
+                new ArrayList<>(sslHostConfig.getCertificates());
         if (certificates.isEmpty()) {
             throw new IOException(sm.getString("quicheEndpoint.certificateLoadFailed",
                     sslHostConfig.getHostName(), "no certificate configured"));
@@ -836,6 +916,26 @@ class QuicheCertificateManager {
     }
 
 
+    /**
+     * Deletes materialized private-key material after the native config has
+     * copied it. A failure is logged at WARN (not debug) because the file
+     * contains secret key material that then remains on disk.
+     *
+     * @param f The materialized key file, may be {@code null}
+     */
+    private static void deleteKeyMaterial(File f) {
+        if (f == null) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(f.toPath());
+        } catch (IOException e) {
+            log.warn(sm.getString("quicheEndpoint.materializedKeyDeleteError",
+                    f), e);
+        }
+    }
+
+
     private void tightenPermissions(File f, boolean sensitive) throws IOException {
         try {
             Files.setPosixFilePermissions(f.toPath(),
@@ -856,14 +956,29 @@ class QuicheCertificateManager {
      * Encodes the ALPN identifiers in the length-prefixed wire form quiche
      * expects ({@code [len][bytes][len][bytes]...}).
      *
-     * @throws IOException if an identifier exceeds the 255 byte length the
+     * @throws IOException if an identifier is empty, contains non-ASCII
+     *                     characters, or exceeds the 255 byte length the
      *                     one-byte wire prefix can carry
      */
     private static byte[] encodeAlpn(String[] identifiers) throws IOException {
         int total = 0;
         byte[][] encoded = new byte[identifiers.length][];
         for (int i = 0; i < identifiers.length; i++) {
-            encoded[i] = identifiers[i].getBytes(StandardCharsets.US_ASCII);
+            String identifier = identifiers[i];
+            if (identifier.isEmpty()) {
+                throw new IOException(sm.getString(
+                        "quicheEndpoint.alpnIdentifierInvalid", identifier));
+            }
+            for (int c = 0; c < identifier.length(); c++) {
+                if (identifier.charAt(c) > 0x7F) {
+                    // US_ASCII encoding is lenient: it would replace the
+                    // character with '?' and corrupt the wire identifier.
+                    // Reject instead, matching the OpenSSL transport.
+                    throw new IOException(sm.getString(
+                            "quicheEndpoint.alpnIdentifierInvalid", identifier));
+                }
+            }
+            encoded[i] = identifier.getBytes(StandardCharsets.US_ASCII);
             if (encoded[i].length > 255) {
                 // Silent truncation by the (byte) cast below would corrupt
                 // the wire format; reject instead.
@@ -928,6 +1043,27 @@ class QuicheCertificateManager {
         }
         String trimmed = value.trim();
         return trimmed.isEmpty() ? null : trimmed;
+    }
+
+
+    /**
+     * Returns whether the configured truststore file is the inherited
+     * {@code javax.net.ssl.trustStore} JVM default rather than a host
+     * configuration. Used by the quiche transport, which has no Java trust
+     * path, to avoid rejecting a host whose only "Java trust" string is the
+     * JVM-wide default.
+     *
+     * @param truststoreFile      The configured truststore file (trimmed), may
+     *                            be {@code null}
+     * @param jvmDefaultTruststore The JVM default, may be {@code null}
+     *
+     * @return {@code true} if the configured value equals the trimmed JVM
+     *         default
+     */
+    static boolean isInheritedJvmDefaultTruststore(String truststoreFile,
+            String jvmDefaultTruststore) {
+        return truststoreFile != null &&
+                truststoreFile.equals(trimToNull(jvmDefaultTruststore));
     }
 
 

@@ -91,6 +91,10 @@ public class TestQuicClientAuth extends Http3TestBase {
             CERT_DIR + "quic-ca-crl-expired.pem";
     private static final String MISSING_CRL =
             CERT_DIR + "quic-other-ca-crl.pem";
+    private static final String CLIENT_CRLDP_CERT =
+            CERT_DIR + "quic-client-crldp-cert.pem";
+    private static final String CLIENT_CRLDP_KEY =
+            CERT_DIR + "quic-client-crldp-key.pem";
     private static final String TRUST_STORE_PASSWORD = "changeit";
     private static final String CA_DIR = CERT_DIR + "quic-ca-dir";
     private static final String CRL_DIR = CERT_DIR + "quic-crl-dir";
@@ -433,6 +437,45 @@ public class TestQuicClientAuth extends Http3TestBase {
                 CLIENT_KEY, 0), "CN=quic-client");
         assertHandshakeFailure(clientRequest("/simple", null,
                 CLIENT_REVOKED_CERT, CLIENT_REVOKED_KEY, 1));
+    }
+
+
+    @Test
+    public void testJavaTruststoreCrlDistributionPointNotFetched() throws Exception {
+        Assume.assumeFalse("The quiche transport has no CRL support", endpointIsQuiche());
+        // The configured CRL belongs to a different issuer, so the presented
+        // certificate is not covered and the handshake must fail closed. The
+        // certificate carries a CRL distribution point pointing at the local
+        // listener below; the JDK's non-legacy PKIX revocation checker would
+        // download that CRL synchronously on the QUIC poll thread, which the
+        // connector must not do.
+        java.net.ServerSocket listener;
+        try {
+            listener = new java.net.ServerSocket(19443);
+        } catch (java.io.IOException ioe) {
+            Assume.assumeNoException("CRLDP regression-test port unavailable", ioe);
+            return;
+        }
+        listener.setSoTimeout(100);
+        try {
+            String trustStore = createTrustStore("quic-client-ca-crl.jks");
+            SSLHostConfig host = clientAuthHost(null, "OPTIONAL", null, null);
+            host.setTruststoreFile(trustStore);
+            host.setTruststoreType("JKS");
+            host.setTruststorePassword(TRUST_STORE_PASSWORD);
+            host.setCertificateRevocationListFile(absolute(MISSING_CRL));
+            host.setRevocationEnabled(true);
+            startHttp3Server(host);
+            assertHandshakeFailure(clientRequest("/simple", null,
+                    CLIENT_CRLDP_CERT, CLIENT_CRLDP_KEY, 1));
+            try (java.net.Socket socket = listener.accept()) {
+                Assert.fail("CRL distribution point was fetched during the TLS handshake");
+            } catch (java.net.SocketTimeoutException expected) {
+                // Expected: no CRL distribution point lookup.
+            }
+        } finally {
+            listener.close();
+        }
     }
 
 

@@ -33,7 +33,7 @@ final class QuicPlatformUnavailable extends QuicPlatformSupport {
     QuicPlatformUnavailable(String osName, String arch, String reason) {
         this.osName = osName;
         this.arch = arch;
-        this.reason = reason;
+        this.reason = java.util.Objects.requireNonNull(reason, "reason");
     }
 
     @Override
@@ -81,6 +81,8 @@ final class QuicPlatformUnavailable extends QuicPlatformSupport {
 
     @Override
     String describe(SocketHandle socket) {
+        // Inert fallback: bindUdpSocket() always throws before a socket can
+        // exist, so these non-throwing stubs are unreachable.
         return "unavailable";
     }
 

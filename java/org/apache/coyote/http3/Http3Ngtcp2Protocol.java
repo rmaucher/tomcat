@@ -25,8 +25,10 @@ package org.apache.coyote.http3;
  * lives in the FFM gated compilation pass); if the build lacks that pass
  * the connector fails to create. A loadable libngtcp2 (1.16.x or 1.26.x)
  * and libngtcp2_crypto_ossl, backed by the system OpenSSL 3.5+ TLS stack, are
- * required at run time; an unusable installation fails the connector at bind
- * time.
+ * required at run time. A missing libngtcp2 fails the connector at bind time;
+ * a missing libssl (needed by libngtcp2_crypto_ossl and the shared certificate
+ * bindings) surfaces while the endpoint is created and is wrapped into the
+ * connector's creation failure.
  */
 public class Http3Ngtcp2Protocol extends AbstractHttp3Protocol {
 

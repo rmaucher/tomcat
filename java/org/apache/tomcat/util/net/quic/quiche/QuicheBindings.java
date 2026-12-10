@@ -1089,7 +1089,10 @@ public final class QuicheBindings {
      * {@code void quiche_conn_peer_cert(const quiche_conn *conn, const
      * uint8_t **out, size_t *out_len)}
      * Returns the peer's leaf certificate (if any) as a borrowed DER buffer.
-     * The quiche 0.30.1 API exposes only the leaf, not the full chain.
+     * The quiche 0.30.1 API exposes only the leaf, not the full chain. When no
+     * peer certificate exists the out pointer is left untouched and the length
+     * is set to 0 (this is not an error); callers should still initialise both
+     * before the call.
      */
     static final MethodHandle quiche_conn_peer_cert$handle =
             createHandle("quiche_conn_peer_cert",
@@ -1123,10 +1126,26 @@ public final class QuicheBindings {
      * {@code int quiche_conn_new_scid(quiche_conn *conn, const uint8_t *scid,
      * size_t scid_len, const uint8_t *reset_token, bool retire_if_needed,
      * uint64_t *scid_seq)}
+     * <p>
+     * quiche reads exactly 16 bytes from {@code resetToken} (the C API exposes
+     * no length parameter), so it must point to a 16-byte buffer and never be
+     * {@code NULL}; a shorter buffer is an out-of-bounds native read.
      */
     static int quiche_conn_new_scid(MemorySegment conn, MemorySegment scid,
             long scidLen, MemorySegment resetToken, boolean retireIfNeeded,
             MemorySegment scidSeqOut) {
+        if (resetToken == null || resetToken.equals(MemorySegment.NULL) ||
+                resetToken.byteSize() < 16) {
+            throw new IllegalArgumentException(
+                    "resetToken must be a 16-byte buffer");
+        }
+        // quiche reads scid_len bytes from scid (slice::from_raw_parts), so a
+        // shorter buffer would be an out-of-bounds native read.
+        if (scid == null || scid.equals(MemorySegment.NULL) ||
+                scidLen <= 0 || scid.byteSize() < scidLen) {
+            throw new IllegalArgumentException(
+                    "scid must be a non-NULL buffer of at least scid_len bytes");
+        }
         try {
             return (int) quiche_conn_new_scid$handle.invokeExact(conn, scid, scidLen,
                     resetToken, retireIfNeeded, scidSeqOut);
@@ -1958,7 +1977,11 @@ public final class QuicheBindings {
         long off = 0;
         while (off + CMSG_HEADER_SIZE <= controllen) {
             long cmsgLen = cbuf.get(ValueLayout.JAVA_LONG, off);
-            if (cmsgLen < CMSG_HEADER_SIZE || off + cmsgLen > controllen) {
+            // Validate against the remaining space without adding: cmsgLen is
+            // signed kernel data, and 'off + cmsgLen' can wrap negative for a
+            // huge value, defeating a '> controllen' check. The loop condition
+            // guarantees off <= controllen, so the subtraction is safe.
+            if (cmsgLen < CMSG_HEADER_SIZE || cmsgLen > controllen - off) {
                 break;
             }
             int level = cbuf.get(ValueLayout.JAVA_INT, off + 8);
@@ -1970,6 +1993,9 @@ public final class QuicheBindings {
                 to.set(ValueLayout.JAVA_SHORT, 0, (short) AF_INET);
                 to.set(ValueLayout.JAVA_SHORT, 2, (short) 0);
                 MemorySegment.copy(cbuf, off + CMSG_DATA_OFFSET + 4, to, 4, 4);
+                // sin_zero (bytes 8-15) is reserved; a reused buffer must not
+                // leak a previous sockaddr's tail into the produced value.
+                to.set(ValueLayout.JAVA_LONG, 8, 0L);
                 toLenOut.set(ValueLayout.JAVA_INT, 0, 16);
             } else if (level == IPPROTO_IPV6 && type == IPV6_PKTINFO
                     && cmsgLen >= CMSG_HEADER_SIZE + 20) {
@@ -2119,6 +2145,28 @@ public final class QuicheBindings {
     static long sendSegmentedDatagram(int fd, MemorySegment base, int[] lens,
             int count, int stride, int segSize, MemorySegment to, int toLen,
             MemorySegment from, MemorySegment scratch) {
+        // Defend the documented batch preconditions: an over-large count would
+        // write iovecs past the batch scratch, and a zero count would issue a
+        // degenerate zero-length segmented sendmsg.
+        if (count < 1 || count > GSO_MAX_BATCH) {
+            throw new IllegalArgumentException(
+                    "count must be 1.." + GSO_MAX_BATCH + ": " + count);
+        }
+        // UDP_SEGMENT takes a 16-bit segment size; an out-of-range value
+        // would be silently truncated by the (short) cast.
+        if (segSize < 1 || segSize > 65535) {
+            throw new IllegalArgumentException(
+                    "segSize must be 1..65535: " + segSize);
+        }
+        if (lens == null || lens.length < count) {
+            throw new IllegalArgumentException(
+                    "lens must hold at least count entries: " + count);
+        }
+        if (stride <= 0) {
+            throw new IllegalArgumentException(
+                    "stride must be positive: " + stride);
+        }
+        long baseSize = base.byteSize();
         MemorySegment msg = scratch.asSlice(0, MSGHDR_LAYOUT.byteSize());
         MemorySegment iovs = scratch.asSlice(BATCH_IOVS,
                 (long) GSO_MAX_BATCH * IOVEC_LAYOUT.byteSize());
@@ -2126,6 +2174,14 @@ public final class QuicheBindings {
 
         for (int i = 0; i < count; i++) {
             long slot = (long) i * stride;
+            int len = lens[i];
+            // The kernel dereferences len bytes from each iov_base, so the
+            // packet must fit inside the staging region; otherwise a caller
+            // regression becomes a native over-read on the wire.
+            if (len < 0 || slot + len > baseSize) {
+                throw new IllegalArgumentException("packet " + i +
+                        " length " + len + " does not fit the staging region");
+            }
             iovs.set(ValueLayout.ADDRESS, i * IOVEC_LAYOUT.byteSize() + IOVEC_BASE,
                     base.asSlice(slot));
             iovs.set(ValueLayout.JAVA_LONG, i * IOVEC_LAYOUT.byteSize() + IOVEC_LEN,
@@ -2207,8 +2263,10 @@ public final class QuicheBindings {
      * @param sa  The sockaddr
      * @param len The sockaddr length
      *
-     * @return The address, or {@code null} if the family is unknown or the
-     *         sockaddr is shorter than the 4-byte family/port prefix
+     * @return The address, or {@code null} if the sockaddr is null/NULL, the
+     *         length is below the 4-byte family/port prefix, the family is
+     *         unknown, or the length is below the family's exact minimum
+     *         (16 bytes for AF_INET, 28 for AF_INET6)
      */
     static InetSocketAddress readSockaddr(MemorySegment sa, int len) {
         if (sa == null || sa.equals(MemorySegment.NULL) || len < 4) {
@@ -2262,8 +2320,8 @@ public final class QuicheBindings {
     }
 
     /**
-     * Converts an IPv4-mapped IPv6 address ({@code ::ffff/96}, RFC 9000
-     * Section 2.2 / RFC 4291 Section 2.5.5.2) to the plain IPv4 address it
+     * Converts an IPv4-mapped IPv6 address ({@code ::ffff/96}, RFC 4291
+     * Section 2.5.5.2) to the plain IPv4 address it
      * carries. A dual-stack wildcard bind delivers IPv4 datagrams with
      * v4-mapped sockaddrs; the java.net transports report the IPv4 form of
      * such peers, so the display paths (getRemoteAddr()/getLocalAddr(),
@@ -2318,20 +2376,21 @@ public final class QuicheBindings {
      * @param len The length about to be passed alongside it
      *
      * @throws IllegalArgumentException If the pair would violate the quiche
-     *         contract (a NULL address with a non-zero length, a foreign
-     *         family, or a length that does not match the stored family)
+     *         contract (a NULL address, a foreign family, or a length that
+     *         does not match the stored family)
      */
     static void requireSockaddrContract(MemorySegment sa, int len) {
         int expected;
         if (sa.equals(MemorySegment.NULL)) {
-            // quiche maps a NULL sockaddr to "no address" before it ever
-            // reaches the per-family assert; only the zero length belongs
-            // with it.
-            if (len != 0) {
-                throw new IllegalArgumentException(
-                        "NULL sockaddr paired with length " + len);
-            }
-            return;
+            // No bound quiche entry point tolerates a NULL sockaddr:
+            // quiche_accept and quiche_conn_recv convert both addresses with
+            // the non-optional std_addr_from_c, which dereferences the stored
+            // family unconditionally. The NULL-tolerant variant exists only
+            // for quiche_conn_send_on_path, which this class does not bind, so
+            // NULL+0 would be a native NULL dereference (SIGSEGV) rather than
+            // "no address".
+            throw new IllegalArgumentException(
+                    "NULL sockaddr is not accepted by any bound quiche entry point");
         }
         short family = sa.get(ValueLayout.JAVA_SHORT, 0);
         if (family == AF_INET) {

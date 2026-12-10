@@ -61,6 +61,13 @@ public class Http3QuicheProtocol extends AbstractHttp3Protocol {
     }
 
 
+    /**
+     * Returns the maximum number of sent packets quiche may track for loss
+     * detection before it closes the connection.
+     *
+     * @return The limit, {@code 0} when the limit is disabled, or {@code -1}
+     *         when the transport default is in place
+     */
     @Override
     public long getMaxOutstandingSentPackets() {
         return maxOutstandingSentPackets;

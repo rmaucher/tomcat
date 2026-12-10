@@ -26,7 +26,9 @@ import java.io.Serial;
  * The limit covered here is an implementation limit on literal values and
  * locally int-typed lengths (field-name/value string lengths, dynamic table
  * capacities and encoder instruction indexes), plus the Delta Base of a
- * field-section prefix, which is decoded as an unbounded iRP. The
+ * field-section prefix, which is decoded as a long iRP rather than an
+ * int-typed length (still bounded by the 62-bit iRP domain of RFC 9204
+ * Section 4.1.1). The
  * stream-scoped error below does not apply to invalid field-section table
  * indexes or an impossible Encoded Insert Count. Those are invalid
  * references or values that a conformant encoder could not produce, and

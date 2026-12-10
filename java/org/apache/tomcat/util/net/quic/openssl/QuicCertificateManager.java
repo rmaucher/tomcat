@@ -75,7 +75,9 @@ import org.apache.tomcat.util.res.StringManager;
  * host's verify mode, verification depth, native trust store and client CA
  * names to each connection. Native CA files/directories and Java truststores
  * or custom trust managers are supported. CRLs are loaded into the native
- * store (or the Java PKIX parameters) with CRL-only fail-closed semantics;
+ * store (on the Java trust path they are enforced by a local CRL wrapper after
+ * PKIX validation, not by the PKIX parameters) with CRL-only fail-closed
+ * semantics;
  * a custom trust manager replaces the PKIX parameters and therefore rejects
  * CRL configuration, and {@code OPTIONAL_NO_CA} ignores CRL settings because
  * it has no verified issuer chain. OCSP is rejected for QUIC and no OCSP
@@ -111,6 +113,16 @@ public class QuicCertificateManager {
      * removed when the connection SSL is freed.
      */
     private final Map<Long, QuicClientAuthConfig> connectionClientAuth =
+            new ConcurrentHashMap<>();
+
+    /**
+     * Memoized per-connection verdicts of the Java-trust verify callback.
+     * OpenSSL invokes the verify callback multiple times per verification
+     * (once per failed check and once per chain depth), which would otherwise
+     * re-parse the chain and re-run the trust manager several times per
+     * handshake. Cleared together with {@link #connectionClientAuth}.
+     */
+    private final Map<Long, Boolean> javaTrustVerdicts =
             new ConcurrentHashMap<>();
 
     /**
@@ -304,7 +316,7 @@ public class QuicCertificateManager {
      *
      * @param fatalFailureHandler The fatal-binding handler, or {@code null}
      */
-    void setFatalFailureHandler(Consumer<Throwable> fatalFailureHandler) {
+    public void setFatalFailureHandler(Consumer<Throwable> fatalFailureHandler) {
         this.fatalFailureHandler = fatalFailureHandler;
     }
 
@@ -324,7 +336,7 @@ public class QuicCertificateManager {
             } catch (Throwable handlerFailure) {
                 // The handler must not throw into the native callback.
                 ExceptionUtils.handleThrowable(handlerFailure);
-                log.warn(sm.getString("quicEndpoint.sniCallbackError"),
+                log.warn(sm.getString("quicEndpoint.fatalFailureHandlerError"),
                         handlerFailure);
             }
         }
@@ -477,7 +489,12 @@ public class QuicCertificateManager {
                 QuicBindings.SSL_MODE_ENABLE_PARTIAL_WRITE |
                         QuicBindings.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER,
                 MemorySegment.NULL);
-        if (ctxModeRc == 0) {
+        long expectedMode = QuicBindings.SSL_MODE_ENABLE_PARTIAL_WRITE |
+                QuicBindings.SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER;
+        if ((ctxModeRc & expectedMode) != expectedMode) {
+            // SSL_CTX_ctrl(SSL_CTRL_MODE) returns the resulting mode mask (it
+            // never returns 0 for this control); check that both requested
+            // bits are actually set instead of testing a dead ==0 branch.
             throw new java.io.IOException(sm.getString(
                     "quicEndpoint.contextWriteModeSetError",
                     Long.valueOf(ctxModeRc)));
@@ -732,6 +749,7 @@ public class QuicCertificateManager {
      */
     public synchronized void release() {
         connectionClientAuth.clear();
+        javaTrustVerdicts.clear();
         if (sslCtx != null && !sslCtx.equals(MemorySegment.NULL)) {
             try {
                 openssl_h.SSL_CTX_free(sslCtx);
@@ -916,6 +934,12 @@ public class QuicCertificateManager {
                     // characters to bytes.
                     byte[] identifierBytes = encodeAlpnIdentifier(identifier);
                     if (identifierBytes == null) {
+                        // Invalid configured identifier: skip it, but say so
+                        // instead of silently diverging from the configured
+                        // ALPN list.
+                        log.warn(sm.getString(
+                                "quicEndpoint.alpnIdentifierRejected",
+                                identifier));
                         continue;
                     }
                     int offset = 0;
@@ -1132,7 +1156,10 @@ public class QuicCertificateManager {
      * @param arg unused
      *
      * @return {@code SSL_TLSEXT_ERR_OK} when the host's certificate material
-     *         was applied, otherwise {@code SSL_TLSEXT_ERR_ALERT_FATAL}; a
+     *         was applied (or when no certificate configuration has been
+     *         published yet, in the release window; the handshake then fails
+     *         later because no certificate can be selected), otherwise
+     *         {@code SSL_TLSEXT_ERR_ALERT_FATAL}; a
      *         host that also has pre-shared keys must not continue with PSK
      *         authentication after its configured certificates failed to
      *         apply, because that would silently change the authentication
@@ -1254,15 +1281,15 @@ public class QuicCertificateManager {
             // behaviour for both cases.
             return config.defaultCerts;
         }
-        // The name matched a specifically configured host whose certificates
-        // failed to load (a pre-shared key-only host is mapped to an empty
-        // list and handled above, so it never reaches this branch). The
-        // configuration builder rejects a host that also has pre-shared keys,
-        // so no PSK selector can make this handshake succeed. Presenting the
-        // default host's certificate would silently serve a name-mismatched
-        // identity. Apply nothing instead: this callback returns OK, and the
-        // TLS layer rejects the handshake later when it cannot select a
-        // certificate, rather than the SNI callback failing immediately.
+        // Defensive fallback: the name matched a host key that is absent from
+        // the snapshot. The configuration builder rejects a host without
+        // loadable certificates and maps pre-shared-key-only hosts to an empty
+        // list (handled above), so this branch should be unreachable; it is
+        // kept as fail-closed defense in depth. Presenting the default host's
+        // certificate would silently serve a name-mismatched identity, so
+        // apply nothing: this callback returns OK, and the TLS layer rejects
+        // the handshake later when it cannot select a certificate, rather than
+        // failing the SNI callback immediately.
         long now = System.currentTimeMillis();
         if (now - lastSniMissingLogMs >= SNI_MISSING_LOG_INTERVAL_MS) {
             lastSniMissingLogMs = now;
@@ -1528,6 +1555,7 @@ public class QuicCertificateManager {
      */
     public void forgetConnection(long sslAddress) {
         connectionClientAuth.remove(Long.valueOf(sslAddress));
+        javaTrustVerdicts.remove(Long.valueOf(sslAddress));
     }
 
 
@@ -1602,18 +1630,25 @@ public class QuicCertificateManager {
                     errnum == openssl_h.X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE();
             if (verifyErrorIsOptional || errnum == openssl_h.X509_V_OK()) {
                 ok = 1;
-                openssl_h_Compatibility.SSL_set_verify_result(ssl,
-                        openssl_h.X509_V_OK());
+                // SSL_set_verify_result() is deliberately not called here: the
+                // per-SSL verify callback runs inside X509_verify_cert(), and
+                // OpenSSL overwrites s->verify_result with the store-context
+                // error after the callback returns, so the write had no
+                // effect. Nothing in the QUIC code reads SSL_get_verify_result;
+                // the error mapping below uses the store-context state that
+                // OpenSSL actually consumes.
             }
-            if (ok == 0 && errnum == openssl_h.X509_V_ERR_UNABLE_TO_GET_CRL()) {
-                ok = 1;
-            }
-            if (ok == 0 && errnum == openssl_h.X509_V_ERR_CRL_HAS_EXPIRED()) {
-                // Map an expired CRL to the certificate_unknown alert rather
-                // than the misleading certificate_expired alert; the error
-                // itself remains fail-closed.
-                openssl_h.X509_STORE_CTX_set_error(x509ctx, -1);
-            }
+            // No CRL-check flags are ever set for the OPTIONAL_NO_CA mode this
+            // callback serves (QuicClientAuthConfig builds no store for it and
+            // detachVerifyStore() removes the per-SSL store), so OpenSSL's
+            // check_revocation() never runs and neither UNABLE_TO_GET_CRL nor
+            // CRL_HAS_EXPIRED can be reported here. The fail-open/remapping
+            // branches inherited from the TCP engine's OCSP soft-fail path
+            // (where OCSP is rejected for QUIC at config-build time) are
+            // deliberately not reproduced: if this mode ever gained CRL
+            // checking, an unknown CRL status must not silently accept a
+            // certificate whose documented contract only waives trust-anchor
+            // errors.
             return ok;
         } catch (Throwable t) {
             // Never throw across the native boundary. Only a binding failure
@@ -1645,10 +1680,21 @@ public class QuicCertificateManager {
     @SuppressWarnings("unused")
     private int javaTrustVerifyCallback(int preverifyOk,
             MemorySegment /* X509_STORE_CTX */ x509ctx) {
+        Long verdictKey = null;
         try {
             MemorySegment ssl = openssl_h.X509_STORE_CTX_get_ex_data(x509ctx,
                     openssl_h.SSL_get_ex_data_X509_STORE_CTX_idx());
             if (ssl.equals(MemorySegment.NULL)) {
+                return 0;
+            }
+            verdictKey = Long.valueOf(ssl.address());
+            Boolean cached = javaTrustVerdicts.get(verdictKey);
+            if (cached != null) {
+                if (cached.booleanValue()) {
+                    openssl_h.X509_STORE_CTX_set_error(x509ctx,
+                            openssl_h.X509_V_OK());
+                    return 1;
+                }
                 return 0;
             }
             QuicClientAuthConfig auth = resolveConnectionClientAuth(ssl);
@@ -1680,6 +1726,7 @@ public class QuicCertificateManager {
             // on authType.
             auth.trustManager.checkClientTrusted(peerCerts,
                     clientAuthType(peerCerts));
+            javaTrustVerdicts.put(verdictKey, Boolean.TRUE);
             openssl_h.X509_STORE_CTX_set_error(x509ctx,
                     openssl_h.X509_V_OK());
             return 1;
@@ -1688,6 +1735,12 @@ public class QuicCertificateManager {
             // rejection (CertificateException) or any other ordinary failure
             // only fails this certificate verification; only an Error from
             // the FFM binding machinery fails the endpoint generation.
+            if (t instanceof java.security.cert.CertificateException &&
+                    verdictKey != null) {
+                // Cache the rejection: the callback runs again for the next
+                // failed check/depth, and the peer chain cannot change.
+                javaTrustVerdicts.put(verdictKey, Boolean.FALSE);
+            }
             if (t instanceof Error) {
                 reportFatalFailure(t);
             }
@@ -1727,10 +1780,24 @@ public class QuicCertificateManager {
     }
 
 
+    private static final java.security.cert.CertificateFactory X509_CERTIFICATE_FACTORY =
+            createX509CertificateFactory();
+
+
+    private static java.security.cert.CertificateFactory createX509CertificateFactory() {
+        try {
+            return java.security.cert.CertificateFactory.getInstance("X.509");
+        } catch (java.security.cert.CertificateException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+
     private static java.security.cert.X509Certificate[] certificates(
             byte[][] encodedChain) throws java.security.cert.CertificateException {
-        java.security.cert.CertificateFactory factory =
-                java.security.cert.CertificateFactory.getInstance("X.509");
+        // All call sites run on the poll thread, so one shared, immutable
+        // factory instance is safe and avoids per-call instantiation.
+        java.security.cert.CertificateFactory factory = X509_CERTIFICATE_FACTORY;
         java.security.cert.X509Certificate[] result =
                 new java.security.cert.X509Certificate[encodedChain.length];
         for (int i = 0; i < encodedChain.length; i++) {
@@ -1803,7 +1870,7 @@ public class QuicCertificateManager {
         if (name == null) {
             return config.defaultHostName;
         }
-        if (name == QuicConnectionWrapper.INVALID_SNI) {
+        if (QuicConnectionWrapper.INVALID_SNI.equals(name)) {
             // Malformed SNI (control/line-separator or Unicode format/bidi
             // characters): fail closed instead of treating it as no SNI and
             // falling back to the default identity.
@@ -2013,14 +2080,15 @@ public class QuicCertificateManager {
      * to the connection here, before the selector is returned. The
      * find-session callback runs while the psk extension is being parsed;
      * the SNI callback (the certificate application point) only runs
-     * afterwards, in the client-extension finalisation phase. OpenSSL decides
-     * inside the psk parsing whether an unresolvable identity may fall back to
-     * a full handshake by checking whether the connection already has a
-     * certificate ({@code tls_parse_ctos_psk()},
-     * {@code ssl/statem/extensions_srvr.c}), so without this early
-     * application an unknown identity would abort the connection instead of
-     * falling through to the certificate handshake. The SNI callback applies
-     * the same entries again later, which is idempotent.
+     * afterwards, in the client-extension finalisation phase. OpenSSL 4.0
+     * decides inside the psk parsing whether an unresolvable identity may
+     * fall back to a full handshake by checking whether the connection
+     * already has a certificate ({@code tls_parse_ctos_psk()},
+     * {@code ssl/statem/extensions_srvr.c}); on the 3.0-3.5 lines no such
+     * check exists and the handshake proceeds without PSK authentication
+     * regardless. Applying the certificates here therefore matters only for
+     * the 4.0 fallback condition, and the SNI callback applies the same
+     * entries again later, which is idempotent.
      *
      * @param ssl The connection SSL object (provided by the find-session
      *            callback, which runs while the ClientHello extensions are

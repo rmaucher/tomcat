@@ -29,9 +29,10 @@ import org.apache.tomcat.util.net.quic.QuicStream;
  * stream is identified by its QUIC stream ID and its native state lives
  * inside the parent {@code quiche_conn}. There is therefore no per-stream
  * native lifetime, no stream Cleaner, and no stream-free ordering
- * constraint - "freeing" a stream here is pure bookkeeping (clearing the
- * wrapper's state and removing it from the connection maps), which is what
- * {@link #setFreed()} does despite the name. The parent connection does
+ * constraint - "freeing" a stream here is pure bookkeeping: {@link #setFreed()}
+ * only marks this wrapper's flags; the endpoint removes the wrapper from the
+ * connection maps (and calls {@code setDeregistered()}) separately. The parent
+ * connection does
  * have a native handle and a Cleaner (see
  * {@code QuicheConnectionWrapper.State}); that lifetime is owned by the
  * connection, not by any stream wrapper.
@@ -83,9 +84,10 @@ public class QuicheStreamWrapper implements QuicStream {
     private volatile QuicheSocketWrapper socketWrapper;
 
     /**
-     * Read buffer for data received from the stream (put-mode protocol).
+     * The read buffer. Grows on demand for identified client unidirectional
+     * streams (see growReadBuffer()); confined to the QUIC poll thread.
      */
-    private final ByteBuffer readBuffer;
+    private ByteBuffer readBuffer;
 
     /**
      * Write buffer for pending data to send on the stream.
@@ -131,9 +133,10 @@ public class QuicheStreamWrapper implements QuicStream {
     private volatile boolean readPending;
 
     /**
-     * Whether this stream is currently being processed by an executor
-     * thread. Used to prevent concurrent R/W dispatches in the same poll
-     * iteration and to claim the stream for teardown.
+     * Used to serialize read/write event dispatches for this stream: at most
+     * one dispatch runs at a time; events arriving while the claim is held are
+     * parked as claim waiters or replayed by the readiness sweeps. The claim is
+     * held for the whole handler run.
      */
     private final AtomicBoolean processing = new AtomicBoolean(false);
 
@@ -153,7 +156,9 @@ public class QuicheStreamWrapper implements QuicStream {
 
     /**
      * Whether the endpoint has removed this stream from its bookkeeping.
-     * Set on the poll thread by the endpoint's stream close paths.
+     * Set by the endpoint's stream close paths; closeAllStreams() may also set
+     * it from the stop thread (or a worker completing a deferred free) after
+     * the poll loop has stopped, hence the volatile field.
      */
     private volatile boolean deregistered;
 
@@ -167,10 +172,11 @@ public class QuicheStreamWrapper implements QuicStream {
     /**
      * Write interest flag, latched by {@link #setWriteInterestIfAbsent()}
      * and consulted by the writable sweep to decide which buffered writes to
-     * retry. CAS-based so the false→true / true→false transitions can be
-     * counted exactly against the connection's write re-arm index (a stream is
-     * keyed in that index while the latch - or a parked blocking writer -
-     * holds interest).
+     * retry. CAS-based so the latch transition itself is exclusive. Note that
+     * the latch and the connection's write re-arm index are two separate
+     * atomics: a worker can CAS the latch after the sweep already observed and
+     * cleared it, so transiently unbalanced index entries are possible. The
+     * re-arm sweep self-heals such entries (see rearmWriteWaiters()).
      */
     private final AtomicBoolean writeInterest = new AtomicBoolean(false);
 
@@ -282,6 +288,22 @@ public class QuicheStreamWrapper implements QuicStream {
 
 
     /**
+     * Grows the read buffer to the given capacity, retaining the bytes
+     * currently buffered (put mode). Called on the poll thread only, before
+     * the buffered bytes are handed to the protocol manager.
+     *
+     * @param newCapacity The new capacity; must exceed the current capacity
+     */
+    void growReadBuffer(int newCapacity) {
+        ByteBuffer grown = ByteBuffer.allocate(newCapacity);
+        ByteBuffer current = readBuffer;
+        current.flip();
+        grown.put(current);
+        readBuffer = grown;
+    }
+
+
+    /**
      * Returns the current read state.
      *
      * @return The read state
@@ -323,14 +345,16 @@ public class QuicheStreamWrapper implements QuicStream {
      * end of stream.
      */
     public void setFinReceived() {
-        this.finReceived = true;
-        this.readPending = true;
         ReadState state = this.readState;
         if (state == ReadState.RESET_REMOTE ||
                 state == ReadState.RESET_LOCAL ||
                 state == ReadState.CONN_CLOSED) {
+            // A terminal reset/close state must not be masked by a later FIN
+            // observation: do not latch the FIN in that case either.
             return;
         }
+        this.finReceived = true;
+        this.readPending = true;
         this.readState = ReadState.FINISHED;
     }
 
@@ -352,7 +376,12 @@ public class QuicheStreamWrapper implements QuicStream {
      * reader observes EOF/error instead of waiting for a later native edge.
      */
     public void clearReadPendingIfEmpty() {
-        if (!finReceived && readState == ReadState.OK) {
+        // Only clear the hint when the pre-read buffer really is empty; a
+        // caller that skipped the precondition would otherwise make a parked
+        // reader miss locally buffered data.
+        ByteBuffer preReadBuf = getReadBuffer();
+        if ((preReadBuf == null || preReadBuf.position() == 0) &&
+                !finReceived && readState == ReadState.OK) {
             readPending = false;
         }
     }
@@ -372,7 +401,9 @@ public class QuicheStreamWrapper implements QuicStream {
     /**
      * Whether the stream's pre-read buffer currently holds bytes. The buffer
      * is confined to the QUIC poll thread between reads; this probe is for
-     * the poll-thread re-arm sweeps.
+     * the poll-thread re-arm sweeps, but it is also called from worker
+     * threads (socket-wrapper await chains) where the position read is a
+     * racy but harmless hint.
      *
      * @return {@code true} if buffered bytes are waiting for a reader
      */
@@ -427,8 +458,9 @@ public class QuicheStreamWrapper implements QuicStream {
 
     /**
      * Takes one pending claim-retry task, or {@code null} when none is
-     * waiting. The releaser (or teardown) polls until empty and re-submits
-     * each waiter to the poll thread.
+     * waiting. The releaser polls until empty and re-submits each waiter to
+     * the poll thread; teardown paths poll until empty and drop the waiters,
+     * balancing their references.
      *
      * @return The next waiter, or {@code null}
      */

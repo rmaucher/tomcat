@@ -27,35 +27,43 @@ import javax.net.ssl.SSLServerSocketFactory;
 import javax.net.ssl.SSLSessionContext;
 import javax.net.ssl.TrustManager;
 
+import org.apache.juli.logging.Log;
+import org.apache.juli.logging.LogFactory;
 import org.apache.tomcat.util.net.SSLContext;
+import org.apache.tomcat.util.res.StringManager;
 
 /**
  * A minimal {@link SSLContext} implementation used by the QUIC endpoints
  * ({@code org.apache.tomcat.util.net.quic.openssl.QuicOpenSSLEndpoint},
  * {@code org.apache.tomcat.util.net.quic.quiche.QuicheEndpoint} and
  * {@code org.apache.tomcat.util.net.quic.ngtcp2.Ngtcp2Endpoint}) to expose
- * the TLS information configured for a certificate to consumers that read it
- * through the certificate's SSLContext (the Manager application, the
- * certificate expiry checks and JMX).
+ * the TLS certificate information configured for a certificate to consumers
+ * that read it through the certificate's SSLContext. In-tree consumers use it
+ * for the Manager application's connector certificate diagnostics, the
+ * certificate debug logging in {@code AbstractEndpoint.logCertificate()} and
+ * the certificate expiry/reload checks in
+ * {@code SSLHostConfig.certificatesExpiringBefore()}; this context is not a
+ * JMX source.
  * <p>
  * The QUIC endpoints perform every handshake natively (OpenSSL, including the
  * OpenSSL TLS stack used through ngtcp2, or quiche),
  * so there is no real SSLContext behind it. This context therefore only reports the
  * configured certificate data: {@link #getCertificateChain(String)} returns
- * the chain the endpoint presents for the certificate and
- * {@link #getAcceptedIssuers()} returns an empty array: client-certificate
+ * the chain configured for the certificate this context was created for,
+ * which is not necessarily the chain a transport presents (see
+ * {@link #getCertificateChain(String)}) and
+ * {@link #getAcceptedIssuers()} returns {@code null} (unavailable): client-certificate
  * trust material is per host and is applied natively at handshake time, not
- * exposed through this reporting-only context. Any other
- * method (everything that would create engines or sockets, or that would
- * initialize native TLS state) throws
- * {@link UnsupportedOperationException}, mirroring how
- * {@link org.apache.tomcat.util.net.openssl.panama.OpenSSLContext} handles
- * operations its implementation does not
- * support.
+ * exposed through this reporting-only context. Any other method that would
+ * create engines or sockets, or initialize native TLS state, throws
+ * {@link UnsupportedOperationException}; {@link #destroy()} is a no-op
+ * because this context holds no resources.
  */
 public class QuicSSLContext implements SSLContext {
 
-    private static final X509Certificate[] NO_ACCEPTED_ISSUERS = new X509Certificate[0];
+    private static final Log log = LogFactory.getLog(QuicSSLContext.class);
+    private static final StringManager sm =
+            StringManager.getManager(QuicSSLContext.class);
 
     private final X509Certificate[] certificateChain;
 
@@ -69,6 +77,7 @@ public class QuicSSLContext implements SSLContext {
     public QuicSSLContext(X509Certificate[] certificateChain) {
         if (certificateChain == null) {
             this.certificateChain = null;
+            log.warn(sm.getString("quicSslContext.nullChain"));
         } else {
             this.certificateChain = certificateChain.clone();
         }
@@ -104,14 +113,17 @@ public class QuicSSLContext implements SSLContext {
      * {@inheritDoc}
      * <p>
      * Client-certificate trust material is per host and applied natively at
-     * handshake time, so this reporting-only context does not expose accepted
-     * issuers.
+     * handshake time, so this reporting-only context cannot expose accepted
+     * issuers. Returning {@code null} (rather than an empty array) tells the
+     * Manager that the value is unavailable for this connector instead of
+     * falsely reporting that no trust anchors are configured.
      *
-     * @return An empty array
+     * @return Always {@code null}: the accepted issuers are not available to
+     *         this reporting-only context
      */
     @Override
     public X509Certificate[] getAcceptedIssuers() {
-        return NO_ACCEPTED_ISSUERS;
+        return null;
     }
 
 
@@ -176,8 +188,9 @@ public class QuicSSLContext implements SSLContext {
 
 
     /**
-     * Not supported. The TLS parameters in use are those of the endpoint's
-     * native SSL_CTX, exposed via the SSL host configuration.
+     * Not supported. OpenSSL and ngtcp2 report the cipher list of the
+     * endpoint's native SSL_CTX; quiche reports its fixed TLS 1.3 default
+     * suite list. Both are published on the SSL host configuration.
      *
      * @return never returns
      */

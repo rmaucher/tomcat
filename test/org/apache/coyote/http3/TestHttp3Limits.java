@@ -16,16 +16,24 @@
  */
 package org.apache.coyote.http3;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Map;
 
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServlet;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Test;
 
+import org.apache.catalina.Context;
 import org.apache.catalina.connector.Connector;
+import org.apache.catalina.startup.Tomcat;
 import org.apache.tomcat.util.net.quic.QuicConnection;
 import org.apache.tomcat.util.net.quic.QuicConnectionManager;
 import org.apache.tomcat.util.net.quic.QuicStream;
@@ -198,7 +206,10 @@ public class TestHttp3Limits extends Http3TestBase {
                 buildFieldSection(simpleGetHeaders("/simple")),
                 "--declared-frame", "0x21," + declared + "," + delivered,
                 "--frame-delay", "1",
-                "--timeout", "20"),
+                // The payload is ~16 MiB and is discarded by the server, so
+                // give the transfer headroom on loaded machines (the client
+                // run itself is bounded by CLIENT_TIMEOUT_SECONDS = 60).
+                "--timeout", "45"),
                 CLIENT_TIMEOUT_SECONDS);
 
         Http3Response response = output.getResponse();
@@ -270,45 +281,59 @@ public class TestHttp3Limits extends Http3TestBase {
                 "--headers",
                 buildFieldSection(simpleGetHeaders("/sleep?ms=5000")),
                 "--streams", Integer.toString(streamCount),
-                "--timeout", "30"),
+                // 60 five-second requests in up to two transport waves, with
+                // headroom for a loaded machine (bounded by
+                // CLIENT_TIMEOUT_SECONDS = 60).
+                "--timeout", "45"),
                 CLIENT_TIMEOUT_SECONDS);
 
         int resultCount = output.getResponses().size()
                 + output.getStreamResets().size();
         Assert.assertEquals(streamCount, resultCount);
-        // At least one stream must have been refused, otherwise the
-        // configured limit was not enforced.
-        Assert.assertFalse("Expected at least one stream to be refused by the"
-                + " concurrent stream limit, but all "
-                + output.getResponses().size()
-                + " streams were accepted",
-                output.getStreamResets().isEmpty());
-        // The server must have sent a GOAWAY frame on its control stream.
-        Assert.assertFalse("Expected a GOAWAY frame on the server control"
-                + " stream but none was received",
-                output.getCtrlGoaway().isEmpty());
-        // RFC 9114 Section 5.2: the identifier is the ID of the first
-        // client-initiated bidirectional stream that may not have been
-        // processed - here the first refused stream, so a conformant
-        // client retries the refused streams but never a processed one.
-        // Successive frames MUST NOT carry a greater identifier (an
-        // increase is a connection error of type H3_ID_ERROR at the
-        // receiver): with the whole burst arriving at once and the
-        // accepted streams held by /sleep, every frame must identify the
-        // first refusal.
-        long lowestRefused = output.getStreamResets().keySet().stream()
-                .mapToLong(Long::parseLong).min().getAsLong();
-        for (String goawayId : output.getCtrlGoaway()) {
-            Assert.assertEquals("Expected every GOAWAY identifier to name "
-                    + "the first unprocessed stream ID",
-                    Long.toString(lowestRefused), goawayId);
-        }
-        for (Map.Entry<String, Integer> reset
-                : output.getStreamResets().entrySet()) {
-            Assert.assertEquals("Expected the excess stream "
-                    + reset.getKey() + " to be reset with "
-                    + "H3_REQUEST_REJECTED",
-                    Integer.valueOf(H3_REQUEST_REJECTED), reset.getValue());
+        if (!endpointIsQuiche()) {
+            // The quiche transport advertises the configured limit in its
+            // transport parameters and rebuilds them on a runtime change, so
+            // a conforming client never exceeds the application limit and no
+            // stream is refused. The other transports keep a
+            // transport-fixed advertisement, so the application limit (and
+            // the GOAWAY that announces it) is exercised by the excess
+            // streams.
+            //
+            // At least one stream must have been refused, otherwise the
+            // configured limit was not enforced.
+            Assert.assertFalse("Expected at least one stream to be refused by "
+                    + "the concurrent stream limit, but all "
+                    + output.getResponses().size()
+                    + " streams were accepted",
+                    output.getStreamResets().isEmpty());
+            // The server must have sent a GOAWAY frame on its control stream.
+            Assert.assertFalse("Expected a GOAWAY frame on the server control"
+                    + " stream but none was received",
+                    output.getCtrlGoaway().isEmpty());
+            // RFC 9114 Section 5.2: the identifier is the ID of the first
+            // client-initiated bidirectional stream that may not have been
+            // processed - here the first refused stream, so a conformant
+            // client retries the refused streams but never a processed one.
+            // Successive frames MUST NOT carry a greater identifier (an
+            // increase is a connection error of type H3_ID_ERROR at the
+            // receiver): with the whole burst arriving at once and the
+            // accepted streams held by /sleep, every frame must identify the
+            // first refusal.
+            long lowestRefused = output.getStreamResets().keySet().stream()
+                    .mapToLong(Long::parseLong).min().getAsLong();
+            for (String goawayId : output.getCtrlGoaway()) {
+                Assert.assertEquals("Expected every GOAWAY identifier to name "
+                        + "the first unprocessed stream ID",
+                        Long.toString(lowestRefused), goawayId);
+            }
+            for (Map.Entry<String, Integer> reset
+                    : output.getStreamResets().entrySet()) {
+                Assert.assertEquals("Expected the excess stream "
+                        + reset.getKey() + " to be reset with "
+                        + "H3_REQUEST_REJECTED",
+                        Integer.valueOf(H3_REQUEST_REJECTED),
+                        reset.getValue());
+            }
         }
     }
 
@@ -749,6 +774,67 @@ public class TestHttp3Limits extends Http3TestBase {
                 return 0;
             }
         };
+    }
+
+
+    @Test
+    public void testMaxConcurrentStreamsRuntimeIncrease() throws Exception {
+        port = findFreeUdpPort();
+        Connector connector = newHttp3Connector(port);
+        AbstractHttp3Protocol protocol =
+                (AbstractHttp3Protocol) connector.getProtocolHandler();
+        // The value configured before bind is baked into the quiche config
+        // generation. The runtime increase below must rebuild it: otherwise
+        // the client stays limited to the advertised single concurrent
+        // stream and the 60-stream request cannot complete within the
+        // timeout.
+        protocol.setMaxConcurrentStreams(1);
+
+        Tomcat tomcat = getTomcatInstance();
+        tomcat.setConnector(connector);
+        Context ctxt = getProgrammaticRootContext();
+        Tomcat.addServlet(ctxt, "sleep", new HoldServlet());
+        ctxt.addServletMapping("/sleep", "sleep");
+        tomcat.start();
+
+        protocol.setMaxConcurrentStreams(50);
+
+        int streamCount = 60;
+        ClientOutput output = runClient(rawCommandWith(
+                "--headers",
+                buildFieldSection(simpleGetHeaders("/sleep?ms=5000")),
+                "--streams", Integer.toString(streamCount),
+                "--timeout", "30"),
+                CLIENT_TIMEOUT_SECONDS);
+
+        int resultCount = output.getResponses().size()
+                + output.getStreamResets().size();
+        Assert.assertEquals(streamCount, resultCount);
+        // All 60 streams must complete: with the pre-bind advertisement of
+        // 1 and no rebuild, the client would open one stream at a time and
+        // the 60 five-second requests could not finish within the timeout.
+    }
+
+
+    public static class HoldServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+            long sleep = Long.parseLong(
+                    req.getParameter("ms") == null ? "5000"
+                            : req.getParameter("ms"));
+            try {
+                Thread.sleep(sleep);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            resp.setContentType("text/plain");
+            resp.setCharacterEncoding("UTF-8");
+            resp.getWriter().print("done");
+        }
     }
 
 

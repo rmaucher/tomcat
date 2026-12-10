@@ -134,9 +134,11 @@ class Http3Processor extends AbstractProcessor
 
     /**
      * QPACK decoder for this stream.
-     * May be shared with other streams on the same connection.
+     * May be shared with other streams on the same connection. Volatile
+     * because a trailer section can be decoded on an application thread
+     * (async trailer access), off the {@code service()} thread that sets it.
      */
-    private QpackDecoder qpackDecoder;
+    private volatile QpackDecoder qpackDecoder;
 
     /**
      * The construction-time fallback decoder, retained so recycling a
@@ -181,6 +183,16 @@ class Http3Processor extends AbstractProcessor
      * thread busy indefinitely.
      */
     private static final int MAX_NON_BODY_FRAMES = 16_384;
+
+    /*
+     * Hard bound on the request-stream tail a late duplicate may drain
+     * before the stream is closed. A late duplicate normally carries no data
+     * (the terminal edge is a re-armed FIN), so this only guards against a
+     * peer that keeps sending after its request completed; the wrapper close
+     * then sends the transport READ shutdown and the remaining data is
+     * discarded by ngtcp2.
+     */
+    private static final long LATE_DUPLICATE_DRAIN_LIMIT = 64L * 1024;
 
     /**
      * Maximum total payload length of ignored/padding frames for one request.
@@ -324,8 +336,10 @@ class Http3Processor extends AbstractProcessor
     /**
      * The per-connection state (peer SETTINGS, etc.), or {@code null} when
      * not wired (e.g. in unit tests that drive the processor directly).
+     * Volatile because the response-encoding paths read it off the
+     * {@code service()} thread that sets it.
      */
-    private Http3ConnectionManager.ConnectionState connectionState;
+    private volatile Http3ConnectionManager.ConnectionState connectionState;
 
     /**
      * Whether headers have been received.
@@ -511,11 +525,12 @@ class Http3Processor extends AbstractProcessor
 
     /**
      * Set once a PRIORITY_UPDATE buffered for this stream (the pre-open race
-     * of RFC 9218 Section 7) has been applied to this processor. The
-     * buffered frame is the most recently received signal
-     * ("overrides any other signal", RFC 9218 Section 7), so the request's
-     * own (older) Priority header field must not supersede it; the field is
-     * still consumed and not forwarded to the application.
+     * of RFC 9218 Section 7) has been applied to this processor. A
+     * PRIORITY_UPDATE overrides any previously signalled priority (RFC 9218
+     * Section 7), including the request's initial Priority header field. In
+     * the pre-open race the update is received before the request HEADERS, so
+     * the precedence follows the RFC override rule rather than receive order;
+     * the field is still consumed and not forwarded to the application.
      */
     private volatile boolean priorityFromUpdate = false;
 
@@ -729,6 +744,13 @@ class Http3Processor extends AbstractProcessor
      */
     private long swallowedBodyBytes = 0;
 
+    /*
+     * Bytes discarded by the late-duplicate request-stream drain for this
+     * processor, bounded by LATE_DUPLICATE_DRAIN_LIMIT. Persists across
+     * re-dispatches so a slow peer cannot reset the budget every edge.
+     */
+    private long lateDuplicateDrainedBytes = 0;
+
 
     /*
      * Creates the per-processor fallback decoder with the same hard dynamic
@@ -836,7 +858,7 @@ class Http3Processor extends AbstractProcessor
         // HTTP/1.1 rule: exactly one request.updateCounters() per request
         // that reached the container (or received an error response),
         // performed once the request is complete. Requests that continue
-        // asynchronously are left for AbstractProcessor.asyncDispatch()
+        // asynchronously are left for AbstractProcessor.dispatch()
         // (which updates on async completion), so nothing is counted twice.
         RequestInfo rp = request.getRequestProcessor();
         rp.setStage(org.apache.coyote.Constants.STAGE_PARSE);
@@ -861,6 +883,16 @@ class Http3Processor extends AbstractProcessor
                                     "] request stream ended before headers " +
                                     "were received");
                         }
+                        if (isLateDuplicateRequestStream(socketWrapper)) {
+                            // Terminal readable edge for a request that
+                            // already completed. The drain in readFrame() has
+                            // consumed the terminal stream state (including
+                            // its flow-control credit); close without resetting
+                            // or abandoning the QPACK section, and without
+                            // escalating a truncated trailing frame to a
+                            // connection error.
+                            return SocketState.CLOSED;
+                        }
                         if (isStreamFin(socketWrapper)) {
                             if (payloadEof || hasPartialFrameData()) {
                                 // RFC 9114 Section 7.1: a cleanly terminated
@@ -872,14 +904,6 @@ class Http3Processor extends AbstractProcessor
                                         sm.getString("http3Processor.frameError",
                                                 Long.valueOf(streamId)),
                                         Http3Error.H3_FRAME_ERROR);
-                            }
-                            if (socketWrapper.getSocket() instanceof QuicStream
-                                    quicStream && quicStream.isLateDuplicate()) {
-                                // Late FIN edge for a request that already
-                                // completed: the terminal read has been
-                                // drained above, so close without resetting
-                                // the stream or abandoning its QPACK section.
-                                return SocketState.CLOSED;
                             }
                             handleStreamError(socketWrapper,
                                     Http3Error.H3_REQUEST_INCOMPLETE);
@@ -1237,7 +1261,7 @@ class Http3Processor extends AbstractProcessor
             throw e;
         } finally {
             // A request that is still asynchronously running is counted by
-            // AbstractProcessor.asyncDispatch() when it completes. Count it
+            // AbstractProcessor.dispatch() when it completes. Count it
             // here only when service() has already terminated it with a
             // terminal error (an error state that forbids I/O) or a failed
             // connection; an async request may have streamReset set (for
@@ -1666,7 +1690,17 @@ class Http3Processor extends AbstractProcessor
             state = qpackEncoder.encode(toEncode, headerBlock);
             if (state == QpackEncoder.State.UNDERFLOW) {
                 headerBlock.flip();
-                ByteBuffer grown = ByteBuffer.allocate(headerBlock.capacity() * 2);
+                // Compute the doubled size in long arithmetic: an int
+                // multiplication overflows negative near 2^30 and makes
+                // allocate() throw an opaque IllegalArgumentException. Fail
+                // with a clear error instead.
+                long grownCapacity = (long) headerBlock.capacity() * 2;
+                if (grownCapacity > Integer.MAX_VALUE) {
+                    throw new IllegalStateException(sm.getString(
+                            "http3Processor.headerBlockTooLarge",
+                            Integer.valueOf(headerBlock.capacity())));
+                }
+                ByteBuffer grown = ByteBuffer.allocate((int) grownCapacity);
                 grown.put(headerBlock);
                 headerBlock = grown;
             }
@@ -2548,7 +2582,7 @@ class Http3Processor extends AbstractProcessor
      * Whether the input buffer holds some (not necessarily all) payload bytes
      * of a DATA frame: the frame header parses and at least one payload byte
      * follows it. Such bytes are immediately deliverable by readMoreData()
-     * even though hasCompleteFrameInInputBuffer() may report false.
+     * even though hasReadableFrameInInputBuffer() may report false.
      */
     private boolean hasBufferedDataPayload() {
         if (!inputBufferHasData || !inputBuffer.hasRemaining()) {
@@ -2622,7 +2656,9 @@ class Http3Processor extends AbstractProcessor
      *
      * @param socketWrapper The socket wrapper
      * @return {@code true} if a trailer section was decoded or the stream was
-     *         found to have ended cleanly at a frame boundary
+     *         found to have ended cleanly at a frame boundary; {@code false}
+     *         if the method made no progress, or if the read was aborted
+     *         because the stream was reset or the request was abandoned
      * @throws IOException If an I/O error occurs
      * @throws Http3Exception If a protocol error occurs
      * @throws QpackException If a QPACK error occurs
@@ -4109,6 +4145,16 @@ class Http3Processor extends AbstractProcessor
      * @throws QpackException If QPACK error
      */
     private boolean readFrame(SocketWrapperBase<?> socketWrapper) throws IOException, Http3Exception, Http3StreamException, QpackException {
+        if (!headersReceived && isLateDuplicateRequestStream(socketWrapper)) {
+            // A readable edge for a request stream that already completed
+            // carries no new request. Drain the terminal stream state through
+            // the normal socket read path (which also returns the remaining
+            // connection-level flow-control credit) without parsing any frame:
+            // a complete trailing HEADERS frame must not become a second
+            // request head, and trailing malformed bytes must not escalate to
+            // a connection error.
+            return drainLateDuplicateRequestStream(socketWrapper);
+        }
         if (log.isDebugEnabled()) {
             log.debug("Stream [" + streamId + "] readFrame: reading frame header");
         }
@@ -5909,10 +5955,14 @@ class Http3Processor extends AbstractProcessor
         }
 
         // RFC 9110 Section 9.3.6: a 2xx response to CONNECT establishes a
-        // tunnel. The tunnel bytes are DATA frames (RFC 9114 Section 4.4),
-        // not an HTTP representation: Content-Length/Transfer-Encoding must
-        // not be sent, representation metadata is meaningless, and the bytes
-        // must not be content-coded.
+        // tunnel. The response is shaped accordingly: tunnel bytes would be
+        // DATA frames (RFC 9114 Section 4.4), not an HTTP representation, so
+        // Content-Length/Transfer-Encoding must not be sent, representation
+        // metadata is meaningless, and the bytes must not be content-coded.
+        // The connector does not yet keep the request stream open for tunnel
+        // DATA: the stream is concluded and the read side abandoned after the
+        // response (see the future-work note on
+        // Constants.ATTR_EXTENDED_CONNECT_PROTOCOL).
         boolean successfulConnect = statusCode >= 200 && statusCode <= 299 &&
                 isConnectRequest();
 
@@ -5945,10 +5995,11 @@ class Http3Processor extends AbstractProcessor
         }
 
         // Check to see if a response body is present. A 2xx response to
-        // CONNECT is always a tunnel (RFC 9110 Section 9.3.6), including the
-        // 2xx status codes that otherwise mean "no content": 204 and 205
-        // must not suppress the tunnel DATA frames. Only a non-CONNECT
-        // response with such a status takes the no-body branch below.
+        // CONNECT is shaped as a tunnel (RFC 9110
+        // Section 9.3.6), including the 2xx status codes that otherwise mean
+        // "no content": 204 and 205 must not suppress the response DATA
+        // frames the application writes. Only a non-CONNECT response with
+        // such a status takes the no-body branch below.
         if (successfulConnect ||
                 !(statusCode < 200 || statusCode == 204 || statusCode == 205 || statusCode == 304)) {
             if (successfulConnect) {
@@ -7435,6 +7486,11 @@ class Http3Processor extends AbstractProcessor
         headersReceived = false;
         headersDecodeStarted = false;
         requestStreamEof = false;
+        // The late-duplicate drain budget is per request: retaining it across
+        // pooled processor reuse would let one request exhaust it (with
+        // trailing data) and permanently skip the cadence-finalization read
+        // for every later request served by this processor.
+        lateDuplicateDrainedBytes = 0;
         // payloadEof/payloadBlocked describe the last copyFramePayload()
         // call, but service() also reads payloadEof before any copy in the
         // new request (when a frame header is only partially buffered and the
@@ -9514,4 +9570,75 @@ class Http3Processor extends AbstractProcessor
             }
         }
     }
+
+    /**
+     * Whether this dispatch is a late readable edge for a request stream that
+     * already completed. Kept small and separate from service() and readFrame()
+     * so the hot paths do not grow their compilation footprint.
+     *
+     * @param socketWrapper The stream's socket wrapper
+     *
+     * @return {@code true} if the transport marked the stream as a late
+     *         duplicate edge
+     */
+    private static boolean isLateDuplicateRequestStream(
+            SocketWrapperBase<?> socketWrapper) {
+        return socketWrapper != null &&
+                socketWrapper.getSocket() instanceof QuicStream quicStream &&
+                quicStream.isLateDuplicate();
+    }
+
+
+    /**
+     * Drains and discards the remaining request-stream bytes of a late
+     * duplicate through the normal socket read path, without parsing frames.
+     * This preserves the per-request read/finalization (including the
+     * poll-thread hop and the connection-level flow-control credit return)
+     * that the transport relies on for the steady-state engine cadence; see
+     * late-duplicate-drain-plan.md.
+     *
+     * @param socketWrapper The stream's socket wrapper
+     *
+     * @return always {@code false} (no frame was processed); sets
+     *         {@link #requestStreamEof} when the stream ended or the drain
+     *         bound was reached, so the caller closes the stream
+     *
+     * @throws IOException If the socket read fails
+     */
+    private boolean drainLateDuplicateRequestStream(
+            SocketWrapperBase<?> socketWrapper) throws IOException {
+        if (inputBufferHasData && inputBuffer.hasRemaining()) {
+            lateDuplicateDrainedBytes += inputBuffer.remaining();
+            inputBuffer.position(inputBuffer.limit());
+        }
+        while (lateDuplicateDrainedBytes < LATE_DUPLICATE_DRAIN_LIMIT) {
+            int n;
+            try {
+                n = refillInputBuffer(socketWrapper, inputBuffer, false);
+            } catch (IOException e) {
+                // A transport reset/failure while finalizing an already
+                // completed request must not reset or abandon it: close the
+                // duplicate instead of letting the generic error path run.
+                requestStreamEof = true;
+                return false;
+            }
+            if (n < 0) {
+                requestStreamEof = true;
+                return false;
+            }
+            if (n == 0) {
+                // Would-block: the processor parks (LONG) and the next
+                // readable edge resumes the drain within the same budget.
+                return false;
+            }
+            inputBufferHasData = true;
+            lateDuplicateDrainedBytes += inputBuffer.remaining();
+            inputBuffer.position(inputBuffer.limit());
+        }
+        // Bounded tail reached: close the stream; the wrapper close sends the
+        // transport READ shutdown and the remaining data is discarded.
+        requestStreamEof = true;
+        return false;
+    }
+
 }

@@ -678,6 +678,43 @@ public class TestQpackDecoder {
 
 
     @Test
+    public void testLaggedEncoderStreamBlocksAmbiguousInsertCount() throws Exception {
+        // MaxEntries = 96 / 32 = 3, so the full range is 6. A conformant
+        // encoder whose encoder stream lags (none of its inserts received
+        // yet) can reference a live entry of its own three-entry table and
+        // encode RIC = 4 as (4 mod 6) + 1 = 5. The reconstruction cannot
+        // distinguish RIC = 4 from 10, 16, ... until further inserts arrive,
+        // so the stream must block (RFC 9204 Section 2.2.1) instead of
+        // failing the connection (RFC 9204 Section 4.5.1.1 only requires an
+        // error for values a conformant encoder cannot produce).
+        QpackDecoder decoder = new QpackDecoder(96, 96);
+        ByteBuffer block = ByteBuffer.allocate(64);
+        putPrefix(block, 5, 0);         // Encoded RIC 5 -> smallest candidate 4
+        putIndexedDynamic(block, 0);    // absolute = Base - 0 - 1 = 3
+        block.flip();
+
+        try {
+            collect(decoder, block);
+            Assert.fail("Expected the ambiguous Required Insert Count to block");
+        } catch (QpackBlockedException e) {
+            Assert.assertEquals("The smallest candidate count must be reported",
+                    4, e.getRequiredInsertCount());
+            Assert.assertEquals("A blocked section must leave the buffer at "
+                    + "the block start", 0, block.position());
+        }
+
+        // Once the peer's inserts arrive, the same bytes decode against the
+        // live dynamic entry instead of killing the connection. The 96-byte
+        // table keeps absolute entries 2 and 3 after four 37-byte inserts.
+        insertSeries(decoder, 4);
+        List<String[]> emitted = collect(decoder, block);
+        Assert.assertEquals(1, emitted.size());
+        Assert.assertEquals("key", emitted.get(0)[0]);
+        Assert.assertEquals("v3", emitted.get(0)[1]);
+    }
+
+
+    @Test
     public void testPostBaseAtOrAboveRicRejected() throws Exception {
         QpackDecoder decoder = new QpackDecoder(Qpack.DEFAULT_TABLE_SIZE, Qpack.DEFAULT_TABLE_SIZE);
         insertSeries(decoder, 2);   // absolute 0..1
@@ -1244,7 +1281,7 @@ public class TestQpackDecoder {
         // QpackDecoder.HeaderEmitter declares Http3Exception in its public
         // method signature, so external implementors must be able to name and
         // catch the type, and callers need a public way to read the error
-        // code without the package-private Http3Error enum.
+        // code without the package-private Http3Error.getCode() accessor.
         Assert.assertTrue("Http3Exception must be public because it appears "
                 + "in the public HeaderEmitter signature",
                 Modifier.isPublic(Http3Exception.class.getModifiers()));

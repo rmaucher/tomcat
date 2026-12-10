@@ -75,6 +75,8 @@ final class QuicWakeup {
             ValueLayout.JAVA_SHORT.withName("events"),
             ValueLayout.JAVA_SHORT.withName("revents")).withName("pollfd");
     private static final long POLLFD_SIZE = POLLFD_LAYOUT.byteSize();
+    private static final long EVENTS_OFFSET =
+            POLLFD_LAYOUT.byteOffset(PathElement.groupElement("events"));
     private static final long REVENTS_OFFSET =
             POLLFD_LAYOUT.byteOffset(PathElement.groupElement("revents"));
 
@@ -96,7 +98,12 @@ final class QuicWakeup {
      * {@link #consumeWake()} overwrites it with the value the kernel returns
      * (the accumulated counter), so the value itself carries no meaning:
      * eventfd wakes on any non-zero write. Concurrent kicks are serialized
-     * by this object's monitor.
+     * by this object's monitor. {@link #consumeWake()} (poll thread) reads
+     * and writes this segment without the monitor while {@link #kick()} (any
+     * thread) reads it: a kick landing between consumeWake's read and its
+     * restore of 1 adds the observed (always positive) count instead of 1,
+     * which only inflates the kernel counter - the wake invariant is not
+     * affected.
      */
     private final MemorySegment counter;
 
@@ -110,6 +117,13 @@ final class QuicWakeup {
      */
     private volatile boolean closed;
 
+    /**
+     * Set once {@code close(2)} has actually released the eventfd. A failed
+     * close leaves this false so a later {@link #close()} can retry the
+     * descriptor release even though {@link #closed} already stopped kicks.
+     */
+    private boolean fdReleased;
+
 
     /**
      * Creates the wake primitive for the given UDP socket.
@@ -120,8 +134,17 @@ final class QuicWakeup {
      */
     QuicWakeup(int socketFd) throws IOException {
         this.arena = Arena.ofShared();
-        int fd = QuicheBindings.eventfd(0,
-                QuicheBindings.EFD_NONBLOCK | QuicheBindings.EFD_CLOEXEC);
+        int fd;
+        try {
+            fd = QuicheBindings.eventfd(0,
+                    QuicheBindings.EFD_NONBLOCK | QuicheBindings.EFD_CLOEXEC);
+        } catch (RuntimeException | Error e) {
+            // The shared arena was created before the first native call; a
+            // binding failure must release it or it leaks on every failed
+            // bind attempt.
+            arena.close();
+            throw e;
+        }
         if (fd < 0) {
             arena.close();
             throw new IOException(sm.getString("quicheEndpoint.wakeupCreateError"));
@@ -131,10 +154,10 @@ final class QuicWakeup {
             this.pollfds = arena.allocate(POLLFD_LAYOUT, 2);
             pollfds.set(ValueLayout.JAVA_INT, SLOT_SOCK * POLLFD_SIZE, socketFd);
             pollfds.set(ValueLayout.JAVA_SHORT,
-                    SLOT_SOCK * POLLFD_SIZE + 4, POLLIN);
+                    SLOT_SOCK * POLLFD_SIZE + EVENTS_OFFSET, POLLIN);
             pollfds.set(ValueLayout.JAVA_INT, SLOT_WAKE * POLLFD_SIZE, wakeFd);
             pollfds.set(ValueLayout.JAVA_SHORT,
-                    SLOT_WAKE * POLLFD_SIZE + 4, POLLIN);
+                    SLOT_WAKE * POLLFD_SIZE + EVENTS_OFFSET, POLLIN);
             this.counter = arena.allocate(ValueLayout.JAVA_LONG);
             counter.set(ValueLayout.JAVA_LONG, 0, 1L);
         } catch (RuntimeException | Error e) {
@@ -173,6 +196,11 @@ final class QuicWakeup {
      * close() releases - touching it after close makes the FFM layer throw on
      * the <em>caller</em> thread, e.g. an executor worker inside
      * {@code submitPollTask}.
+     * <p>
+     * The {@code write(2)} result is deliberately ignored: the mailbox has
+     * already queued the task before the kick, so a failed kick only delays it
+     * until the next bounded poll wait (in [0, WAIT_CAP_MS], see
+     * QuicheEndpoint.computeWait()) - it is not lost work.
      */
     void kick() {
         // Fast path: stay out of the monitor once the loop has stopped.
@@ -188,10 +216,10 @@ final class QuicWakeup {
             try {
                 QuicheBindings.write(wakeFd, counter, Long.BYTES);
             } catch (Throwable t) {
-                // Defensive: the fd should be open while the monitor is held,
-                // but a failed wake is meaningless anyway (the loop may have
-                // stopped by the time it would be observed); keep it out of
-                // the caller.
+                // Defensive: the fd should be open while the monitor is held.
+                // A lost kick only delays already-queued work to the next
+                // bounded poll wait (the mailbox is the source of truth), so
+                // do not propagate the failure to the caller.
                 ExceptionUtils.handleThrowable(t);
                 if (log.isDebugEnabled()) {
                     log.debug(sm.getString("quicheEndpoint.wakeupKickFailed"), t);
@@ -204,7 +232,9 @@ final class QuicWakeup {
     /**
      * Waits for the UDP socket to become readable, for a {@link #kick()}, or
      * for the timeout to expire. Retries transparently on {@code EINTR}
-     * (thread interrupt / signal) with the remaining time.
+     * (signal delivery; a Java thread interrupt does not interrupt
+     * {@code poll(2)} on Linux - use {@link #kick()} for that) with the
+     * remaining time.
      *
      * @param timeoutMs Maximum time to wait; {@code 0} returns immediately.
      *        A negative value requests a wait without a deadline (served by
@@ -220,15 +250,36 @@ final class QuicWakeup {
      *         {@code 0} means the wait timed out, a negative value means the
      *         wait failed (the caller should treat the iteration as
      *         no-progress and back off, so a persistent failure does not
-     *         spin the CPU).
+     *         spin the CPU). The only in-tree caller currently consumes just
+     *         the sign (negative means back off); the mask is kept so a future
+     *         caller can distinguish a wake kick from socket readiness.
      */
     int await(long timeoutMs) {
-        long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+        // A very large finite timeout must not overflow the nanosecond
+        // deadline: saturate instead, as the OpenSSL original does.
+        long deadline = 0;
+        if (timeoutMs >= 0) {
+            long timeoutNanos;
+            try {
+                timeoutNanos = Math.multiplyExact(timeoutMs, 1_000_000L);
+            } catch (ArithmeticException e) {
+                timeoutNanos = Long.MAX_VALUE;
+            }
+            try {
+                deadline = Math.addExact(System.nanoTime(), timeoutNanos);
+            } catch (ArithmeticException e) {
+                deadline = Long.MAX_VALUE;
+            }
+        }
         while (true) {
             long remainingMs = 0;
             boolean finite = timeoutMs >= 0;
             if (finite) {
-                remainingMs = (deadline - System.nanoTime() + 999_999) / 1_000_000;
+                if (deadline == Long.MAX_VALUE) {
+                    remainingMs = Integer.MAX_VALUE;
+                } else {
+                    remainingMs = (deadline - System.nanoTime() + 999_999) / 1_000_000;
+                }
                 if (remainingMs > Integer.MAX_VALUE) {
                     remainingMs = Integer.MAX_VALUE;
                 } else if (remainingMs < 0) {
@@ -260,24 +311,26 @@ final class QuicWakeup {
                 }
                 return -1;
             }
-            if (invalid(SLOT_WAKE) || invalid(SLOT_SOCK)) {
-                // POLLNVAL: a descriptor is not (or no longer) open, so it
-                // can never deliver a real event. Reporting it as ready
-                // would keep the loop spinning at full rate on a phantom
-                // wake; surface it as a wait failure so the caller backs
-                // off instead.
-                if (log.isDebugEnabled()) {
-                    log.debug(sm.getString("quicheEndpoint.wakeupPollFdInvalid",
-                            invalid(SLOT_WAKE) ? "wake" : "socket"));
-                }
-                return -1;
-            }
             int events = 0;
             if (ready(SLOT_WAKE)) {
                 events |= EVENT_WAKE;
             }
             if (ready(SLOT_SOCK)) {
                 events |= EVENT_SOCK;
+            }
+            if (events == 0 && (invalid(SLOT_WAKE) || invalid(SLOT_SOCK))) {
+                // POLLNVAL: a descriptor is not (or no longer) open, so it
+                // can never deliver a real event. Reporting it as ready
+                // would keep the loop spinning at full rate on a phantom
+                // wake; surface it as a wait failure so the caller backs
+                // off instead. Only do so when no other descriptor is ready:
+                // an invalid wake fd must not mask a socket that has a
+                // datagram queued (and vice versa).
+                if (log.isDebugEnabled()) {
+                    log.debug(sm.getString("quicheEndpoint.wakeupPollFdInvalid",
+                            invalid(SLOT_WAKE) ? "wake" : "socket"));
+                }
+                return -1;
             }
             return events;
         }
@@ -293,14 +346,24 @@ final class QuicWakeup {
     void consumeWake() {
         try {
             QuicheBindings.read(wakeFd, counter, Long.BYTES);
-        } finally {
-            // eventfd read() overwrites the counter buffer with the accumulated
-            // count. kick() writes that buffer as the next increment, so
-            // leaving the observed count in place makes batches of kicks
-            // multiply the kernel counter. Restore the constant one used by
-            // every kick.
-            counter.set(ValueLayout.JAVA_LONG, 0, 1L);
+        } catch (Throwable t) {
+            // Restore the counter before propagating, but never let a restore
+            // failure mask the read failure: the endpoint's fatal-binding
+            // classifier walks the cause chain for the AssertionError that
+            // QuicheBindings.read() wraps a broken downcall in.
+            try {
+                counter.set(ValueLayout.JAVA_LONG, 0, 1L);
+            } catch (Throwable restoreFailure) {
+                t.addSuppressed(restoreFailure);
+            }
+            ExceptionUtils.handleThrowable(t);
+            throw new AssertionError("should not reach here", t);
         }
+        // eventfd read() overwrites the counter buffer with the accumulated
+        // count. kick() writes that buffer as the next increment, so leaving
+        // the observed count in place makes batches of kicks multiply the
+        // kernel counter. Restore the constant one used by every kick.
+        counter.set(ValueLayout.JAVA_LONG, 0, 1L);
     }
 
 
@@ -312,13 +375,15 @@ final class QuicWakeup {
         // Serialize with kick(): holding the monitor across the flag set and
         // the fd close means no kick can be mid-write when the descriptor is
         // released (a kick waiting for the monitor re-checks the flag and
-        // returns). The arena close waits for any segment acquisition that
-        // predates the monitor; none can be in flight once it is held, so it
-        // does not block here.
-        closed = true;
-        try {
-            QuicheBindings.close(wakeFd);
-        } finally {
+        // returns). No segment acquisition is outstanding (the arena is
+        // created and fully allocated in the constructor and never acquired
+        // from), so closing the shared arena drops its reference count to zero
+        // and frees immediately rather than blocking here.
+        if (closed && fdReleased) {
+            return;
+        }
+        if (!closed) {
+            closed = true;
             try {
                 arena.close();
             } catch (Throwable t) {
@@ -326,6 +391,22 @@ final class QuicWakeup {
                 if (log.isDebugEnabled()) {
                     log.debug(sm.getString("quicheEndpoint.wakeupCloseError"), t);
                 }
+            }
+        }
+        if (!fdReleased) {
+            // Do not mark the descriptor released unless close(2) actually
+            // succeeded: a failed close would otherwise leak the eventfd for
+            // the lifetime of the JVM (the old code set closed before the
+            // close and made the method non-retryable).
+            try {
+                if (QuicheBindings.close(wakeFd) == 0) {
+                    fdReleased = true;
+                } else {
+                    log.warn(sm.getString("quicheEndpoint.wakeupCloseError"));
+                }
+            } catch (Throwable t) {
+                ExceptionUtils.handleThrowable(t);
+                log.warn(sm.getString("quicheEndpoint.wakeupCloseError"), t);
             }
         }
     }

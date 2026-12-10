@@ -376,6 +376,27 @@ public class TestQpackCoding {
 
 
     @Test
+    public void testHuffmanFailureRestoresBufferPosition() throws Exception {
+        // Three bytes of ones are an excess of EOS bits (RFC 7541 Appendix
+        // B): HPackHuffman consumes them while walking the tree and rejects
+        // the padding afterwards. The QPACK adapter must restore the caller's
+        // position so a failed decode leaves the buffer untouched.
+        ByteBuffer data = ByteBuffer.allocate(8);
+        data.put(new byte[] { (byte) 0xff, (byte) 0xff, (byte) 0xff, (byte) 0xff });
+        data.flip();
+        data.position(1);
+        int start = data.position();
+        try {
+            QpackHuffman.decode(data, 3, new StringBuilder());
+            Assert.fail("Expected the EOS padding to be rejected");
+        } catch (QpackException e) {
+            Assert.assertEquals("The buffer position must be restored when "
+                    + "Huffman decoding fails", start, data.position());
+        }
+    }
+
+
+    @Test
     public void testStringLiteralInvalidHuffman() throws Exception {
         // 0x00 is not a valid Huffman code sequence (no code starts with
         // the bit pattern 000000).

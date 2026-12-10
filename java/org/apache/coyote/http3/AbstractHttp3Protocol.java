@@ -17,7 +17,9 @@
 package org.apache.coyote.http3;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -84,6 +86,13 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
     private static final String ALPN_NAME = Constants.PROTOCOL_NAME;
 
     /**
+     * Cached immutable ALPN identifier array. The QUIC endpoint's ALPN gate
+     * reads this on every poll event and handshake, so it must not be
+     * reallocated per call; callers must not modify it.
+     */
+    private static final String[] ALPN_IDENTIFIERS = new String[] { ALPN_NAME };
+
+    /**
      * Hard upper bound on the configured QPACK dynamic table capacity.
      * The dynamic table is per connection and its ring array, entry objects
      * and retained name/value strings all scale with the configured
@@ -116,14 +125,15 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
             Long.MAX_VALUE / 1_000_000L;
 
     /**
-     * Largest idle timeout whose millisecond-to-microsecond conversion used
-     * by the ngtcp2 transport does not overflow {@link Long}. Larger values
-     * would wrap the transport parameter to a negative value.
+     * Largest idle timeout whose millisecond-to-nanosecond conversion used
+     * by the ngtcp2 transport does not overflow {@link Long} (ngtcp2's
+     * max_idle_timeout is nanosecond-resolution). Larger values would wrap
+     * the transport parameter to a negative value.
      */
     public static final long MAX_IDLE_TIMEOUT_MS =
             Long.MAX_VALUE / 1_000_000L;
 
-    private long qpackMaxTableCapacity = Qpack.DEFAULT_TABLE_SIZE;
+    private volatile long qpackMaxTableCapacity = Qpack.DEFAULT_TABLE_SIZE;
 
     /**
      * Maximum number of request streams that may block per connection
@@ -158,7 +168,7 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      * decode. Declared to peers via SETTINGS_MAX_FIELD_SECTION_SIZE
      * (RFC 9114 Section 4.2.2) and enforced on incoming field sections.
      */
-    private long maxFieldSectionSize = Constants.DEFAULT_MAX_FIELD_SECTION_SIZE;
+    private volatile long maxFieldSectionSize = Constants.DEFAULT_MAX_FIELD_SECTION_SIZE;
 
     /**
      * Maximum concurrent streams per connection.
@@ -519,6 +529,11 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
                     Long.valueOf(MAX_CONCURRENT_STREAMS)));
         }
         this.maxConcurrentStreams = maxConcurrentStreams;
+        // Transports that bake the limit into their native configuration
+        // (quiche) must rebuild it so new connections advertise the new
+        // value instead of keeping the previous generation's transport
+        // parameter.
+        getQuicEndpoint().protocolConfigurationChanged();
     }
 
 
@@ -596,20 +611,33 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      *
      * @param connectProtocols The supported values, or {@code null}/empty to
      *                         support none
+     *
+     * @throws IllegalArgumentException If a value is not a valid HTTP token
+     *         (RFC 9110 Section 5.6.2, required by RFC 9220 Section 3)
      */
     public void setConnectProtocols(String connectProtocols) {
         if (connectProtocols == null || connectProtocols.isBlank()) {
             this.connectProtocols = Set.of();
             return;
         }
-        Set<String> values = new HashSet<>();
+        Set<String> values = new LinkedHashSet<>();
         for (String value : connectProtocols.split(",")) {
             value = value.trim();
             if (!value.isEmpty()) {
+                // RFC 9220 Section 3 requires the :protocol value to be an
+                // HTTP token (RFC 9110 Section 5.6.2). Reject invalid values
+                // instead of silently storing a value that can never match a
+                // request, mirroring setAltService().
+                if (!HttpParser.isToken(value)) {
+                    throw new IllegalArgumentException(sm.getString(
+                            "http3Protocol.invalidConnectProtocol", value));
+                }
                 values.add(value);
             }
         }
-        this.connectProtocols = Set.copyOf(values);
+        // Preserve the configured order in getConnectProtocols(): Set.copyOf()
+        // gives an unspecified iteration order.
+        this.connectProtocols = Collections.unmodifiableSet(new LinkedHashSet<>(values));
     }
 
 
@@ -640,9 +668,10 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
 
 
     /**
-     * Returns whether the experimental, unregistered
-     * {@code H2_COMPATIBLE_IDENTITY} setting (identifier {@code 0x22}) is
-     * advertised to peers. Peers that do not recognise the setting ignore it.
+     * Returns whether the unregistered, non-interoperable local extension
+     * identifier {@code 0x22} (named {@code H2_COMPATIBLE_IDENTITY} here, but
+     * defined by no specification) is advertised to peers. Peers that do not
+     * recognise the identifier ignore it.
      *
      * @return {@code true} if the setting is advertised
      */
@@ -676,9 +705,9 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
 
 
     /**
-     * Sets whether the experimental, unregistered
-     * {@code H2_COMPATIBLE_IDENTITY} setting (identifier {@code 0x22}) is
-     * advertised to peers.
+     * Sets whether the unregistered, non-interoperable local extension
+     * identifier {@code 0x22} (named {@code H2_COMPATIBLE_IDENTITY} here, but
+     * defined by no specification) is advertised to peers.
      *
      * @param h2CompatibleIdentity {@code true} to advertise the setting
      */
@@ -702,7 +731,7 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      * Sets the QUIC connection idle timeout. Zero or a negative value leaves
      * the transport default in place. Values above
      * {@link #MAX_IDLE_TIMEOUT_MS} are rejected because the ngtcp2 transport
-     * multiplies the millisecond value by 1,000,000 to obtain microseconds;
+     * multiplies the millisecond value by 1,000,000 to obtain nanoseconds;
      * a larger value would overflow that conversion and produce an invalid
      * transport parameter.
      *
@@ -792,6 +821,11 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      */
     public void setRelaxedQueryChars(String relaxedQueryChars) {
         this.relaxedQueryChars = relaxedQueryChars;
+        // The parser rebuild is not atomic with concurrent relaxed-character
+        // changes: a request racing the update can briefly observe a parser
+        // built from one old and one new value. The race is benign and
+        // self-healing (the next update rebuilds both), and the HTTP/1.1
+        // counterpart has the same property.
         this.httpParser = new HttpParser(relaxedPathChars, relaxedQueryChars);
     }
 
@@ -1207,7 +1241,7 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      */
     @Override
     public String[] getAlpnIdentifiers() {
-        return new String[] { ALPN_NAME };
+        return ALPN_IDENTIFIERS;
     }
 
 

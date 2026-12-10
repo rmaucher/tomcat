@@ -41,14 +41,22 @@ import org.apache.tomcat.util.net.AbstractEndpoint;
  * everything the application protocol layer needs is defined by this class
  * and the QUIC interfaces of this package.
  *
- * @param <U> The type of the listener socket handle the transport uses to
- *            accept connections
+ * @param <U> Unused placeholder for the underlying-socket type parameter of
+ *            AbstractEndpoint. QUIC has no per-connection accept loop, so
+ *            every transport instantiates this as {@code Long} and leaves
+ *            {@code serverSocketAccept()}, {@code setSocketOptions(U)},
+ *            {@code destroySocket(U)} and {@code doCloseServerSocket()} as
+ *            throwing/no-op stubs.
  */
 public abstract class QuicEndpoint<U> extends AbstractEndpoint<QuicStream, U> {
 
     /**
      * The view the application protocol exposes to this endpoint. Configured
-     * by the protocol during initialization, before the endpoint is started.
+     * by the protocol during initialization; the implementations support a
+     * late configuration, either by rebuilding their native configuration
+     * from {@link #protocolConfigurationChanged()} (quiche) or by re-reading
+     * the protocol on every handshake/accept (OpenSSL, ngtcp2), so it is not
+     * required before the endpoint is started.
      */
     private volatile QuicProtocol quicProtocol;
 
@@ -86,10 +94,17 @@ public abstract class QuicEndpoint<U> extends AbstractEndpoint<QuicStream, U> {
     /**
      * Called by the application protocol when a transport parameter exposed
      * by {@link QuicProtocol} changes at runtime. Transports that bake such
-     * parameters into a native per-connection configuration can rebuild it
-     * here (new connections use the new generation; existing connections keep
-     * the configuration they were created with). Implementations that apply
+     * parameters into a native configuration generation (per connection, or a
+     * shared per-endpoint config as quiche does) can rebuild it here (new
+     * connections use the new generation; existing connections keep the
+     * configuration they were created with). Implementations that apply
      * parameters dynamically may keep the default no-op.
+     * <p>
+     * Implementations that rebuild native state must be safe to call from a
+     * management thread concurrently with connection accepts and with
+     * {@code bind()}/{@code unbind()}; they must not free or replace a native
+     * object the poll thread may be using. The call may also arrive before
+     * the endpoint is bound.
      */
     public void protocolConfigurationChanged() {
         // NO-OP by default
@@ -97,14 +112,19 @@ public abstract class QuicEndpoint<U> extends AbstractEndpoint<QuicStream, U> {
 
 
     /**
-     * Converts an IPv4-mapped IPv6 address ({@code ::ffff/96}, RFC 9000
-     * Section 2.2 / RFC 4291 Section 2.5.5.2) to the plain IPv4 address it
-     * carries. A dual-stack wildcard bind delivers IPv4 datagrams with
-     * v4-mapped sockaddrs; the java.net transports report the IPv4 form of
-     * such peers, so the display paths (getRemoteAddr()/getLocalAddr(),
-     * access logs, valves) unmap through this helper. Native sockaddr
-     * consumers must keep the original value: the family has to match the
-     * bound socket for sendmsg/recvmsg purposes.
+     * Converts an IPv4-mapped IPv6 address ({@code ::ffff/96}, RFC 4291
+     * Section 2.5.5.2) to the plain IPv4 address it
+     * carries. The native QUIC transports deliver IPv4 datagrams on a
+     * dual-stack socket with v4-mapped sockaddr values; java.net-backed display
+     * paths (getRemoteAddr()/getLocalAddr(), access logs, valves) expect the
+     * dotted-IPv4 form java.net itself would report, so they convert the
+     * native value through this helper. This is a defensive display-path
+     * normaliser retained for callers that may hand it an {@link Inet6Address}
+     * directly: {@link InetAddress#getByAddress(byte[])} already unmaps
+     * v4-mapped addresses, so the common production path never reaches the
+     * conversion. Native sockaddr consumers must keep
+     * the original value: the family has to match the bound socket for
+     * sendmsg/recvmsg purposes.
      *
      * @param a The address to unmap, may be {@code null}
      *

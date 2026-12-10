@@ -17,6 +17,7 @@
 package org.apache.coyote.http3;
 
 import java.io.Serial;
+import java.util.Objects;
 
 
 /**
@@ -46,7 +47,7 @@ public class Http3Exception extends Exception {
      */
     public Http3Exception(String msg, Http3Error error) {
         super(msg);
-        this.error = error;
+        this.error = Objects.requireNonNull(error, "error");
     }
 
 
@@ -60,7 +61,7 @@ public class Http3Exception extends Exception {
      */
     public Http3Exception(String msg, Http3Error error, Throwable cause) {
         super(msg, cause);
-        this.error = error;
+        this.error = Objects.requireNonNull(error, "error");
     }
 
 

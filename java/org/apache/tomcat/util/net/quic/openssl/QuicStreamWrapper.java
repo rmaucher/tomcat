@@ -33,8 +33,9 @@ import org.apache.tomcat.util.res.StringManager;
  * Wraps a QUIC stream (an {@code SSL *} representing a bidirectional or
  * unidirectional stream on a QUIC connection).
  * <p>
- * Each stream is associated with a parent {@link QuicConnectionWrapper}.
- * Normally it also has its own {@link QuicPollItem} for event-driven I/O;
+ * Each stream is associated with a parent {@link QuicConnectionWrapper}
+ * (except for defensive wrappers constructed without one); normally it also
+ * has its own {@link QuicPollItem} for event-driven I/O;
  * a stream that is rejected before registration (for example at the
  * concurrent-stream limit) has no poll item and is freed without being polled.
  */
@@ -89,7 +90,10 @@ public class QuicStreamWrapper implements QuicStream {
     private final int readBufferCapacity;
 
     /**
-     * Write buffer for pending data to send on the stream.
+     * Write buffer for pending data to send on the stream. Not volatile: it is
+     * written and read on the poll thread (and by an executor worker only after
+     * the poll-thread publication happens-before via the executor); see the
+     * QuicStream.getWriteBuffer() contract.
      */
     private ByteBuffer writeBuffer;
 
@@ -108,8 +112,9 @@ public class QuicStreamWrapper implements QuicStream {
     private volatile ReadState readState;
 
     /**
-     * Whether this stream is currently being processed by an executor thread.
-     * Used to prevent concurrent R/W dispatches in the same poll iteration.
+     * Stream ownership claim: set for the duration of a dispatch, a teardown
+     * free, or a native-release attempt; all native frees and dispatches
+     * claim it atomically to serialize against each other.
      */
     private final AtomicBoolean processing = new AtomicBoolean(false);
 
@@ -179,17 +184,6 @@ public class QuicStreamWrapper implements QuicStream {
     }
 
     /**
-     * Checks whether this stream is currently being processed by an executor
-     * thread.
-     *
-     * @return {@code true} if a worker is running the HTTP handler for this
-     *         stream
-     */
-    public boolean isProcessing() {
-        return processing.get();
-    }
-
-    /**
      * Whether this stream has been concluded (FIN sent).
      */
     private volatile boolean concluded;
@@ -214,22 +208,22 @@ public class QuicStreamWrapper implements QuicStream {
      */
     private volatile boolean deregistered;
 
-   /**
-    * Whether this is the primary server-initiated unidirectional stream
-    * (protocol index 0; for HTTP/3 the server control stream). The endpoint
-    * writes its protocol data (SETTINGS, stream retirement notifications)
-    * on this stream.
-    */
+    /**
+     * Whether this is the primary server-initiated unidirectional stream
+     * (protocol index 0; for HTTP/3 the server control stream). The endpoint
+     * writes its protocol data (SETTINGS, stream retirement notifications)
+     * on this stream.
+     */
     private volatile boolean primaryUniStream;
 
-   /**
-    * The protocol-assigned index of a server-initiated unidirectional stream
-    * (for HTTP/3: 0 control, 1 QPACK encoder, 2 QPACK decoder), or -1 for
-    * every other stream. Unlike the QUIC stream ID, this index is assigned by
-    * {@code QuicConnectionManager.nextServerUniStream()} and must be used for
-    * protocol notifications because the two are not guaranteed to be in
-    * the same order.
-    */
+    /**
+     * The protocol-assigned index of a server-initiated unidirectional stream
+     * (for HTTP/3: 0 control, 1 QPACK encoder, 2 QPACK decoder), or -1 for
+     * every other stream. Unlike the QUIC stream ID, this index is assigned by
+     * {@code QuicConnectionManager.nextServerUniStream()} and must be used for
+     * protocol notifications because the two are not guaranteed to be in
+     * the same order.
+     */
     private volatile int serverUniIndex = -1;
 
 
@@ -430,8 +424,15 @@ public class QuicStreamWrapper implements QuicStream {
     public void shrinkReadBuffer(int capacity) {
         ByteBuffer current = readBuffer;
         if (current == null || capacity <= 0 ||
-                capacity >= current.capacity() || current.position() != 0) {
+                capacity >= current.capacity()) {
             return;
+        }
+        if (current.position() != 0) {
+            // A caller that hands over a non-empty buffer would silently lose
+            // the unconsumed bytes; fail instead of discarding them.
+            throw new IllegalStateException(
+                    "shrinkReadBuffer requires an empty buffer, position=" +
+                            current.position());
         }
         readBuffer = ByteBuffer.allocate(capacity);
     }
@@ -686,12 +687,17 @@ public class QuicStreamWrapper implements QuicStream {
      *
      * @return {@code true} if this call acquired the processing claim and the
      *         stream is freed on return (by this call or by an earlier free
-     *         path); {@code false} if an executor worker still owns the
-     *         stream. The owning connection may still carry a sticky
-     *         stream-free failure from a different stream; callers retain the
-     *         connection based on that flag, not on this return value. A free
-     *         failure raised by this call is thrown, not reported as
-     *         {@code false}.
+     *         path); {@code false} if the processing claim is held, either by
+     *         an executor worker or transiently by another teardown path (a
+     *         concurrent {@code freeSslIfIdle()} call, or the mailbox drain's
+     *         CAS). In the concurrent-teardown case the stream may in fact
+     *         already be freed by the other caller, so a caller must treat
+     *         {@code false} conservatively (retain or defer) rather than as a
+     *         guarantee that a worker will complete this free. The owning
+     *         connection may still carry a sticky stream-free failure from a
+     *         different stream; callers retain the connection based on that
+     *         flag, not on this return value. A free failure raised by this
+     *         call is thrown, not reported as {@code false}.
      */
     public boolean freeSslIfIdle() {
         if (!compareAndSetProcessing(false, true)) {

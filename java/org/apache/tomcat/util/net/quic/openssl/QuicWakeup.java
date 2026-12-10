@@ -18,6 +18,9 @@ package org.apache.tomcat.util.net.quic.openssl;
 
 import java.io.IOException;
 
+import org.apache.juli.logging.Log;
+import org.apache.juli.logging.LogFactory;
+import org.apache.tomcat.util.ExceptionUtils;
 import org.apache.tomcat.util.res.StringManager;
 
 
@@ -33,10 +36,12 @@ import org.apache.tomcat.util.res.StringManager;
  * <p>
  * {@link #kick()} may be called from any thread. {@link #await(long)},
  * {@link #consumeWake()} and {@link #close()} are called only from the poll
- * thread (close also from the stop path after the poll loop has stopped).
+ * thread (close also from the stop path, unbind, or a failed bind, after the
+ * poll loop has stopped).
  */
 final class QuicWakeup {
 
+    private static final Log log = LogFactory.getLog(QuicWakeup.class);
     private static final StringManager sm =
             StringManager.getManager(QuicOpenSSLEndpoint.class);
 
@@ -47,13 +52,26 @@ final class QuicWakeup {
 
     private final QuicPlatformSupport.Wakeup delegate;
 
+    /**
+     * Set before the delegate is released so a late {@link #await(long)} or
+     * {@link #consumeWake()} cannot touch a descriptor the kernel may already
+     * have reused.
+     */
+    private volatile boolean closed;
+
 
     /**
      * Creates the wake primitive for the given UDP socket.
      *
      * @param socket The endpoint's UDP socket handle
      *
-     * @throws IOException If the platform wake object cannot be created
+     * @throws IOException If the platform wake object cannot be created;
+     *         platform-internal unchecked failures (for example a missing libc
+     *         symbol) propagate unwrapped. The missing-symbol case is
+     *         unreachable in production because construction runs behind the
+     *         QUIC platform availability gate; allocation failure and a custom
+     *         {@code platformClass} can still throw unchecked. A failed bind
+     *         is released by {@code AbstractEndpoint.bindWithCleanup()}.
      */
     QuicWakeup(QuicPlatformSupport.SocketHandle socket) throws IOException {
         try {
@@ -70,7 +88,22 @@ final class QuicWakeup {
      * implementation makes the closed check and the kick atomic against close.
      */
     void kick() {
-        delegate.kick();
+        if (closed) {
+            // The mailbox tolerates a lost kick; do not touch the released
+            // wake primitive.
+            return;
+        }
+        try {
+            delegate.kick();
+        } catch (Throwable t) {
+            // A lost kick only delays queued work until the next timed wait,
+            // which the mailbox design already tolerates; keep it out of the
+            // caller (matches the ngtcp2 and quiche twins).
+            ExceptionUtils.handleThrowable(t);
+            if (log.isDebugEnabled()) {
+                log.debug(sm.getString("quicEndpoint.wakeupKickFailed"), t);
+            }
+        }
     }
 
 
@@ -83,9 +116,21 @@ final class QuicWakeup {
      *
      * @return A bitmask of {@link #EVENT_WAKE} and {@link #EVENT_SOCK};
      *         {@code 0} means the wait timed out, a negative value means the
-     *         wait failed
+     *         wait failed. The OpenSSL transport deliberately reports
+     *         POLLERR/POLLHUP/POLLNVAL as a failure only when nothing readable
+     *         was reported (the endpoint treats the negative result as a
+     *         backoff); the ngtcp2 twin reports POLLNVAL as a wait failure
+     *         unconditionally, while the quiche twin applies the same
+     *         nothing-readable-only rule as this transport. The behaviour now
+     *         lives in {@code QuicLinuxPlatformSupport.LinuxWakeup.await()};
+     *         this class no longer contains any poll-event logic.
      */
     int await(long timeoutMs) {
+        if (closed) {
+            // The wake primitive has been released; report a wait failure
+            // instead of touching a descriptor the kernel may have reused.
+            return -1;
+        }
         return delegate.await(timeoutMs);
     }
 
@@ -97,6 +142,9 @@ final class QuicWakeup {
      * {@link #await(long)} returns immediately.
      */
     void consumeWake() {
+        if (closed) {
+            return;
+        }
         delegate.consume();
     }
 
@@ -106,6 +154,10 @@ final class QuicWakeup {
      * called only once the poll loop has stopped.
      */
     void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
         delegate.close();
     }
 }

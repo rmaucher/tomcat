@@ -35,9 +35,11 @@ final class Http3Settings {
 
     /**
      * SETTINGS identifiers reserved by RFC 9114 Table 3 (0x00 and the
-     * HTTP/2 identifiers with no HTTP/3 counterpart). Per RFC 9114
-     * Section 7.2.4.1 their receipt MUST be treated as a connection
-     * error of type H3_SETTINGS_ERROR.
+     * HTTP/2-derived identifiers with no HTTP/3 counterpart). Section
+     * 7.2.4.1 makes receipt of the HTTP/2-derived identifiers (0x02-0x05) a
+     * connection error of type H3_SETTINGS_ERROR; identifier 0x00 is
+     * reserved by the table without an explicit receipt rule, and this
+     * implementation rejects it conservatively with the same error.
      */
     private static final long[] RESERVED_SETTING_IDENTIFIERS = {0x00L, 0x02L, 0x03L, 0x04L, 0x05L};
 
@@ -113,10 +115,10 @@ final class Http3Settings {
         // field section limit in Http3Processor). RFC 9204 Section 5
         // defaults the QPACK settings to 0 and this implementation's QPACK
         // encoder never inserts into the dynamic table, so the peer's
-        // QPACK_MAX_TABLE_CAPACITY and QPACK_BLOCKED_STREAMS values - and
-        // the peer's ENABLE_CONNECT_PROTOCOL and H2_COMPATIBLE_IDENTITY
-        // flags, which only ever constrain a client's requests, not this
-        // server's - are deliberately not retained.
+        // QPACK_MAX_TABLE_CAPACITY and QPACK_BLOCKED_STREAMS values, the
+        // peer's ENABLE_CONNECT_PROTOCOL, and the unregistered 0x22
+        // identifier (which has no defined semantics anywhere), are
+        // deliberately not retained.
         Long maxFieldSection = settings.remove(Constants.H3_SETTINGS_MAX_FIELD_SECTION_SIZE);
         // -1 distinguishes "setting absent" (RFC 9114 Section 7.2.4.1 default
         // of unlimited) from an explicit value of 0 (a zero-byte limit).
@@ -127,7 +129,8 @@ final class Http3Settings {
 
     /*
      * Returns whether the identifier was defined in HTTP/2 but has no
-     * corresponding HTTP/3 setting (RFC 9114 Section 7.2.4.1, Table 3).
+     * corresponding HTTP/3 setting (RFC 9114 Section 7.2.4.1; the reserved
+     * identifiers are registered in Table 3, Section 11.2.2).
      * Genuinely unknown identifiers are not reserved and MUST be ignored
      * (RFC 9114 Section 7.2.4).
      */
@@ -173,8 +176,9 @@ final class Http3Settings {
      * <li>QPACK_BLOCKED_STREAMS (0x07, RFC 9204 Section 5)</li>
      * <li>MAX_FIELD_SECTION_SIZE (0x06, RFC 9114 Section 7.2.4.1)</li>
      * <li>ENABLE_CONNECT_PROTOCOL (0x08, RFC 9220 Section 5)</li>
-     * <li>H2_COMPATIBLE_IDENTITY (0x22, unregistered experimental
-     * setting)</li>
+     * <li>0x22, an unregistered, non-interoperable local extension identifier
+     * (named H2_COMPATIBLE_IDENTITY here; no specification defines it or its
+     * semantics)</li>
      * <li>reserved experimental identifier (0x21, RFC 9114 Section 7.2.4.1;
      * always sent)</li>
      * </ul>
@@ -190,9 +194,9 @@ final class Http3Settings {
      *        actually enforces (RFC 9114 Section 4.2.2 uses the absence of
      *        the setting to mean unlimited)
      * @param enableConnectProtocol Whether to enable extended CONNECT (RFC 9220)
-     * @param h2CompatibleIdentity Whether to advertise the experimental
-     *        0x22 H2_COMPATIBLE_IDENTITY setting (unregistered; peers MUST
-     *        ignore unknown settings)
+     * @param h2CompatibleIdentity Whether to advertise the unregistered
+     *        local extension identifier 0x22 (no specification defines it or
+     *        its semantics; peers MUST ignore unknown setting identifiers)
      */
     public static void encode(ByteBuffer buffer, long qpackMaxTableCapacity,
             int qpackBlockedStreams, long maxFieldSectionSize,
@@ -202,8 +206,9 @@ final class Http3Settings {
         // Clamp the configured capacity with the shared bound the decoder
         // construction also applies (Constants.clampToNonNegativeInt): a
         // negative value would otherwise be written as its two's-complement
-        // byte, which a conformant peer reads as the start of an 8-byte
-        // varint, swallowing the following SETTINGS bytes.
+        // byte, which for -64..-1 a conformant peer reads as the start of an
+        // 8-byte varint (swallowing the following SETTINGS bytes) and for
+        // other negatives as a silently different value.
         Qpack.encodeQuicInteger(buffer,
                 Constants.clampToNonNegativeInt(qpackMaxTableCapacity));
         // QPACK_BLOCKED_STREAMS (0x07, RFC 9204 Section 5) is sent only when

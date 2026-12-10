@@ -40,18 +40,20 @@ import org.apache.tomcat.util.res.StringManager;
  * <li>An {@code SSL_POLL_ITEM} struct in a contiguous native array passed
  *     to {@code SSL_poll()}</li>
  * </ul>
- * Each member occupies a slot (index) in the array while it is in the set.
- * Active members always occupy slots {@code 0} to {@code count - 1}. On
- * removal, the member at the last used slot is swapped into the vacated
- * slot, so remove is O(1) and {@code SSL_poll()} always receives a
- * contiguous array of the active members. Add is amortized O(1): capacity
- * doubles on growth and halves when the set falls to a quarter of its
- * capacity, with the native array and slots array reallocated together.
+ * Each member records a membership slot while it is in the set. The poll
+ * loop materialises the current ready subset into the native array via
+ * {@link #writePollItems()}, rewriting every selected slot's struct (including
+ * revents) on each pass; {@code SSL_poll()} therefore never sees the full
+ * membership array, only the subset. Removal is O(1) (swap-remove of the
+ * membership slot). Add is amortized O(1): capacity doubles on growth and
+ * halves when the set falls to a quarter of its capacity, with the native
+ * array, slots array and poll-subset array reallocated together (the subset is
+ * sized {@code max(newCapacity, pollCount)} so a shrink during event dispatch
+ * cannot lose subset entries).
  * <p>
  * The native array is kept on a dedicated {@link Arena} per generation:
- * when the set outgrows the current capacity a larger array is allocated on
- * a fresh arena and the previous arena is closed, so no superseded array is
- * retained. An item owns no native struct of its own: the poll loop's compact
+ * when the set is resized (growth or shrink) the array is allocated on a fresh
+ * arena and the previous arena is closed, so no superseded array is retained. An item owns no native struct of its own: the poll loop's compact
  * subset is materialised into this array by {@link #writePollItems()} at the
  * start of every poll pass.
  * <p>
@@ -64,9 +66,11 @@ import org.apache.tomcat.util.res.StringManager;
  * All mutation of this class (add, remove, clear and the want_events
  * updates made through the items) happens on the QUIC poll thread:
  * {@code bind()} adds the listener item before the poll thread starts,
- * worker threads hop poll-set mutations to the poll thread, and
- * {@code stopInternal()} clears and closes the set only after the poll
- * thread has stopped. No internal locking is performed.
+ * worker threads hop poll-set mutations to the poll thread, and the set is
+ * cleared by {@code stopInternal()} and closed by {@code unbind()} only after
+ * the poll thread has stopped. The mutation entry points perform no locking
+ * of their own; the lookup map is a ConcurrentHashMap purely as a defensive
+ * measure - all access is poll-thread-confined as stated above.
  */
 public class QuicPollSet {
 
@@ -78,6 +82,15 @@ public class QuicPollSet {
     private static final long STRIDE = QuicPoll.stride();
     private static final QuicPlatformSupport.Abi ABI =
             QuicPlatformSupport.get().abi();
+
+    /**
+     * Debug-only confinement check applied to the mutating entry points
+     * ({@link #add(QuicPollItem)}, {@link #remove(long)} and
+     * {@link #clear()}). The endpoint supplies its assertNativeAccess()
+     * checker; the no-arg constructor installs a no-op so the class stays
+     * usable stand-alone.
+     */
+    private final Consumer<String> confinementCheck;
 
     /**
      * Arena holding the current native poll array. Replaced (and the
@@ -168,6 +181,23 @@ public class QuicPollSet {
      * Creates a new poll set.
      */
     public QuicPollSet() {
+        this(operation -> {
+            // No confinement enforcement for stand-alone/test use.
+        });
+    }
+
+
+    /**
+     * Creates the poll set with a confinement check applied to every mutating
+     * entry point under {@code -ea}. The endpoint supplies its
+     * {@code assertNativeAccess()} checker.
+     *
+     * @param confinementCheck The confinement check, called with the
+     *                         operation name
+     */
+    public QuicPollSet(Consumer<String> confinementCheck) {
+        this.confinementCheck = java.util.Objects.requireNonNull(
+                confinementCheck, "confinementCheck");
         this.capacity = INITIAL_CAPACITY;
         this.count = 0;
         Arena arrayArenaLocal = Arena.ofShared();
@@ -197,7 +227,8 @@ public class QuicPollSet {
 
     /**
      * Sets the callback invoked with a stale item when it is evicted by a
-     * duplicate-address add. Called only on the poll thread.
+     * duplicate-address add. The callback is invoked only on the poll thread;
+     * this setter is called once during bind(), before the poll thread starts.
      *
      * @param evictedItemListener The callback, or {@code null}
      */
@@ -206,6 +237,14 @@ public class QuicPollSet {
     }
 
 
+    /**
+     * Sets the test used to decide whether a duplicate-address add should
+     * keep an existing live item instead of evicting it. The test is invoked
+     * only on the poll thread; this setter is called once during bind(),
+     * before the poll thread starts.
+     *
+     * @param liveItemTest The test, or {@code null}
+     */
     void setLiveItemTest(Predicate<QuicPollItem> liveItemTest) {
         this.liveItemTest = liveItemTest;
     }
@@ -214,8 +253,9 @@ public class QuicPollSet {
     /**
      * Returns a stable, non-native-address identifier for a poll item for
      * diagnostics. Connection items use the opaque connection identifier,
-     * stream items use the stream ID, and other items fall back to a Java
-     * object identity value.
+     * stream items use the stream ID, a null application data value means the
+     * listener ("listener"), and any other item falls back to the identity
+     * hash of its SSL segment.
      *
      * @param item The poll item
      *
@@ -276,6 +316,7 @@ public class QuicPollSet {
      *         disposed or another item already owns its SSL address
      */
     public boolean add(QuicPollItem item) {
+        confinementCheck.accept("QuicPollSet.add");
         if (item == null || item.isDisposed()) {
             return false;
         }
@@ -369,6 +410,7 @@ public class QuicPollSet {
      * @return The removed item, or {@code null} if not found
      */
     public QuicPollItem remove(long sslAddr) {
+        confinementCheck.accept("QuicPollSet.remove");
         QuicPollItem removed = items.remove(sslAddr);
         if (removed == null) {
             return null;
@@ -457,8 +499,11 @@ public class QuicPollSet {
                     "Poll item is not a member of this set");
         }
         if (pollCount == pollItems.length) {
-            // The set can grow during an iteration; preserve the subset that
-            // was already selected.
+            // Defensive capacity guard: within one pass addPollItem() only
+            // appends to the subset (membership add()/remove() run in event
+            // handlers, after writePollItems()), so this fires when every
+            // member is selected (the full-member compatibility path).
+            // Preserve the subset that was already selected.
             QuicPollItem[] newPollItems =
                     new QuicPollItem[Math.max(pollItems.length * 2, pollCount + 1)];
             System.arraycopy(pollItems, 0, newPollItems, 0, pollCount);
@@ -590,6 +635,7 @@ public class QuicPollSet {
      * lookup map.
      */
     public void clear() {
+        confinementCheck.accept("QuicPollSet.clear");
         for (int i = 0; i < pollCount; i++) {
             pollItems[i].setPollActive(false);
             // Release the references so a stopped endpoint does not retain

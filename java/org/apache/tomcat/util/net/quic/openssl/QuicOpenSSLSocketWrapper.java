@@ -54,9 +54,12 @@ import org.apache.tomcat.util.res.StringManager;
  * behaviour expected by {@code AbstractProtocol} and the generic QUIC view
  * declared by {@link QuicSocketWrapper}, which this class extends.
  * <p>
- * Each QUIC stream is wrapped in an instance of this class and passed to the
- * Coyote processor via {@code AbstractEndpoint.processSocket()}. The wrapper
- * delegates I/O operations to the underlying OpenSSL QUIC SSL* object.
+ * Each bidirectional (request) QUIC stream is wrapped in an instance of this
+ * class and passed to the Coyote processor via
+ * {@code AbstractEndpoint.processSocket()}; server-initiated unidirectional
+ * streams are driven directly by the endpoint without a
+ * {@code SocketWrapperBase} wrapper. The wrapper delegates I/O operations to
+ * the underlying OpenSSL QUIC SSL* object.
  */
 public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
         implements WriteBuffer.Sink {
@@ -70,9 +73,13 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
     private final QuicOpenSSLEndpoint endpoint;
 
     /**
-     * SSL session support for this stream.
+     * Lazily created SSL support. Not synchronized: the dispatch machinery
+     * serialises getSslSupport() calls per stream today (so the benign race
+     * only ever creates one instance), but the field is volatile so a
+     * reference published by one thread is visible to another if that
+     * serialisation ever weakens.
      */
-    private QuicSSLSupport sslSupport;
+    private volatile QuicSSLSupport sslSupport;
 
     /**
      * Serializes every operation that touches the shared write staging buffer
@@ -205,8 +212,9 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
      * for streams whose connection is going away. Callers translate a
      * {@code null} result into their own contract: read paths throw
      * {@code EOFException}, write paths throw {@code IOException}, and
-     * best-effort paths ({@code concludeStream}, {@code resetStream},
-     * {@code processSendfile}) return silently.
+     * best-effort paths ({@code concludeStream}, {@code resetStream})
+     * return silently. A transport-level stream that has been freed or
+     * deregistered is reported as no live stream.
      *
      * @return the live stream, or {@code null} if its {@code SSL*} must not be
      *         touched
@@ -415,7 +423,7 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
                 // the just-pumped datagrams can be consumed on the retry.
                 return pauseBriefly(deadlineNanos);
             }
-            return awaitWakeRemaining(readWaiter(), readWakeups(), seq, deadlineNanos);
+            return awaitWakeRemaining(readWakeups(), seq, deadlineNanos);
         } finally {
             readWaiter().compareAndSet(self, null);
         }
@@ -493,7 +501,7 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
                 // retry.
                 return pauseBriefly(deadlineNanos);
             }
-            return awaitWakeRemaining(writeWaiter(), writeWakeups(), seq, deadlineNanos);
+            return awaitWakeRemaining(writeWakeups(), seq, deadlineNanos);
         } finally {
             writeWaiter().compareAndSet(self, null);
         }
@@ -550,8 +558,8 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
             // EOF immediately whether or not a pre-read buffer still holds
             // bytes. Report ready in both cases without issuing a native read:
             // for a FINISHED stream that read can only return zero and costs a
-            // poll-thread hop. This probe runs on the per-response fast-FIN
-            // path.
+            // poll-thread hop. This probe is consumed by the async-reader
+            // readiness check.
             QuicStream stream = getQuicStream();
             if (stream instanceof QuicStreamWrapper quicStream &&
                     quicStream.getReadState() == QuicStream.ReadState.FINISHED) {
@@ -572,9 +580,31 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
 
     @Override
     public boolean hasBufferedReadData() {
-        // Serialize with the poll-thread prefetch, application reads and
-        // doClose(), which clears the handler under this lock.
-        readLock.lock();
+        // Must not block: the probe may be called from the poll thread (or a
+        // worker) while another thread holds readLock and may itself be waiting
+        // for a poll-thread hop; blocking here would deadlock the endpoint.
+        // When the lock is busy, answer from the data observable without it:
+        // the wrapper's read buffer and the stream's staged pre-read buffer
+        // (a racy hint; the caller re-probes after the next read edge).
+        if (!readLock.tryLock()) {
+            SocketBufferHandler handler = socketBufferHandler;
+            if (handler != null && !handler.isReadBufferEmpty()) {
+                return true;
+            }
+            // The stream's staged pre-read buffer holds bytes the next read
+            // from this wrapper will serve, so the base-class contract requires
+            // it to be included in the probe. Omitting it could answer false
+            // while trailing request bytes are still staged, letting the
+            // clean-FIN probe conclude the request stream early. peekReadBuffer()
+            // reads a volatile field, so the answer stays non-blocking and
+            // racy like the handler peek above.
+            QuicStreamWrapper stream = getSocket();
+            if (stream != null && !stream.isFreed() && !stream.isDeregistered()) {
+                ByteBuffer staged = stream.peekReadBuffer();
+                return staged != null && staged.position() > 0;
+            }
+            return false;
+        }
         try {
             SocketBufferHandler handler = socketBufferHandler;
             if (handler == null) {
@@ -793,9 +823,11 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
 
 
     private int fillStreamReadBuffer(QuicStreamWrapper stream) throws IOException {
-        if (stream.isFreed() || stream.isDeregistered()) {
-            throw new EOFException(sm.getString("socketWrapper.quicStreamClosed"));
-        }
+        // Re-fetch and re-check the stream SSL on the poll thread, exactly
+        // like the write and fail hops: the stream may have been torn down, or
+        // its connection's SSL free may have failed, between the caller's
+        // liveStream() check and this hop.
+        MemorySegment ssl = requireLiveSsl(stream);
         ByteBuffer readBuf = stream.getReadBuffer();
         if (readBuf == null) {
             throw new EOFException(sm.getString("socketWrapper.quicStreamClosed"));
@@ -809,8 +841,7 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
         // read state (including FINISHED for SSL_ERROR_ZERO_RETURN), throws
         // IOException for hard native read failures and returns 0 only for a
         // retryable would-block or a terminal stream state.
-        int read = QuicOpenSSLEndpoint.drainStreamInto(stream, stream.getSsl(),
-                readBuf);
+        int read = QuicOpenSSLEndpoint.drainStreamInto(stream, ssl, readBuf);
         if (read > 0) {
             return read;
         }
@@ -889,14 +920,28 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
         if (stream == null) {
             return false;
         }
-        // The reset discards the stream at the point the caller observes,
-        // including any partially staged write data; it must not race a
+        // The reset discards the stream at the point the caller observes;
+        // any partially staged write data can no longer be delivered and its
+        // write interest is cleared below. The reset must not race a
         // concurrent write. A reset triggered from within a write re-enters
         // the lock.
         writeLock.lock();
         try {
             Boolean done = onPollThread(() -> endpoint.resetStream(stream, errorCode));
-            return done != null && done;
+            boolean resetDone = done != null && done;
+            if (resetDone) {
+                // A reset stream can never accept the staged bytes again.
+                // Clear the write-interest latch and its endpoint sweep entry:
+                // otherwise the sweep re-drives a flush against the terminal
+                // write state, doWrite() throws, and the sweep escalates the
+                // stream-level failure to failConnection(), tearing down the
+                // whole connection. Signal write waiters so a worker parked in
+                // awaitWritable() observes the terminal state instead of
+                // waiting out the stall deadline.
+                clearWriteInterest();
+                signalWriteWaiter();
+            }
+            return resetDone;
         } finally {
             writeLock.unlock();
         }
@@ -1084,6 +1129,13 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
         long deadline = block
                 ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(blockingWriteTimeoutMs())
                 : 0L;
+        // Copied once per doWrite() call, not once per retry iteration: every
+        // retry sends a slice of this immutable snapshot. Copying the whole
+        // remaining buffer on each iteration made repeated flow-control
+        // retries of a large write O(n^2) in heap copying. An abandoned hop
+        // still reads stable bytes from this snapshot.
+        ByteBuffer snapshot = null;
+        int snapshotBase = 0;
         while (true) {
             int remaining = buffer.remaining();
             if (remaining == 0) {
@@ -1096,19 +1148,27 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
             }
 
             // Anchor progress to the position at the start of this iteration.
-            // writeChunk() consumes all remaining bytes, but OpenSSL may accept
-            // only a prefix of them; the rewind on would-block/error must
-            // preserve the progress accumulated by earlier iterations, so the
-            // anchor is re-captured every time round the loop rather than
+            // The snapshot slice covers all remaining bytes, but OpenSSL may
+            // accept only a prefix of them; the rewind on would-block/error
+            // must preserve the progress accumulated by earlier iterations, so
+            // the anchor is re-captured every time round the loop rather than
             // being fixed at the buffer's original position.
             int startPos = buffer.position();
 
             // Write without the conclude flag; the stream is concluded
             // separately once the whole buffer has been sent, so a partial
             // write never concludes the stream prematurely.
+            if (snapshot == null) {
+                snapshotBase = startPos;
+                snapshot = ByteBuffer.allocate(remaining);
+                snapshot.put(buffer.duplicate());
+                snapshot.flip();
+            }
+            ByteBuffer chunk = snapshot.duplicate();
+            chunk.position(startPos - snapshotBase);
             int written;
             try {
-                written = writeChunk(stream, buffer);
+                written = writeChunk(stream, chunk);
             } catch (IOException ioe) {
                 buffer.position(startPos);
                 throw new IOException(sm.getString("socketWrapper.quicWriteError"), ioe);
@@ -1151,10 +1211,14 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
 
             // Would-block (no progress). Nothing was written this iteration;
             // restore the position to the start of this iteration so the
-            // remainder (including anything accepted by earlier iterations is
-            // already past the anchor) stays in the buffer.
+            // remainder stays in the buffer. Bytes accepted by earlier
+            // iterations are already past the anchor and must not be re-sent.
             buffer.position(startPos);
-            // Check write state for a terminal error.
+            // Check write state for a terminal error. A stream that died
+            // mid-loop (the state lookup throws EOFException) surfaces as a
+            // bare EOFException here, unlike the IOException used for the
+            // quicStreamClosed path; both are IOException subclasses and the
+            // HTTP/3 processor catches IOException generically.
             if (QuicPoll.isTerminalWriteState(getStreamWriteState(stream))) {
                 throw new IOException(sm.getString("socketWrapper.quicStreamClosed"));
             }
@@ -1183,22 +1247,20 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
 
 
     /**
-     * Writes the remaining bytes of the buffer to the stream on the poll
-     * thread via SSL_write_ex(2).
+     * Writes the accepted prefix of the owned snapshot to the stream on the
+     * poll thread via SSL_write_ex(2). The caller advances its buffer by the
+     * returned count.
      *
      * @return the number of bytes written, or -1 if the write would block
      * @throws IOException if the native write fails
      */
-    private int writeChunk(QuicStreamWrapper stream, ByteBuffer buffer) throws IOException {
-        // The task may outlive the caller's hop timeout. Give it an owned
-        // snapshot rather than the caller-owned buffer: after a timeout the
-        // caller is free to reuse or mutate its buffer, and a task that is
-        // already running must not read that buffer after the caller has
-        // returned. The caller publishes progress from the returned byte count
-        // only when the hop succeeds.
-        ByteBuffer snapshot = ByteBuffer.allocate(buffer.remaining());
-        snapshot.put(buffer.duplicate());
-        snapshot.flip();
+    private int writeChunk(QuicStreamWrapper stream, ByteBuffer snapshot) throws IOException {
+        // The snapshot is owned by the caller and immutable for the duration
+        // of the write, so a task that outlives the caller's hop timeout may
+        // still read it safely: after a timeout the caller is free to reuse or
+        // mutate its own buffer, but not this snapshot. Only this hop's
+        // duplicate advances; the caller publishes progress from the returned
+        // byte count only when the hop succeeds.
         // Re-fetch and re-check the SSL on the poll thread: the stream may have
         // been torn down between the caller's liveStream() check and this hop.
         return onPollThread(() -> {
@@ -1294,10 +1356,10 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
      * FIN ahead of the data, and the endpoint's poll loop always ticks at
      * least once right after this hop lands (the mailbox kick wakes the
      * wait and every drained hop sets the tick reason) - the loop's once-
-     * per-iteration engine tick flushes data and FIN together. The pump
-     * calls this method used to run (one full-engine tick per hop) are
-     * redundant under the single-tick loop and scale with the whole
-     * connection fleet, so they were removed; this is what keeps the
+     * per-iteration engine tick flushes data and FIN together. The
+     * full-engine pump calls this method used to make (one tick per hop) are
+     * redundant under the single-tick loop and their cost scaled with the
+     * whole connection fleet, so they were removed; this is what keeps the
      * per-response worker-hop cost constant in the fleet size.
      * <p>
      * The error queue is per-thread, so a failure is rendered inside the
