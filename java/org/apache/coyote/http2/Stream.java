@@ -21,9 +21,7 @@ import java.io.StringReader;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -73,19 +71,11 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
 
     private static final Integer HTTP_UPGRADE_STREAM = Integer.valueOf(1);
 
-    private static final Set<String> HTTP_CONNECTION_SPECIFIC_HEADERS = new HashSet<>();
-
     static {
         Response response = new Response();
         response.setStatus(100);
         StreamProcessor.prepareHeaders(null, response, true, null, null);
         ACK_HEADERS = response.getMimeHeaders();
-
-        HTTP_CONNECTION_SPECIFIC_HEADERS.add("connection");
-        HTTP_CONNECTION_SPECIFIC_HEADERS.add("proxy-connection");
-        HTTP_CONNECTION_SPECIFIC_HEADERS.add("keep-alive");
-        HTTP_CONNECTION_SPECIFIC_HEADERS.add("transfer-encoding");
-        HTTP_CONNECTION_SPECIFIC_HEADERS.add("upgrade");
     }
 
     private volatile long contentLengthReceived = 0;
@@ -399,7 +389,7 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
         }
 
 
-        if (HTTP_CONNECTION_SPECIFIC_HEADERS.contains(name)) {
+        if (Constants.CONNECTION_SPECIFIC_HEADERS.contains(name)) {
             headerException = new StreamException(
                     sm.getString("stream.header.connection", getConnectionId(), getIdAsString(), name),
                     Http2Error.PROTOCOL_ERROR, getIdAsInt());
@@ -548,7 +538,7 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
                 break;
             }
             default: {
-                if ("expect".equals(name) && "100-continue".equals(value)) {
+                if ("expect".equals(name) && "100-continue".equalsIgnoreCase(value)) {
                     coyoteRequest.setExpectation(true);
                 }
                 if (pseudoHeader) {
@@ -768,6 +758,7 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
 
     final void writeEarlyHints() throws IOException {
         MimeHeaders headers = coyoteResponse.getMimeHeaders();
+        StreamProcessor.removeConnectionSpecificHeaders(headers);
         String originalStatus = headers.getHeader(":status");
         headers.setValue(":status").setString(Integer.toString(HttpServletResponse.SC_EARLY_HINTS));
         try {
@@ -1243,6 +1234,17 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
                     }
                     throw new IOException(sm.getString("stream.closed", getConnectionId(), getIdAsString()));
                 }
+                // As for HTTP/1.1, discard data beyond the content length. Sending it makes the response malformed.
+                long contentLength = coyoteResponse.getContentLengthLong();
+                if (contentLength > -1) {
+                    long remaining = contentLength - written;
+                    if (remaining <= 0) {
+                        chunk.position(chunk.limit());
+                        return 0;
+                    } else if (chunk.remaining() > remaining) {
+                        chunk.limit(chunk.position() + (int) remaining);
+                    }
+                }
                 // chunk is always fully written
                 int result = chunk.remaining();
                 if (writeBuffer.isEmpty()) {
@@ -1478,6 +1480,10 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
         // This buffer is the destination for incoming data. It is normally is
         // 'write mode'.
         private volatile ByteBuffer inBuffer;
+        // The number of bytes at the start of inBuffer that are a replayed request body rather than data received from
+        // the client. The client has already been credited for these bytes so no further window update is sent for
+        // them. Only modified while synchronized on inBuffer (or before inBuffer is published).
+        private volatile int replayedBytes;
         private volatile boolean readInterest;
         // If readInterest is true, data must be available to read no later than this time.
         private volatile long readTimeoutExpiry;
@@ -1491,6 +1497,7 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
             ensureBuffersExist();
 
             int written;
+            int windowUpdateSize;
 
             // It is still possible that the stream has been closed and inBuffer
             // set to null between the call to ensureBuffersExist() above and
@@ -1550,6 +1557,9 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
                     }
                     inBuffer.get(outBuffer, 0, written);
                     inBuffer.clear();
+                    // The whole buffer has been consumed, including any replayed body
+                    windowUpdateSize = written - Math.min(replayedBytes, written);
+                    replayedBytes = 0;
                 } else if (!canRead) {
                     return -1;
                 } else {
@@ -1561,8 +1571,10 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
             applicationBufferHandler.setByteBuffer(ByteBuffer.wrap(outBuffer, 0, written));
 
             // Increment client-side flow control windows by the number of bytes
-            // read
-            handler.writeWindowUpdate(Stream.this, written, true);
+            // read. Replayed bytes were never sent again by the client so are excluded.
+            if (windowUpdateSize > 0) {
+                handler.writeWindowUpdate(Stream.this, windowUpdateSize, true);
+            }
 
             return written;
         }
@@ -1699,8 +1711,9 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
                 int capacity = handler.getLocalSettings().getInitialWindowSize() + length;
                 ByteBuffer newInBuffer = ByteBuffer.allocate(capacity);
                 newInBuffer.put(body.getBytes(), body.getStart(), length);
-                inBuffer = newInBuffer;
                 outBuffer = new byte[capacity];
+                replayedBytes = length;
+                inBuffer = newInBuffer;
             } finally {
                 readStateLock.unlock();
             }
@@ -1783,8 +1796,12 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
             }
             if (inBuffer != null) {
                 int unreadByteCount;
+                int swallowedByteCount;
                 synchronized (inBuffer) {
                     unreadByteCount = inBuffer.position();
+                    // The client has already been credited for any replayed bytes
+                    swallowedByteCount = unreadByteCount - Math.min(replayedBytes, unreadByteCount);
+                    replayedBytes = 0;
                     if (log.isTraceEnabled()) {
                         log.trace(sm.getString("stream.inputBuffer.swallowUnread", Integer.valueOf(unreadByteCount)));
                     }
@@ -1798,8 +1815,8 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
                 // - it doesn't need to be inside the sync
                 // - if inside the sync it can trigger a deadlock
                 // https://markmail.org/message/vbglzkvj6wxlhh3p
-                if (unreadByteCount > 0) {
-                    handler.onSwallowedDataFramePayload(getIdAsInt(), unreadByteCount);
+                if (swallowedByteCount > 0) {
+                    handler.onSwallowedDataFramePayload(getIdAsInt(), swallowedByteCount);
                 }
             }
         }

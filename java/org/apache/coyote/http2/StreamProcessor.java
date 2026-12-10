@@ -89,6 +89,7 @@ class StreamProcessor extends AbstractProcessor implements NonPipeliningProcesso
     private boolean sendfileStatisticsPending = false;
     private SendfileData sendfileData = null;
     private SendfileState sendfileState = null;
+    private boolean responseFinished = false;
 
     static {
         H2_PSEUDO_HEADERS_REQUEST.add(":method");
@@ -275,6 +276,17 @@ class StreamProcessor extends AbstractProcessor implements NonPipeliningProcesso
     }
 
 
+    /*
+     * Connection-specific header fields are not allowed in HTTP/2 (RFC 9113, section 8.2.2). Static so it can be used
+     * by Stream when writing early hints.
+     */
+    static void removeConnectionSpecificHeaders(MimeHeaders headers) {
+        for (String name : Constants.CONNECTION_SPECIFIC_HEADERS) {
+            headers.removeHeader(name);
+        }
+    }
+
+
     // Static so it can be used by Stream to build the MimeHeaders required for
     // an ACK. For that use case coyoteRequest, protocol and stream will be null.
     static void prepareHeaders(Request coyoteRequest, Response coyoteResponse, boolean noSendfile,
@@ -285,6 +297,7 @@ class StreamProcessor extends AbstractProcessor implements NonPipeliningProcesso
         // Add the pseudo header for status
         headers.addValue(":status").setString(Integer.toString(statusCode));
 
+        removeConnectionSpecificHeaders(headers);
 
         // Compression can't be used with sendfile
         // Need to check for compression (and set headers appropriately) before
@@ -360,6 +373,11 @@ class StreamProcessor extends AbstractProcessor implements NonPipeliningProcesso
 
     @Override
     protected final void finishResponse() throws IOException {
+        // As for HTTP/1.1 and AJP, do not try again if the first attempt failed
+        if (responseFinished) {
+            return;
+        }
+        responseFinished = true;
         sendfileState = handler.processSendfile(sendfileData);
         if (!(sendfileState == SendfileState.PENDING)) {
             stream.getOutputBuffer().end();
@@ -405,6 +423,8 @@ class StreamProcessor extends AbstractProcessor implements NonPipeliningProcesso
     @Override
     protected final void setRequestBody(ByteChunk body) {
         stream.getInputBuffer().insertReplayedBody(body);
+        // The request that triggered the replay (e.g. a redirect) may have had a different content length
+        request.setContentLength(body.getLength());
         try {
             stream.receivedEndOfStream();
         } catch (Http2Exception ignore) {

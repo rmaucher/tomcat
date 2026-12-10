@@ -43,8 +43,10 @@ import jakarta.servlet.http.HttpServlet;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Assume;
+import org.junit.Before;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 import org.junit.runners.Parameterized.Parameter;
@@ -56,7 +58,9 @@ import org.apache.catalina.LifecycleException;
 import org.apache.catalina.connector.Connector;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
+import org.apache.catalina.startup.TomcatScope;
 import org.apache.catalina.util.IOTools;
+import org.apache.coyote.UpgradeProtocol;
 import org.apache.coyote.http11.AbstractHttp11Protocol;
 import org.apache.coyote.http2.HpackDecoder.HeaderEmitter;
 import org.apache.coyote.http2.Http2Parser.Input;
@@ -141,8 +145,14 @@ public abstract class Http2TestBase extends TomcatBaseTest {
     }
 
     protected void http2Connect(boolean tls) throws Exception {
-        enableHttp2(tls);
-        configureAndStartWebApplication();
+        if (getTomcatScope() == TomcatScope.PER_TEST_CUSTOM) {
+            enableHttp2(tls);
+            configureAndStartWebApplication();
+        } else {
+            // Already configured and started by configureCommon()
+            Assert.assertEquals("TLS is fixed by isCommonTls() when the Tomcat instance is configured by configureCommon()",
+                    Boolean.valueOf(isCommonTls()), Boolean.valueOf(tls));
+        }
         openClientConnection(tls);
         doHttpUpgrade();
         sendClientPreface();
@@ -383,6 +393,13 @@ public abstract class Http2TestBase extends TomcatBaseTest {
     protected void buildPostRequest(byte[] headersFrameHeader, ByteBuffer headersPayload, boolean useExpectation,
             String contentType, long contentLength, String path, byte[] dataFrameHeader, ByteBuffer dataPayload,
             byte[] padding, boolean withTrailers, int streamId) {
+        buildPostRequest(headersFrameHeader, headersPayload, useExpectation ? "100-continue" : null, contentType,
+                contentLength, path, dataFrameHeader, dataPayload, padding, withTrailers, streamId);
+    }
+
+    protected void buildPostRequest(byte[] headersFrameHeader, ByteBuffer headersPayload, String expectation,
+            String contentType, long contentLength, String path, byte[] dataFrameHeader, ByteBuffer dataPayload,
+            byte[] padding, boolean withTrailers, int streamId) {
 
         MimeHeaders headers = new MimeHeaders();
         headers.addValue(":method").setString(Method.POST);
@@ -393,8 +410,8 @@ public abstract class Http2TestBase extends TomcatBaseTest {
         }
         headers.addValue(":path").setString(path);
         headers.addValue(":authority").setString("localhost:" + getPort());
-        if (useExpectation) {
-            headers.addValue("expect").setString("100-continue");
+        if (expectation != null) {
+            headers.addValue("expect").setString(expectation);
         }
         if (contentType != null) {
             headers.addValue("content-type").setString(contentType);
@@ -670,8 +687,16 @@ public abstract class Http2TestBase extends TomcatBaseTest {
     }
 
     protected void configureAndStartWebApplication() throws LifecycleException {
-        Tomcat tomcat = getTomcatInstance();
+        configureWebApplication();
+        getTomcatInstance().start();
+    }
 
+
+    /**
+     * Adds the standard test servlets to the root context. Does not start Tomcat. Sub-classes that use a scope other
+     * than {@link TomcatScope#PER_TEST_CUSTOM} override this rather than {@link #configureAndStartWebApplication()}.
+     */
+    protected void configureWebApplication() {
         Context ctxt = getProgrammaticRootContext();
         Tomcat.addServlet(ctxt, "empty", new EmptyServlet());
         ctxt.addServletMapping("/empty", "empty");
@@ -683,8 +708,67 @@ public abstract class Http2TestBase extends TomcatBaseTest {
         ctxt.addServletMapping("/cookie", "cookie");
         Tomcat.addServlet(ctxt, "parameter", new ParameterServlet());
         ctxt.addServletMapping("/parameter", "parameter");
+    }
 
-        tomcat.start();
+
+    /**
+     * Server configuration shared by every test that uses {@link TomcatScope#PER_TEST_COMMON} or
+     * {@link TomcatScope#PER_CLASS}: HTTP/2 with the default settings plus {@link #configureWebApplication()}.
+     */
+    @Override
+    protected void configureCommon() throws Exception {
+        enableHttp2(isCommonTls());
+        configureWebApplication();
+    }
+
+
+    /**
+     * @return Should the connector configured by {@link #configureCommon()} use TLS
+     */
+    protected boolean isCommonTls() {
+        return false;
+    }
+
+
+    /**
+     * {@code useAsyncIO} is the only parameter that changes the server configuration.
+     */
+    @Override
+    protected Object getSharedTomcatKey() {
+        return Boolean.valueOf(useAsyncIO);
+    }
+
+
+    @Before
+    @Override
+    public void setUp() throws Exception {
+        super.setUp();
+        if (getTomcatScope() != TomcatScope.PER_TEST_CUSTOM) {
+            // enableHttp2() ran when the instance was configured, possibly for an earlier test
+            http2Protocol = null;
+            for (UpgradeProtocol upgradeProtocol : getTomcatInstance().getConnector().findUpgradeProtocols()) {
+                if (upgradeProtocol instanceof Http2Protocol) {
+                    http2Protocol = (Http2Protocol) upgradeProtocol;
+                }
+            }
+        }
+    }
+
+
+    @After
+    @Override
+    public void tearDown() throws Exception {
+        try {
+            /*
+             * A shared server outlives the test so the client connection has to be closed or they accumulate. When the
+             * instance is destroyed with the test, destroying it closes the connection.
+             */
+            if (s != null && getTomcatScope() == TomcatScope.PER_CLASS) {
+                s.close();
+            }
+        } finally {
+            super.tearDown();
+        }
     }
 
 

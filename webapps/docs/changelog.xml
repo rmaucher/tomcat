@@ -276,6 +276,14 @@
         in blocking mode. This could cause valid requests to fail when a
         multi-byte character was split across reads. (remm)
       </fix>
+      <fix>
+        Align the user name normalisation used by the <code>LockOutRealm</code>
+        with the matching rules of LDAP servers (RFC 4518). The control
+        characters U+001C to U+001F are now ignored rather than treated as
+        space, and case insensitive matching now uses case folding so that, for
+        example, <code>ß</code> and <code>ss</code> and the Greek final sigma
+        and sigma are treated as the same user. (markt)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Coyote">
@@ -361,6 +369,12 @@
         exhaust the connector's executor threads. (remm)
       </fix>
       <fix>
+        Ensure that an upgraded connection using blocking IO without a
+        <code>ReadListener</code> is closed when the application closes the
+        input and output streams individually, rather than leaving the socket
+        and the upgrade handler open until shutdown. (markt)
+      </fix>
+      <fix>
         When replaying a saved request body for FORM authentication over
         HTTP/2, make the replayed body available to the application. Previously
         the body could be silently discarded because the replayed data was not
@@ -372,6 +386,53 @@
         frame had already been read inline before a later asynchronous read
         failure, the error was ignored and the connection could remain open
         indefinitely. (remm)
+      </fix>
+      <fix>
+        When using HTTP/2, do not send more data than the content length set
+        for the response. As for HTTP/1.1, any data beyond the content length is
+        discarded. (abernal)
+      </fix>
+      <fix>
+        When selecting a certificate for a TLS 1.3 handshake using the signature
+        schemes offered by the client, check that the key of the certificate is
+        able to use the scheme and not just that the key is of the same type.
+        Previously, a client that offered an ECDSA scheme for a curve other than
+        that of the EC certificate, such as <code>ecdsa_secp384r1_sha384</code>
+        for a P-256 certificate, could be given that certificate rather than a
+        certificate that it could use and the handshake would fail. The checks
+        cover the curve of EC and EdDSA keys, the type of RSA key and the size
+        of RSA keys for the hash used by the scheme. (markt)
+      </fix>
+      <fix>
+        When using HTTP/2, remove any connection-specific header fields, such as
+        <code>Connection</code> and <code>Keep-Alive</code>, from the response.
+        They are not allowed in HTTP/2. (abernal)
+      </fix>
+      <fix>
+        When using HTTP/2 with compression, a client reset of the stream at the
+        end of the response could close the whole connection. Do not try to
+        finish the response again after the first attempt failed. (abernal)
+      </fix>
+      <fix>
+        <bug>70313</bug>: When using HTTP/2, write any output still buffered
+        when asynchronous processing completes while the response is waiting
+        for flow control window. Previously the remaining output was never
+        written and the stream did not complete. (abernal)
+      </fix>
+      <fix>
+        When using HTTP/2, do not send a second <code>RST_STREAM</code> frame
+        for a stream that has already been reset. (abernal)
+      </fix>
+      <fix>
+        When using HTTP/2, remove any connection-specific header fields from
+        early hints responses and do not allow the <code>Keep-Alive</code> and
+        <code>Proxy-Connection</code> header fields to be sent as trailer
+        fields. (markt)
+      </fix>
+      <fix>
+        When using HTTP/2, compare the <code>Expect</code> header value case
+        insensitively so a <code>100 (Continue)</code> response is sent for
+        <code>Expect: 100-Continue</code>. (abernal)
       </fix>
     </changelog>
   </subsection>
@@ -412,6 +473,27 @@
         (markt)
       </add>
       <!-- Entries for backport and removal before 12.0.0-M1 below this line -->
+      <fix>
+        Escape the values of the <code>name</code>, <code>property</code> and
+        <code>param</code> attributes of <code>jsp:getProperty</code> and
+        <code>jsp:setProperty</code>, the <code>jsp:output</code> doctype
+        attributes and several other values taken from the JSP source when they
+        are written to string literals in the generated Java source. (markt)
+      </fix>
+      <fix>
+        Correctly determine the character set used in the generated XML
+        declaration when the content type of the page does not specify one.
+        (markt)
+      </fix>
+      <fix>
+        Validate that the <code>id</code> attribute of <code>jsp:useBean</code>
+        is a valid Java identifier when the JSP is translated. (markt)
+      </fix>
+      <fix>
+        Escape line terminators and backslashes in the text taken from JSP
+        source files, TLDs and tag files that is written to comments in the
+        generated Java source. (markt)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Cluster">
@@ -462,6 +544,10 @@
         Tapestry attributes, used for locale session sorting. (remm)
       </update>
       <!-- Entries for backport and removal before 12.0.0-M1 below this line -->
+      <fix>
+        Manager: Remove unnecessary HTML escaping from the sub-title. As per the
+        documentation, HTML markup is permitted here. (markt)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Tribes">

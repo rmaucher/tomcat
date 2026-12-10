@@ -24,6 +24,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -86,6 +87,48 @@ public class TestStreamProcessor extends Http2TestBase {
         Assert.assertEquals("3-HeadersStart\n" + "3-Header-[:status]-[200]\n" +
                 "3-Header-[content-type]-[text/plain;charset=UTF-8]\n" +
                 "3-Header-[date]-[Wed, 11 Nov 2015 19:18:42 GMT]\n" + "3-HeadersEnd\n" + "3-Body-17\n" + "3-Body-8\n" +
+                "3-EndOfStream\n", output.getTrace());
+    }
+
+
+    /*
+     * RFC 9113, section 8.1.1 states that a response is malformed if the value of the content-length header field is
+     * not the sum of the DATA frame payloads. As for HTTP/1.1, data written beyond the content length is discarded.
+     */
+    @Test
+    public void testResponseLongerThanContentLength() throws Exception {
+        enableHttp2();
+
+        Tomcat tomcat = getTomcatInstance();
+
+        // Map the servlet to /simple so we can re-use the HTTP/2 handling logic from the super class.
+        Context ctxt = getProgrammaticRootContext();
+        Tomcat.addServlet(ctxt, "simple", new SimpleServlet());
+        ctxt.addServletMapping("/simple", "simple");
+        Tomcat.addServlet(ctxt, "excess", new ExcessContent());
+        ctxt.addServletMapping("/excess", "excess");
+
+        tomcat.start();
+
+        openClientConnection();
+        doHttpUpgrade();
+        sendClientPreface();
+        validateHttp2InitialResponse();
+
+        byte[] frameHeader = new byte[9];
+        ByteBuffer headersPayload = ByteBuffer.allocate(128);
+        buildGetRequest(frameHeader, headersPayload, null, 3, "/excess");
+        writeFrame(frameHeader, headersPayload);
+
+        // Headers and then the body, which ends the stream
+        parser.readFrame();
+        while (!output.getTrace().contains("3-EndOfStream")) {
+            parser.readFrame();
+        }
+
+        Assert.assertEquals("3-HeadersStart\n" + "3-Header-[:status]-[200]\n" +
+                "3-Header-[content-type]-[text/plain]\n" + "3-Header-[content-length]-[5]\n" +
+                "3-Header-[date]-[Wed, 11 Nov 2015 19:18:42 GMT]\n" + "3-HeadersEnd\n" + "3-Body-5\n" +
                 "3-EndOfStream\n", output.getTrace());
     }
 
@@ -641,6 +684,106 @@ public class TestStreamProcessor extends Http2TestBase {
     }
 
 
+    /*
+     * A client reset while the compressed response is being finished must not close the connection.
+     */
+    @Test
+    public void testCompressionStreamResetDuringEnd() throws Exception {
+        enableHttp2();
+
+        Tomcat tomcat = getTomcatInstance();
+
+        Context ctxt = getProgrammaticRootContext();
+        Tomcat.addServlet(ctxt, "simple", new SimpleServlet());
+        ctxt.addServletMapping("/simple", "simple");
+        Tomcat.addServlet(ctxt, "incompressible", new IncompressibleServlet());
+        ctxt.addServletMapping("/incompressible", "incompressible");
+
+        Connector connector = tomcat.getConnector();
+        Assert.assertTrue(connector.setProperty("compression", "on"));
+
+        tomcat.start();
+
+        // Length of the complete compressed response
+        int length = requestIncompressible(Integer.MAX_VALUE, false);
+
+        /*
+         * Stop the response at different points near the end so that the reset arrives while the compressed data is
+         * being finished.
+         */
+        for (int remaining = 8000; remaining <= 24000; remaining += 4000) {
+            requestIncompressible(length - remaining, true);
+
+            // The connection must still work. Ignore any RST_STREAM for stream 3.
+            sendSimpleGetRequest(5);
+            int frames = 0;
+            while (!output.getTrace().contains("5-EndOfStream") && !output.getTrace().contains("0-Goaway-") &&
+                    frames++ < 10) {
+                parser.readFrame();
+            }
+            String trace = output.getTrace().replaceAll("3-RST-\\[\\d+\\]\n", "");
+            Assert.assertEquals(getSimpleResponseTrace(5), trace);
+        }
+    }
+
+
+    /*
+     * Requests the incompressible response on a new connection with the given stream window and reads the response
+     * until the window is used. Returns the length of the response body received.
+     */
+    private int requestIncompressible(int window, boolean reset) throws Exception {
+        if (s != null) {
+            s.close();
+        }
+        openClientConnection();
+        doHttpUpgrade();
+        sendClientPreface();
+        validateHttp2InitialResponse();
+        sendSettings(0, false, new SettingValue(Setting.INITIAL_WINDOW_SIZE.getId(), window));
+        sendWindowUpdate(0, Integer.MAX_VALUE - ConnectionSettingsBase.DEFAULT_INITIAL_WINDOW_SIZE);
+
+        byte[] frameHeader = new byte[9];
+        ByteBuffer headersPayload = ByteBuffer.allocate(128);
+        List<Header> headers = new ArrayList<>(5);
+        headers.add(new Header(":method", Method.GET));
+        headers.add(new Header(":scheme", "http"));
+        headers.add(new Header(":path", "/incompressible"));
+        headers.add(new Header(":authority", "localhost:" + getPort()));
+        headers.add(new Header("accept-encoding", "gzip"));
+        buildGetRequest(frameHeader, headersPayload, null, headers, 3);
+        writeFrame(frameHeader, headersPayload);
+
+        int received = 0;
+        while (received < window && !output.getTrace().contains("3-EndOfStream")) {
+            output.clearTrace();
+            parser.readFrame();
+            String trace = output.getTrace();
+            if (trace.startsWith("3-Body-")) {
+                received += Integer.parseInt(trace.substring(7, trace.indexOf('\n')));
+            }
+        }
+        if (reset) {
+            output.clearTrace();
+            sendRst(3, Http2Error.CANCEL.getCode());
+        }
+        return received;
+    }
+
+
+    private static class IncompressibleServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws ServletException, IOException {
+            byte[] content = new byte[300000];
+            new Random(0).nextBytes(content);
+            resp.setContentType("text/plain");
+            resp.getOutputStream().write(content);
+        }
+    }
+
+
     private static class CompressionServlet extends HttpServlet {
 
         private static final long serialVersionUID = 1L;
@@ -684,6 +827,60 @@ public class TestStreamProcessor extends Http2TestBase {
 
         String trace = output.getTrace();
         Assert.assertTrue(trace, trace.contains("3-Header-[:status]-[501]"));
+    }
+
+
+    // RFC 9113, section 5.1: a stream reset by Tomcat must not be reset again when the application writes to it
+    @Test
+    public void testSingleResetForAppWriteAfterReset() throws Exception {
+        enableHttp2();
+
+        Tomcat tomcat = getTomcatInstance();
+
+        // Map the servlet to /simple so we can re-use the HTTP/2 handling logic from the super class.
+        Context ctxt = getProgrammaticRootContext();
+        Tomcat.addServlet(ctxt, "simple", new SimpleServlet());
+        ctxt.addServletMapping("/simple", "simple");
+        WriteAfterReset servlet = new WriteAfterReset();
+        Tomcat.addServlet(ctxt, "writeAfterReset", servlet);
+        ctxt.addServletMapping("/writeAfterReset", "writeAfterReset");
+
+        tomcat.start();
+
+        openClientConnection();
+        doHttpUpgrade();
+        sendClientPreface();
+        validateHttp2InitialResponse();
+
+        byte[] headersFrameHeader = new byte[9];
+        ByteBuffer headersPayload = ByteBuffer.allocate(128);
+        byte[] dataFrameHeader = new byte[9];
+        // More data than the content-length header field states
+        ByteBuffer dataPayload = ByteBuffer.allocate(5);
+        buildPostRequest(headersFrameHeader, headersPayload, false, null, 3, "/writeAfterReset", dataFrameHeader,
+                dataPayload, null, false, 3);
+        writeFrame(headersFrameHeader, headersPayload);
+        // Wait until the application is running so it will write after the stream has been reset
+        Assert.assertTrue(servlet.awaitStarted());
+        writeFrame(dataFrameHeader, dataPayload);
+
+        while (!output.getTrace().contains("3-RST-[" + Http2Error.PROTOCOL_ERROR.getCode() + "]")) {
+            parser.readFrame();
+        }
+        output.clearTrace();
+
+        // Let the application write to the reset stream and wait for it to finish
+        servlet.release();
+        Assert.assertTrue(servlet.awaitFinished());
+        // The reset (if any) is sent as soon as the application returns control to Tomcat
+        Thread.sleep(500);
+
+        sendPing(0, false, new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 });
+        while (!output.getTrace().contains("0-Ping-Ack-[1,2,3,4,5,6,7,8]")) {
+            parser.readFrame();
+        }
+
+        Assert.assertFalse(output.getTrace(), output.getTrace().contains("3-RST-"));
     }
 
 
@@ -1058,6 +1255,55 @@ public class TestStreamProcessor extends Http2TestBase {
                     throw new IOException(e);
                 }
                 count++;
+            }
+        }
+    }
+
+    private static final class ExcessContent extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doGet(HttpServletRequest request, HttpServletResponse response) throws IOException {
+            response.setContentType("text/plain");
+            response.setContentLength(5);
+            // More than the content length
+            response.getOutputStream().write("0123456789".getBytes(StandardCharsets.ISO_8859_1));
+        }
+    }
+
+    private static final class WriteAfterReset extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        private final transient CountDownLatch started = new CountDownLatch(1);
+        private final transient CountDownLatch release = new CountDownLatch(1);
+        private final transient CountDownLatch finished = new CountDownLatch(1);
+
+        boolean awaitStarted() throws InterruptedException {
+            return started.await(10, TimeUnit.SECONDS);
+        }
+
+        void release() {
+            release.countDown();
+        }
+
+        boolean awaitFinished() throws InterruptedException {
+            return finished.await(10, TimeUnit.SECONDS);
+        }
+
+        @Override
+        protected void doPost(HttpServletRequest request, HttpServletResponse response) throws IOException {
+            started.countDown();
+            try {
+                release.await(10, TimeUnit.SECONDS);
+                response.setContentType("text/plain");
+                response.getOutputStream().write("response".getBytes(StandardCharsets.ISO_8859_1));
+                response.flushBuffer();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                finished.countDown();
             }
         }
     }
