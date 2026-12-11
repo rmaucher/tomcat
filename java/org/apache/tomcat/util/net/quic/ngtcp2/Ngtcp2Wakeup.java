@@ -49,11 +49,11 @@ import org.apache.tomcat.util.res.StringManager;
  * itself still uses OpenSSL for TLS via {@code ngtcp2_crypto_ossl}; this class
  * just avoids a dependency on the OpenSSL binding's libc handles.)
  * <p>
- * {@link #kick()} may be called from any thread. {@link #await(long)},
- * {@link #consumeWake()} and {@link #close()} are called only from the poll
- * thread (close also from the endpoint's stop/unbind and bind-failure cleanup
- * paths, each after the poll loop has stopped or was never started for the
- * generation).
+ * {@link #kick()} may be called from any thread. {@link #await(long)} and
+ * {@link #consumeWake()} are called only from the poll thread. {@link #close()}
+ * is not called from the poll thread or stopInternal(); it runs only from
+ * unbind/re-bind (via releaseBindResources()) and bind-failure cleanup, after
+ * the poll loop has stopped or was never started for the generation.
  */
 final class Ngtcp2Wakeup {
 
@@ -118,6 +118,15 @@ final class Ngtcp2Wakeup {
      * eventfd, closing the check-then-write window against fd-number reuse.
      */
     private volatile boolean closed;
+
+    /**
+     * Whether {@code close(2)} actually released the eventfd. A failed close
+     * must not be recorded as released, otherwise the descriptor would leak
+     * for the lifetime of the JVM (the previous code set {@link #closed}
+     * before the close and made the method non-retryable). Guarded by this
+     * instance's monitor together with {@link #closed}.
+     */
+    private boolean fdReleased;
 
 
     /**
@@ -375,28 +384,36 @@ final class Ngtcp2Wakeup {
         // created and fully allocated in the constructor and never acquired
         // from), so closing the shared arena drops its reference count to zero
         // and frees immediately rather than blocking here.
-        if (closed) {
+        if (closed && fdReleased) {
             return;
         }
+        // Stop kicks first; the descriptor release below is retried on later
+        // calls until close(2) actually succeeds.
         closed = true;
-        int closeFailure = 0;
-        try {
-            if (Ngtcp2Bindings.close(wakeFd) != 0) {
-                closeFailure = Ngtcp2Bindings.errno();
-            }
-        } finally {
+        if (!fdReleased) {
+            int closeFailure = 0;
             try {
-                arena.close();
+                if (Ngtcp2Bindings.close(wakeFd) == 0) {
+                    fdReleased = true;
+                } else {
+                    closeFailure = Ngtcp2Bindings.errno();
+                }
             } catch (Throwable t) {
                 ExceptionUtils.handleThrowable(t);
-                if (log.isDebugEnabled()) {
-                    log.debug(sm.getString("ngtcp2Endpoint.wakeupCloseError"), t);
-                }
+                log.warn(sm.getString("ngtcp2Endpoint.wakeupCloseError"), t);
+            }
+            if (closeFailure != 0) {
+                log.warn(sm.getString("ngtcp2Endpoint.wakeupFdCloseError",
+                        Integer.valueOf(closeFailure)));
             }
         }
-        if (closeFailure != 0) {
-            log.warn(sm.getString("ngtcp2Endpoint.wakeupFdCloseError",
-                    Integer.valueOf(closeFailure)));
+        try {
+            arena.close();
+        } catch (Throwable t) {
+            ExceptionUtils.handleThrowable(t);
+            if (log.isDebugEnabled()) {
+                log.debug(sm.getString("ngtcp2Endpoint.wakeupCloseError"), t);
+            }
         }
     }
 

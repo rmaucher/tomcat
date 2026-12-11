@@ -367,7 +367,6 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
     private MemorySegment hdrScidLen;
     private MemorySegment hdrDcid;
     private MemorySegment hdrDcidLen;
-    private MemorySegment hdrTokenLen;
     private MemorySegment hdrVersionCid;
     private MemorySegment mintedScid;
     private MemorySegment toLenOut;
@@ -543,7 +542,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             Comparator.comparingLong(e -> e.deadlineMs));
 
     /**
-     * Absolute {@code System.currentTimeMillis()} of the last pass that
+     * Monotonic timestamp ({@link #monotonicMillis()}) of the last pass that
      * walked every connection (a full sweep, or a full teardown scan).
      * Bounds the reclaim latency of the JVM-side-closed safety scan to
      * {@link #WAIT_CAP_MS} even while the loop stays event-driven.
@@ -626,6 +625,23 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
     public long getConnectionCount() {
         return connections.size() + pendingConns.size() +
                 stoppedBusyConnections.size();
+    }
+
+
+    /**
+     * {@inheritDoc}
+     * <p>
+     * The base-class map is not used by this endpoint (the QUIC connection
+     * wrappers are not {@code SocketWrapperBase} instances), so graceful stop
+     * must consult the endpoint's own established/pending connection maps plus
+     * the retained connections whose handlers are still draining. Without this
+     * override {@code awaitConnectionsClose()} returns immediately and the
+     * graceful-shutdown window never waits for in-flight requests to drain.
+     */
+    @Override
+    protected boolean hasOpenConnections() {
+        return !connections.isEmpty() || !pendingConns.isEmpty() ||
+                !stoppedBusyConnections.isEmpty();
     }
 
     /**
@@ -1270,11 +1286,6 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
         hdrScidLen = a.allocate(ValueLayout.JAVA_LONG);
         hdrDcid = a.allocate(Ngtcp2Bindings.NGTCP2_MAX_CONN_ID_LEN);
         hdrDcidLen = a.allocate(ValueLayout.JAVA_LONG);
-        // The binding asks ngtcp2_header_info only for the token length, not
-        // its contents (tokenOut is NULL): this endpoint accepts Initials
-        // without a Retry token, so no token buffer is needed. The slot is the
-        // in/out length argument of the parser.
-        hdrTokenLen = a.allocate(ValueLayout.JAVA_LONG);
         mintedScid = a.allocate(Ngtcp2Bindings.NGTCP2_MAX_CONN_ID_LEN);
         toLenOut = a.allocate(ValueLayout.JAVA_INT);
         errCode = a.allocate(ValueLayout.JAVA_LONG);
@@ -2345,13 +2356,14 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             // getSSLHostConfig signals an empty host map with
             // IllegalStateException, and the map cannot actually become
             // empty through this API - removeSslHostConfig refuses to
-            // remove the default host and this transport rejects additional
-            // hosts. Should a future change break that invariant, fail the
-            // reload softly: the caller's removal has already taken effect,
-            // failing it here too would report a failure after the fact,
-            // and going without a config is not an option for live
-            // connections. Keep serving the previous certificate generation
-            // and say so.
+            // remove the default host, and while additional hosts are
+            // supported by this transport the default host always remains,
+            // so the map cannot become empty while TLS is enabled. Should a
+            // future change break that invariant, fail the reload softly:
+            // the caller's removal has already taken effect, failing it here
+            // too would report a failure after the fact, and going without a
+            // config is not an option for live connections. Keep serving the
+            // previous certificate generation and say so.
             log.info(sm.getString("ngtcp2Endpoint.noSslHostConfigReload", reason));
             return;
         }
@@ -2525,18 +2537,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
 
 
     /**
-     * Wakes the poll loop so it runs a full recv/sweep/send pass promptly.
-     * This is the ngtcp2 equivalent of pumping the OpenSSL engine: packet
-     * I/O and stream readiness are only computed by the loop itself.
-     */
-    void kickPollLoop() {
-        kickPollLoop(null);
-    }
-
-
-    /**
-     * Wakes the poll loop to sweep one specific connection (see
-     * {@link #kickPollLoop()} for the full-pass variant).
+     * Wakes the poll loop to sweep one specific connection.
      */
     void kickPollLoop(Ngtcp2ConnectionWrapper conn) {
         submitConnPollTask(conn, () -> {
@@ -2996,7 +2997,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 drainPollTasks();
                 sweepTouchedConns.addAll(sweepHopConns);
 
-                long nowMs = System.currentTimeMillis();
+                long nowMs = monotonicMillis();
                 collectDueTimers(monotonicMillis());
                 // Unattributed hops, queued protocol data (any connection
                 // may hold the flush) and wait failures can touch any
@@ -3331,6 +3332,20 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
      */
     private void refreshTimerDeadline(Ngtcp2ConnectionWrapper conn) {
         long t = Ngtcp2Bindings.ngtcp2_conn_timeout_as_millis(conn.getConn());
+        // A locally generated close has a bounded CLOSING window (3 x PTO2)
+        // that ngtcp2's own expiry does not track (it would otherwise wait for
+        // the much longer idle timeout). Include it so the poll loop wakes to
+        // reclaim the connection deterministically.
+        long closeDeadline = Ngtcp2Bindings.ngtcp2_conn_close_deadline(conn.getConn());
+        if (closeDeadline != 0) {
+            long closeRemainingMs = (closeDeadline - System.nanoTime()) / 1_000_000L;
+            if (closeRemainingMs < 1) {
+                closeRemainingMs = 1;
+            }
+            if (closeRemainingMs < t) {
+                t = closeRemainingMs;
+            }
+        }
         // A zero-millisecond result can persist after handle_expiry/send for
         // timers whose deadline is already in the past. Re-arming at "now"
         // makes the same connections due on every subsequent poll iteration
@@ -3667,10 +3682,9 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
         // must be seeded with the size of the destination buffers.
         hdrScidLen.set(ValueLayout.JAVA_LONG, 0, Ngtcp2Bindings.NGTCP2_MAX_CONN_ID_LEN);
         hdrDcidLen.set(ValueLayout.JAVA_LONG, 0, Ngtcp2Bindings.NGTCP2_MAX_CONN_ID_LEN);
-        hdrTokenLen.set(ValueLayout.JAVA_LONG, 0, MAX_DATAGRAM_SIZE);
         int rc = Ngtcp2Bindings.ngtcp2_header_info(curPkt, len, SERVER_CID_LEN,
                 hdrVersion, hdrType, hdrScid, hdrScidLen, hdrDcid, hdrDcidLen,
-                MemorySegment.NULL, hdrTokenLen, hdrVersionCid);
+                hdrVersionCid);
         int typeByte = hdrType.get(ValueLayout.JAVA_BYTE, 0) & 0xFF;
         if (rc == Ngtcp2Bindings.NGTCP2_ERR_CALLBACK_FAILURE) {
             // A binding invocation failure is not a malformed packet: fail
@@ -4006,7 +4020,8 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
      * {@link #rejectIncoming(int)}: mints a random accept SCID into
      * {@code mintedScid}, fills {@code saBind} with the caller-chosen local
      * address, verifies both sockaddr pairs against the ngtcp2 contract and
-     * runs {@code ngtcp2_accept_custom} with a NULL odcid. The minted SCID stays in
+     * runs {@code ngtcp2_accept_custom} with the client's DCID as the original
+     * destination connection ID. The minted SCID stays in
      * {@code mintedScid} for the caller to register (createConnection) or
      * discard (rejectIncoming); both callers run on the poll thread, so the
      * shared buffers need no extra synchronisation.
@@ -4077,7 +4092,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
      * MAX_REJECTS_PER_SECOND. Poll thread only.
      */
     private boolean allowRejectIncoming() {
-        long now = System.currentTimeMillis();
+        long now = monotonicMillis();
         if (now - rejectWindowStartMs >= 1000) {
             rejectWindowStartMs = now;
             rejectWindowCount = 0;
@@ -4195,6 +4210,13 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             // failed; let refreshTimerDeadline() use the native deadline
             // again.
             conn.setTimerFailed(false);
+        } else if (rc == Ngtcp2Bindings.NGTCP2_ERR_CLOSING) {
+            // RFC 9000 Section 10.2.1: the connection is in CLOSING after a
+            // locally generated close; re-send the cached close in response to
+            // this packet (rate-limited) instead of tearing the connection
+            // down. It is reclaimed when the bounded closing window expires.
+            retransmitClose(conn, len, saFrom,
+                    Ngtcp2Bindings.sockaddrLength(saFrom), toSeg, toLen);
         } else if (rc != Ngtcp2Bindings.NGTCP2_ERR_DONE) {
             noteConnectionError(conn, rc, "recv");
         }
@@ -5898,6 +5920,44 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
 
 
     /**
+     * Re-sends the cached CONNECTION_CLOSE packet in response to a packet
+     * received on a connection in CLOSING (RFC 9000 Section 10.2.1), using the
+     * ngtcp2 reference server's close_wait_ anti-amplification accounting. The
+     * cached bytes are queued on the connection's pending-send queue so an
+     * EAGAIN is retried by the normal sweep and ordering is preserved.
+     *
+     * @param conn        The connection in CLOSING
+     * @param receivedLen The size of the received datagram
+     * @param to          The peer address of the received datagram
+     * @param toLen       The peer address length
+     * @param from        The local address of the received datagram
+     * @param fromLen     The local address length
+     */
+    private void retransmitClose(Ngtcp2ConnectionWrapper conn, int receivedLen,
+            MemorySegment to, int toLen, MemorySegment from, int fromLen) {
+        byte[] closePacket = Ngtcp2Bindings.ngtcp2_conn_close_retransmit(
+                conn.getConn(), receivedLen);
+        if (closePacket == null) {
+            return;
+        }
+        byte[] toBytes = new byte[toLen];
+        MemorySegment.copy(to, ValueLayout.JAVA_BYTE, 0, toBytes, 0, toLen);
+        byte[] fromBytes = null;
+        if (from != null && fromLen > 0) {
+            fromBytes = new byte[fromLen];
+            MemorySegment.copy(from, ValueLayout.JAVA_BYTE, 0, fromBytes, 0, fromLen);
+        }
+        ArrayDeque<Ngtcp2ConnectionWrapper.PendingSend> pending = conn.pendingSends();
+        pending.addLast(new Ngtcp2ConnectionWrapper.PendingSend(closePacket,
+                toBytes, toLen, fromBytes));
+        while (pending.size() > Ngtcp2ConnectionWrapper.MAX_PENDING_SENDS) {
+            pending.pollFirst();
+        }
+        flushSend(conn);
+    }
+
+
+    /**
      * Core send loop for one connection (or a raw rejection connection,
      * {@code conn == null}): ngtcp2_conn_send until DONE, sending each
      * output datagram - batching runs of equal-size, same-destination
@@ -6411,10 +6471,10 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
         }
         if (rc == Ngtcp2Bindings.NGTCP2_ERR_CLOSING) {
             // A locally initiated close has produced its CONNECTION_CLOSE and
-            // ngtcp2 is now in CLOSING. If the packet is still parked on the
-            // pending-send queue, tearing the connection down would drop it
-            // and leave the peer waiting for a close/timeout. Keep the
-            // connection live and let flushSend()/detectClose() deliver it.
+            // ngtcp2 is now in CLOSING. Keep the connection live: the cached
+            // close is retransmitted on incoming packets (feedConnection) and
+            // the connection is reclaimed when the bounded closing window
+            // expires (RFC 9000 Section 10.2.1).
             if (!conn.isCloseDeliveryFailed() &&
                     Ngtcp2Bindings.ngtcp2_conn_close_delivery_pending(
                             conn.getConn())) {
@@ -6424,15 +6484,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                             " with close delivery pending; retaining for send");
                 }
                 sweepRetryConns.add(conn);
-                return;
             }
-            Ngtcp2Bindings.ngtcp2_conn_capture_peer_error(conn.getConn());
-            logPeerError(conn);
-            if (log.isDebugEnabled()) {
-                log.debug("ngtcp2_conn_" + where + " lifecycle error " + rc +
-                        " on 0x" + Long.toHexString(conn.getConnAddress()));
-            }
-            teardownConnection(conn);
             return;
         }
         if (rc == Ngtcp2Bindings.NGTCP2_ERR_DROP_CONN ||
@@ -6529,23 +6581,19 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             teardownConnection(conn);
             return;
         }
-        // ngtcp2 enters its CLOSING period as soon as
-        // write_connection_close() produced the packet, before the packet is
-        // accepted by the socket. Tearing the connection down here would drop
-        // a close packet parked on EAGAIN (and with it the whole pending
-        // queue), so wait for the send loop to confirm delivery.
-        boolean closeDeliveryPending =
-                Ngtcp2Bindings.ngtcp2_conn_close_delivery_pending(conn.getConn());
-        boolean closed = !closeDeliveryPending &&
-                (Ngtcp2Bindings.ngtcp2_conn_is_closed(conn.getConn()) ||
-                        conn.isClosed());
-        if (!closed && conn.isClosing() && Ngtcp2Bindings.ngtcp2_conn_is_draining(conn.getConn())) {
-            // The close frame has left; the connection enters its draining
-            // quiet period. is_closed() will follow; keep it live until then
-            // so retransmits keep going out.
+        if (Ngtcp2Bindings.ngtcp2_conn_close_delivery_pending(conn.getConn())) {
+            // The generated close packet is still parked/undelivered: keep
+            // the connection live so the send loop can deliver it.
             return;
         }
-        if (closed) {
+        // RFC 9000 Section 10.2.1: a locally closed connection stays in
+        // CLOSING and retransmits its cached close on incoming packets until
+        // the bounded closing window (3 x PTO2) expires. ngtcp2_conn_is_closed()
+        // reports true only once draining or the window has elapsed, so this
+        // keeps the connection live during CLOSING and reclaims it
+        // deterministically.
+        if (Ngtcp2Bindings.ngtcp2_conn_is_closed(conn.getConn()) ||
+                conn.isClosed()) {
             logPeerError(conn);
             teardownConnection(conn);
         }
@@ -7475,7 +7523,6 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 conn.incrActiveHandlers();
             }
             boolean claimed = false;
-            boolean requeued = false;
             try {
                 // Claim the stream for the duration of this dispatch, the
                 // same way the poll-path dispatch does in
@@ -7489,7 +7536,6 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                         // dropping it.
                         scheduleStreamDispatch(
                                 (Ngtcp2SocketWrapper) socketWrapper, stream, event);
-                        requeued = true;
                         return;
                     }
                 }

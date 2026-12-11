@@ -32,13 +32,13 @@ import java.io.Serial;
  * stream (and a connection error on the encoder or decoder stream, which is
  * where {@code Http3ConnectionManager} maps it).
  */
-class QpackIntegerEncodingLimitException extends QpackValueTooLargeException {
+public class QpackIntegerEncodingLimitException extends QpackValueTooLargeException {
 
     @Serial
     private static final long serialVersionUID = 1L;
 
 
-    QpackIntegerEncodingLimitException(String msg) {
+    public QpackIntegerEncodingLimitException(String msg) {
         super(msg);
     }
 }

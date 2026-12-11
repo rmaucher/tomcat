@@ -188,7 +188,9 @@ public class QuicNativeMailbox {
     /**
      * Queues a task to run on the poll thread. The task must be a single fast
      * operation (one native call or one bookkeeping mutation) and must never
-     * block, since the poll thread is the only thread that drains the queue.
+     * block, since drains run single-threaded on the poll thread (or, after
+     * the poll loop has stopped, on the one thread the endpoint's confinement
+     * policy permits - see the class documentation).
      * <p>
      * Every submission kicks the endpoint's wake primitive so a task queued
      * while the poll thread waits in {@code poll(2)} is executed on the next
@@ -328,7 +330,9 @@ public class QuicNativeMailbox {
                         try {
                             taskFailureHandler.accept(t);
                         } catch (Throwable handlerFailure) {
-                            if (rethrown == null) {
+                            if (rethrown == null ||
+                                    (!(rethrown instanceof Error) &&
+                                    handlerFailure instanceof Error)) {
                                 rethrown = handlerFailure;
                             }
                         }
@@ -336,12 +340,14 @@ public class QuicNativeMailbox {
                         try {
                             ExceptionUtils.handleThrowable(t);
                         } catch (Throwable fatal) {
-                            if (rethrown == null) {
+                            if (rethrown == null ||
+                                    (!(rethrown instanceof Error) &&
+                                    fatal instanceof Error)) {
                                 rethrown = fatal;
                             }
                             continue;
                         }
-                        log.warn(sm.getString("mailbox.pollTaskError"), t);
+                        log.warn(sm.getString("mailbox.discardListenerError"), t);
                     }
                 }
             }

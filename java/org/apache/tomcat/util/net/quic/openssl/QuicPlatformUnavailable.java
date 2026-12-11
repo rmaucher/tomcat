@@ -26,14 +26,22 @@ import java.net.InetAddress;
  */
 final class QuicPlatformUnavailable extends QuicPlatformSupport {
 
-    private final String osName;
+    /**
+     * A label for the unavailable platform: an OS name, the rejected
+     * selector request, or a {@code PlatformId} name (diagnostics only).
+     */
+    private final String platformLabel;
     private final String arch;
     private final String reason;
 
-    QuicPlatformUnavailable(String osName, String arch, String reason) {
-        this.osName = osName;
+    QuicPlatformUnavailable(String platformLabel, String arch, String reason) {
+        this.platformLabel = platformLabel;
         this.arch = arch;
-        this.reason = java.util.Objects.requireNonNull(reason, "reason");
+        // A custom platform class may report itself unavailable without a
+        // reason. Do not turn that into a bare "NullPointerException: reason"
+        // in the operator-facing diagnostic; substitute a clear message.
+        this.reason = reason == null ?
+                "no reason supplied by the unavailable platform" : reason;
     }
 
     @Override
@@ -43,7 +51,7 @@ final class QuicPlatformUnavailable extends QuicPlatformSupport {
 
     @Override
     String name() {
-        return "unavailable:" + osName + "/" + arch;
+        return "unavailable:" + platformLabel + "/" + arch;
     }
 
     @Override

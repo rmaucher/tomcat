@@ -37,6 +37,7 @@ import org.apache.catalina.LifecycleState;
 import org.apache.catalina.connector.Connector;
 import org.apache.tomcat.util.net.SSLHostConfig;
 import org.apache.tomcat.util.net.SSLHostConfigCertificate;
+import org.apache.tomcat.util.net.SSLHostConfigPreSharedKey;
 
 /**
  * Tests for the QUIC endpoint certificate capabilities: SNI based
@@ -91,12 +92,14 @@ public class TestQuicCertificates extends Http3TestBase {
 
     @Test
     public void testMismatchedCertificateKeyFailsBind() throws Exception {
-        assumeAdvancedCertificates();
         // Two individually valid files whose key does not belong to the
         // certificate. Without a pairing check the connector would bind and
-        // fail every client handshake for this host later; the TCP OpenSSL
-        // path rejects such a pair at configuration time with
-        // SSL_CTX_check_private_key().
+        // fail every client handshake for this host later; the OpenSSL and
+        // ngtcp2 paths reject such a pair at configuration time with
+        // SSL_CTX_check_private_key(), and quiche's BoringSSL config does the
+        // same through SSL_CREDENTIAL_set1_private_key(). This case needs only
+        // a default-host PEM pair, which every transport supports, so it is
+        // deliberately not in the assumeAdvancedCertificates() set.
         SSLHostConfig host = pemHost(null, "quic-default-cert.pem",
                 "quic-sni-rsa-key.pem");
         Connector connector = newHttp3Connector(findFreeUdpPort(), host);
@@ -105,6 +108,33 @@ public class TestQuicCertificates extends Http3TestBase {
         getTomcatInstance().start();
         Assert.assertEquals("A mismatched certificate/key pair must fail "
                 + "the bind", LifecycleState.FAILED, connector.getState());
+    }
+
+
+    @Test
+    public void testQuicheRejectsPreSharedKeysAtBind() throws Exception {
+        Assume.assumeTrue("PSK rejection is quiche-specific",
+                endpointIsQuiche());
+
+        // quiche 0.30.1 exposes no pre-shared-key configuration in its C API,
+        // so a configured PSK must fail the bind rather than be silently
+        // dropped (which would remove PSK authentication from a mixed host or
+        // leave a PSK-only host with a misleading certificate error).
+        SSLHostConfig host = pemHost(null, "quic-default-cert.pem",
+                "quic-default-key.pem");
+        SSLHostConfigPreSharedKey psk = new SSLHostConfigPreSharedKey(host);
+        psk.setIdentity("tomcat-psk-test");
+        psk.setKey("0123456789abcdef0123456789abcdef"
+                + "0123456789abcdef0123456789abcdef");
+        psk.setDigest("SHA256");
+        host.addPreSharedKey(psk);
+
+        Connector connector = newHttp3Connector(findFreeUdpPort(), host);
+        getTomcatInstance().setConnector(connector);
+        getProgrammaticRootContext();
+        getTomcatInstance().start();
+        Assert.assertEquals("A PSK-configured host must fail the quiche bind",
+                LifecycleState.FAILED, connector.getState());
     }
 
 

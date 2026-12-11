@@ -49,9 +49,28 @@ final class Qpack {
      * for a Literal Field Line with Name Reference; an empty field value is
      * never emitted as an Indexed Field Line.
      */
-    static final HeaderField[] STATIC_TABLE;
+    private static final HeaderField[] STATIC_TABLE;
     static final int STATIC_TABLE_LENGTH;
 
+
+    /**
+     * Returns the static table entry at the given index (RFC 9204 Appendix A).
+     * The table is shared by every connection and must never be modified.
+     *
+     * @param index The static table index (0-based)
+     *
+     * @return The static table entry
+     *
+     * @throws IndexOutOfBoundsException If the index is outside the table
+     */
+    static HeaderField staticTableEntry(int index) {
+        if (index < 0 || index >= STATIC_TABLE.length) {
+            throw new IndexOutOfBoundsException(
+                    "Static table index " + index + " out of bounds for size " +
+                            STATIC_TABLE.length);
+        }
+        return STATIC_TABLE[index];
+    }
     static {
         HeaderField[] fields = new HeaderField[99];
         // RFC 9204 Appendix A - QPACK Static Table (0-based indexing)

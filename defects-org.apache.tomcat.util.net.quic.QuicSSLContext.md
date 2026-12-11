@@ -1,0 +1,38 @@
+# Review: org.apache.tomcat.util.net.quic.QuicSSLContext
+
+**Role:** A reporting-only `org.apache.tomcat.util.net.SSLContext` implementation for the QUIC endpoints. It holds nothing but one defensively-cloned `X509Certificate[]` chain (the chain configured for one `SSLHostConfigCertificate`) and exists so that in-tree consumers which read certificate data through `certificate.getSslContext()` — the Manager app's connector certificate/trusted-cert views, `AbstractEndpoint.logCertificate()` debug logging, `AbstractEndpoint.getPublicKey()`, and the expiry/reload checks in `SSLHostConfig.certificatesExpiringBefore()` (used by `TLSCertificateReloadListener`) — work for QUIC connectors whose real handshakes are performed natively (OpenSSL/quiche/ngtcp2 TLS stacks), where no Java SSLContext exists. All engine/socket/session-context/init operations throw `UnsupportedOperationException`; `destroy()` is a no-op. Verified against code: all three endpoints create one per certificate in `createSSLContext()` (QuicOpenSSLEndpoint.java:2097-2119, QuicheEndpoint.java:2226-2243, Ngtcp2Endpoint.java:2234-2264).
+
+**Reviewed:** 200 lines (full file). 2026-12-10.
+
+## Issues
+
+No issues found.
+
+### Areas checked (and why nothing is reportable)
+
+1. **All three backends use it consistently.** Each endpoint's `createSSLContext()` override generates a `QuicSSLContext` per `SSLHostConfigCertificate` (from `CertificateLoader.getCertificateChain()` for OpenSSL, `certManager.parseChain()` for quiche/ngtcp2) only when no operator-provided context exists (`sslContext == null || sslContext instanceof QuicSSLContext`), and marks it via `setSslContextGenerated()` so the base `unbind()`/`destroySsl()` lifecycle releases the generated chain but keeps a provided context (QuicOpenSSLEndpoint.java:2101-2116, QuicheEndpoint.java:2231-2240, Ngtcp2Endpoint.java:2252-2261). None of the three bypasses it for handshake purposes — handshakes use the natively loaded certificate material, which is exactly what the class javadoc (lines 35-60) claims.
+
+2. **Every in-tree consumer is null-safe against this context's documented outputs.**
+   - `ManagerServlet.getConnectorCerts` (ManagerServlet.java:1691-1704): `getCertificateChain(getServedAlias(cert))` — null chain handled ("certsNotAvailable").
+   - `ManagerServlet.getConnectorTrustedCerts` (ManagerServlet.java:1737-1751): `getAcceptedIssuers()` — null handled ("certsNotAvailable"), empty array handled separately; the javadoc's claim that null (vs. empty) distinguishes "unavailable" from "none configured" (lines 111-122) is accurate.
+   - `AbstractEndpoint.logCertificate` (AbstractEndpoint.java:666-685) and `getPublicKey` (AbstractEndpoint.java:867-877): null/empty chain handled.
+   - `SSLHostConfig.certificatesExpiringBefore` (SSLHostConfig.java:1595-1613, called by TLSCertificateReloadListener.java:163): null chain skipped.
+   - `AbstractEndpoint.releaseSSLContext` (AbstractEndpoint.java:926-936): calls `destroy()`, which is a safe no-op (no native resources held).
+
+3. **The `UnsupportedOperationException` methods are unreachable from in-tree code.** `createSSLEngine()` is only reached via `AbstractEndpoint.createSSLEngine(sniHostName, ...)` (AbstractEndpoint.java:736-749), which is called exclusively from `SecureNioChannel` (the NIO/JSSE path — SecureNioChannel.java:1008-1011); no QUIC endpoint creates a `SecureNioChannel`. `init()` is only called on freshly created SSLUtil contexts (SSLUtilBase.java:285-295) or on `javax.net.ssl.SSLContext` instances (JNDIRealm, WsWebSocketContainer) — never on a certificate's `getSslContext()`. No JMX MBean reads the certificate SSLContext (no matches in `org.apache.catalina.mbeans`), confirming the javadoc claim "this context is not a JMX source" (line 46). `getServerSessionContext()`, `getServerSocketFactory()`, `getSupportedSSLParameters()` have no callers on this path.
+
+4. **Defensive copying / thread safety.** The constructor clones the input array (line 81) and `getCertificateChain()` clones on every return (line 107), so neither caller mutation nor returned-array mutation can corrupt the reported chain (covered by TestQuicSSLContext.java:50-75). The only instance field is final; all methods are stateless → thread-safe for the concurrent Manager/JMX/expiry readers.
+
+5. **Alias handling.** `getCertificateChain(String)` intentionally ignores the alias and returns the one chain (lines 86-108); the default `SSLContext.getServedAlias()` (SSLContext.java:145-163) resolves to `certificate.getCertificateKeyAliasOrDefault()` (never null, SSLHostConfigCertificate.java:349-350) with no key managers registered, so every consumer path yields a non-null alias and the correct per-certificate chain. The per-certificate (not per-transport) reporting semantics match the expiry-monitoring use case; the javadoc's caveat that the reported chain "is not necessarily the chain a transport presents" (lines 51-54) is honest and matches the OpenSSL SNI/key-type selection and quiche single-default-certificate behaviour.
+
+6. **Resource/message plumbing.** The `quicSslContext.nullChain` message key exists (java/org/apache/tomcat/util/net/quic/LocalStrings.properties:26), so the null-chain warning (line 79) cannot throw `MissingResourceException`. The null-chain constructor branch is reachable (`CertificateLoader.getCertificateChain` returns null on read failure, CertificateLoader.java:894-908; `QuicheCertificateManager.parseChain` likewise, QuicheCertificateManager.java:1012-1038).
+
+7. **Security posture.** The class exposes no handshake material, performs no TLS state initialization, and cannot be used to weaken negotiation (all capability methods throw). It cannot be confused with a real context by any in-tree code path. No context-sharing mistake is possible: one instance per certificate, immutable content.
+
+## Verified non-issues
+
+- **Operator-provided SSLContext kept for QUIC connectors is silently ignored for handshake config on quiche/ngtcp2 but warned about on OpenSSL** — the warning (`quicEndpoint.providedSslContextIgnored`, QuicOpenSSLEndpoint.java:2110-2116) lives in the endpoint file, not here; behaviour divergence is cosmetic (all three keep the provided context for reporting consumers and use native material for handshakes). Not a defect of this class.
+- **`getCertificateChain` returning the same chain for any alias could mislead alias-aware consumers** — dismissed: the only alias-sensitive consumers (ManagerServlet, AbstractEndpoint) pass the result of `getServedAlias()` and only read the chain; per-certificate contexts make the chain correct per entry; documented and tested (TestQuicSSLContext.testAliasIndependence).
+- **`getAcceptedIssuers()` returning null could NPE a caller** — dismissed: the sole in-tree caller (ManagerServlet.java:1741-1743) explicitly handles null; javadoc documents the null contract.
+- **Shallow `clone()` shares `X509Certificate` instances** — dismissed: `X509Certificate` is immutable in practice (encoded form fixed at construction); no caller can mutate certificate data through the returned references.
+- **Stale javadoc claims** — all checked claims verified accurate: the three named endpoints (lines 36-39), the three named consumers (lines 41-45, all confirmed in code), "not a JMX source" (line 46, no MBean consumers), the per-transport cipher reporting described for `getSupportedSSLParameters()` (lines 189-194, matches QuicOpenSSLEndpoint.refreshTlsInformation:2134-2145, QuicheEndpoint DEFAULT_CIPHER_SUITES:2209-2213, Ngtcp2Endpoint:2236-2250), and the OpenSSL-SNI vs quiche-single-certificate selection note (lines 91-95).

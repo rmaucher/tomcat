@@ -1146,6 +1146,14 @@ public final class QuicheBindings {
             throw new IllegalArgumentException(
                     "scid must be a non-NULL buffer of at least scid_len bytes");
         }
+        // quiche writes a uint64_t through scidSeqOut without a length; a
+        // shorter or NULL buffer is an out-of-bounds native write. Validate the
+        // write target like the two read inputs above.
+        if (scidSeqOut == null || scidSeqOut.equals(MemorySegment.NULL) ||
+                scidSeqOut.byteSize() < 8) {
+            throw new IllegalArgumentException(
+                    "scidSeqOut must be a non-NULL 8-byte buffer");
+        }
         try {
             return (int) quiche_conn_new_scid$handle.invokeExact(conn, scid, scidLen,
                     resetToken, retireIfNeeded, scidSeqOut);
@@ -1564,7 +1572,6 @@ public final class QuicheBindings {
     static final int MSG_TRUNC = 0x20;
 
     static final int SOL_SOCKET = 1;
-    static final int SO_REUSEADDR = 2;
     // Linux values (BSD uses 0x1012/0x1011): SO_RCVBUF=8, SO_SNDBUF=7
     static final int SO_RCVBUF = 8;
     static final int SO_SNDBUF = 7;
@@ -2017,10 +2024,11 @@ public final class QuicheBindings {
             } else if (level == SOL_UDP && type == UDP_GRO) {
                 // Coalesced GRO read: every segment but the last has this
                 // exact size; the read cannot be split without it. Linux
-                // writes the kernel gso_size as a 32-bit int; accept the
-                // 16-bit form as well for older/alternate providers. Reading
-                // the native width (rather than assuming the low half of an
-                // int) also works on big-endian LP64.
+                // writes the kernel gso_size as a 32-bit int (the 16-bit
+                // fallback below is unreachable on current Linux kernels but
+                // retained for alternate providers). Reading the native width
+                // (rather than assuming the low half of an int) also works on
+                // big-endian LP64.
                 if (cmsgLen >= CMSG_HEADER_SIZE + 4) {
                     groSegOut[0] = cbuf.get(ValueLayout.JAVA_INT,
                             off + CMSG_DATA_OFFSET);
@@ -2238,6 +2246,9 @@ public final class QuicheBindings {
             for (int i = 0; i < 4; i++) {
                 sa.set(ValueLayout.JAVA_BYTE, 4 + i, bytes[i]);
             }
+            // Zero sin_zero (bytes 8..15) so a reused buffer cannot carry a
+            // previous sockaddr's tail (parseRecvCmsgs does the same).
+            sa.set(ValueLayout.JAVA_LONG, 8, 0L);
             return 16;
         }
         sa.set(ValueLayout.JAVA_SHORT, 0, (short) AF_INET6);
@@ -2541,9 +2552,9 @@ public final class QuicheBindings {
                         fillSockaddr(saGro, new InetSocketAddress("127.0.0.1", 0));
                         if (bind(plain, saPlain, 16) == 0 && bind(groSock, saGro, 16) == 0) {
                             // The ephemeral port arrives back only via
-                            // getsockname(): an FFM downcall does not propagate
-                            // bind(2)'s sockaddr write-back to the caller's
-                            // segment, so reading the port off the bind argument
+                            // getsockname(): bind(2) takes the sockaddr as an
+                            // input and does not write the assigned port back
+                            // into it, so reading the port off the bind argument
                             // would see 0 and every send to it EINVALs (exactly
                             // how this probe once mis-verdicted a GSO-capable
                             // host as incapable).

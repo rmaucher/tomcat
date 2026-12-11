@@ -108,7 +108,10 @@ public interface QuicConnection {
      * An empty string is returned both when
      * the peer sent no server name and when the value could not be obtained;
      * the two cases cannot be distinguished here, so callers must treat an
-     * empty result as "no usable server name".
+     * empty result as "no usable server name". Implementations sanitize the
+     * client-controlled value: a malformed name (out-of-range length, control
+     * or non-ASCII characters) is treated like a missing SNI and reported as
+     * an empty string.
      *
      * @return The requested host name, or an empty string if none was sent
      *         or the value could not be determined; never {@code null}
@@ -167,8 +170,9 @@ public interface QuicConnection {
      * <p>
      * Must be called on the transport thread: writes to a native stream are
      * not thread-safe. The stop thread's shutdown-drain may call it after the
-     * poll loop has stopped (the OpenSSL implementation documents and relies
-     * on that extension). The bytes to write are taken from {@code data}'s
+     * poll loop has stopped (the OpenSSL and quiche implementations document
+     * and rely on that extension; ngtcp2's shutdown drain does not flush
+     * protocol data). The bytes to write are taken from {@code data}'s
      * current position to its limit; on return the position has advanced by
      * exactly the number of accepted bytes - the return value - which may
      * be a prefix of the buffer. A caller that retries must re-present the

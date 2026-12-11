@@ -195,8 +195,35 @@ public class Http3ConnectionManager implements QuicConnectionManager {
      */
     public Http3ConnectionManager(AbstractHttp3Protocol protocol) {
         this.protocol = protocol;
-        this.settingsQpackMaxTableCapacity =
+        long configuredQpackMaxTableCapacity =
                 Constants.clampToNonNegativeInt(protocol.getQpackMaxTableCapacity());
+        // The per-stream read buffer is the retention window for a partial
+        // QPACK instruction. The largest instruction the decoder accepts is
+        // bounded by QpackDecoder.encodedLiteralBudget(capacity): an entry's
+        // name and value may encode to ceil(30N/8)+ceil(30M/8) <=
+        // 15/4*(capacity-32)+2 bytes (RFC 9204 Sections 3.2.1 and 4.1.1)
+        // plus a small instruction/name-length overhead (RFC 9204 Section
+        // 4.3.3). Clamp the advertised SETTINGS_QPACK_MAX_TABLE_CAPACITY so
+        // a conformant peer's largest legal Insert still fits the window
+        // instead of letting the connection fail with H3_EXCESSIVE_LOAD.
+        long instructionWindow = protocol.getQuicEndpoint().getReadBufferSize();
+        long maxCapacityFitting = instructionWindow <= 20 ? 0 :
+                (instructionWindow - 20) * 4 / 15 + 32;
+        if (configuredQpackMaxTableCapacity > maxCapacityFitting) {
+            log.warn(sm.getString("http3ConnectionManager.qpackCapacityClamped",
+                    Long.valueOf(configuredQpackMaxTableCapacity),
+                    Long.valueOf(instructionWindow),
+                    Long.valueOf(maxCapacityFitting)));
+            this.settingsQpackMaxTableCapacity = maxCapacityFitting;
+        } else {
+            this.settingsQpackMaxTableCapacity = configuredQpackMaxTableCapacity;
+        }
+        // The clamp above is computed once, at connection creation. Lowering
+        // the endpoint's readBufferSize at runtime (for example via JMX) does
+        // not recompute it for established connections; a conformant peer's
+        // then-legal Insert can no longer be re-assembled and the connection
+        // fails with H3_EXCESSIVE_LOAD (fail-closed, admin-triggered). Treat
+        // readBufferSize as a start-time setting for HTTP/3 endpoints.
         this.settingsQpackBlockedStreams = protocol.getQpackBlockedStreams();
         long maxFieldSectionSize = protocol.getMaxFieldSectionSize();
         this.settingsMaxFieldSectionSize =
@@ -321,7 +348,11 @@ public class Http3ConnectionManager implements QuicConnectionManager {
                 // buffer. The buffer is the entire retention window for a
                 // partial frame, so a varint that cannot complete from it
                 // never will: fail the connection instead of stalling the
-                // stream forever (H3_EXCESSIVE_LOAD).
+                // stream forever (H3_EXCESSIVE_LOAD). Normally unreachable
+                // (a partial varint retains at most 7 bytes and the bundled
+                // transports use at least 1024-byte buffers), but reachable
+                // when the endpoint readBufferSize is configured below 1024
+                // (allowed on the quiche transport), so keep the guard.
                 data.position(sp);
                 if (data.limit() - sp >= data.capacity()) {
                     throw partialDataTooLarge(streamId);
@@ -821,6 +852,11 @@ public class Http3ConnectionManager implements QuicConnectionManager {
                 // The buffer is the entire retention window, so a header
                 // that cannot complete from it never will: fail the
                 // connection instead of stalling the stream (H3_EXCESSIVE_LOAD).
+                // Normally unreachable (a partial two-varint header retains at
+                // most 15 bytes and the bundled transports use at least
+                // 1024-byte buffers), but reachable when the endpoint
+                // readBufferSize is configured below 1024 (allowed on the
+                // quiche transport), so keep the guard.
                 data.position(sp);
                 if (data.limit() - sp >= data.capacity()) {
                     throw partialDataTooLarge(streamId);

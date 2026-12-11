@@ -272,6 +272,11 @@ public final class Constants {
      * RFC 9114 Section 7.2.5 defines it as a request-stream frame sent by
      * servers, not a control-stream frame; a client that sends it is rejected
      * separately by {@link #isForbiddenOnRequestStream(long)}.
+     * <p>
+     * This set is currently coextensive with {@link #isKnownClientControlFrame(long)},
+     * but the two answer different questions (confined to the control stream
+     * vs. implemented by this server); they may legitimately diverge when a
+     * control-stream frame type is added. Extend both deliberately.
      *
      * @param frameType The frame type to classify
      *
@@ -312,6 +317,11 @@ public final class Constants {
      * Checks whether a frame type is one this implementation parses on the
      * client control stream (as opposed to an unknown value that must be
      * ignored, RFC 9114 Section 9).
+     * <p>
+     * This set is currently coextensive with {@link #isControlStreamOnlyFrame(long)};
+     * when adding a control-stream frame type, update both predicates
+     * deliberately (the two sets may diverge for unimplemented
+     * control-stream-only frames).
      *
      * @param frameType The frame type to classify
      *

@@ -50,8 +50,7 @@ import org.apache.tomcat.util.res.StringManager;
  * so there is no real SSLContext behind it. This context therefore only reports the
  * configured certificate data: {@link #getCertificateChain(String)} returns
  * the chain configured for the certificate this context was created for,
- * which is not necessarily the chain a transport presents (see
- * {@link #getCertificateChain(String)}) and
+ * which is not necessarily the chain a transport presents, and
  * {@link #getAcceptedIssuers()} returns {@code null} (unavailable): client-certificate
  * trust material is per host and is applied natively at handshake time, not
  * exposed through this reporting-only context. Any other method that would

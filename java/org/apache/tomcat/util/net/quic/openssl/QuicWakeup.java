@@ -119,11 +119,13 @@ final class QuicWakeup {
      *         wait failed. The OpenSSL transport deliberately reports
      *         POLLERR/POLLHUP/POLLNVAL as a failure only when nothing readable
      *         was reported (the endpoint treats the negative result as a
-     *         backoff); the ngtcp2 twin reports POLLNVAL as a wait failure
-     *         unconditionally, while the quiche twin applies the same
-     *         nothing-readable-only rule as this transport. The behaviour now
-     *         lives in {@code QuicLinuxPlatformSupport.LinuxWakeup.await()};
-     *         this class no longer contains any poll-event logic.
+     *         backoff), while the ngtcp2 and quiche twins treat
+     *         POLLERR/POLLHUP as readable and report POLLNVAL as a wait
+     *         failure only when no other descriptor is ready (see the
+     *         divergence comment in
+     *         {@code QuicLinuxPlatformSupport.LinuxWakeup.await()}). The
+     *         behaviour lives in that delegate; this class contains no
+     *         poll-event logic.
      */
     int await(long timeoutMs) {
         if (closed) {
@@ -152,11 +154,13 @@ final class QuicWakeup {
     /**
      * Releases the platform wake object and its native scratch memory. Must be
      * called only once the poll loop has stopped.
+     * <p>
+     * Stops kicks immediately and forwards to the delegate. The delegate is
+     * idempotent once the eventfd has been released and retries the descriptor
+     * release on later calls if {@code close(2)} failed, so a failed close is
+     * not leaked with the {@code closed} flag acting as a release marker.
      */
     void close() {
-        if (closed) {
-            return;
-        }
         closed = true;
         delegate.close();
     }

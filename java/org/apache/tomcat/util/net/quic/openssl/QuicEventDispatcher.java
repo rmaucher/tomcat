@@ -40,13 +40,16 @@ final class QuicEventDispatcher {
     // Composite masks mirroring SSL_poll(3): an item is serviced by the
     // highest-priority bucket whose mask intersects its revents.
     //
-    // F is part of the ERROR composite even though the endpoint handles it
-    // before calling classify(): per SSL_poll(3) it is one of the error
-    // flags. A revents mask that carries F together with a more specific
-    // error flag (EL/EC/ECD/ER/EW) is classified by that specific flag; F
-    // yields ERROR_OTHER only when it is the sole error flag set. ERROR_OTHER
-    // is deliberately not counted as progress, so the sweep backs off instead
-    // of spinning on an item SSL_poll() could not poll.
+    // F is part of the ERROR composite even though the endpoint evicts F
+    // items before calling classify(). Within the ERROR bucket, EC/ECD are
+    // claimed first (CONNECTION_CLOSE), then ER/EW (STREAM_ERROR); anything
+    // else in the bucket yields ERROR_OTHER for a non-listener (a mask
+    // carrying only EL and/or F) and LISTENER_ERROR for the listener (any
+    // error flag). Including F keeps the pure function total for a caller
+    // that forgets to filter it; F makes the SSL_poll() call itself fail,
+    // which SSL_poll(3) distinguishes from a resource exception condition.
+    // ERROR_OTHER is deliberately not counted as progress, so the sweep backs
+    // off instead of spinning on an item SSL_poll() could not poll.
     private static final long SSL_POLL_ERROR = QuicPoll.SSL_POLL_EVENT_F |
             QuicPoll.SSL_POLL_EVENT_EL |
             QuicPoll.SSL_POLL_EVENT_EC |
@@ -82,10 +85,12 @@ final class QuicEventDispatcher {
         /** A connection or stream reported a read/write error (ER/EW). */
         STREAM_ERROR(true),
         /**
-         * An error bucket was hit that none of the specific handlers claims
-         * (for example a non-listener EL with no EC/ECD/ER/EW). Nothing runs,
-         * so it must not count as progress; otherwise a persistent
-         * level-triggered flag would keep the poll loop spinning.
+         * Defensive fallback: with the current caller (which evicts F items
+         * before classification) and SSL_poll(3)'s guarantees (EL is never
+         * raised on non-listeners; EC/ECD only on connections; ER/EW only on
+         * streams), no mask reported by OpenSSL can currently reach this. It
+         * exists so that an unexpected or future error flag degrades to
+         * no-progress backoff instead of an unclassified spin.
          */
         ERROR_OTHER(false),
         INCOMING_CONNECTION(true),

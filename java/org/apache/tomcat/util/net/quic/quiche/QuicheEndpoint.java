@@ -2132,8 +2132,8 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
         // by unbind() (via releaseBindResources()) after the poll thread and
         // the connections are gone.
         // The base closeServerSocketGraceful() stops an acceptor; QUIC has no
-        // acceptor, so pause the endpoint here instead. handleIncomingConnection
-        // and Http3Processor then refuse new connections/streams during the
+        // acceptor, so pause the endpoint here instead. The demux path and
+        // Http3Processor then refuse new connections/streams during the
         // graceful window while existing requests drain.
         paused = true;
     }
@@ -2503,18 +2503,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
 
 
     /**
-     * Wakes the poll loop so it runs a full recv/sweep/send pass promptly.
-     * This is the quiche equivalent of pumping the OpenSSL engine: packet
-     * I/O and stream readiness are only computed by the loop itself.
-     */
-    void kickPollLoop() {
-        kickPollLoop(null);
-    }
-
-
-    /**
-     * Wakes the poll loop to sweep one specific connection (see
-     * {@link #kickPollLoop()} for the full-pass variant).
+     * Wakes the poll loop to sweep one specific connection.
      */
     void kickPollLoop(QuicheConnectionWrapper conn) {
         submitConnPollTask(conn, () -> {
@@ -3618,6 +3607,14 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
                 // minimum is a Tomcat demux policy so a client-chosen DCID
                 // cannot collide with the server's own short-minted IDs;
                 // RFC 9000 Section 7.2 imposes no such minimum.
+                // A spec-compliant client may use a shorter DCID; make the
+                // resulting drop observable instead of a silent blackhole.
+                if (initial && log.isDebugEnabled()) {
+                    log.debug("Dropping Initial with a destination connection " +
+                            "ID shorter than the 8-byte Tomcat demux minimum " +
+                            "from " + QuicheBindings.readSockaddr(saFrom,
+                                    QuicheBindings.sockaddrLength(saFrom)));
+                }
                 return;
             }
             if (pendingConns.size() >= pendingLimit()) {
@@ -3823,6 +3820,16 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
         // here (mintedScid is its buffer; CidKey copies it).
         CidKey scidKey = new CidKey(mintedScid, SERVER_CID_LEN);
         CidKey odcidKey = new CidKey(hdrDcid, (int) dcidLen);
+        if (cidMap.containsKey(scidKey)) {
+            // Astronomically unlikely at 16 random bytes, but never shadow
+            // another connection's CID silently. The accept-path SCID is
+            // minted natively, so unlike issueAdditionalScid() it cannot be
+            // regenerated here; log the collision for diagnosis.
+            if (log.isDebugEnabled()) {
+                log.debug("Accept-path SCID collision for " + scidKey +
+                        "; the existing mapping is replaced");
+            }
+        }
         cidMap.put(scidKey, conn);
         conn.addCid(scidKey);
         if (cidMap.putIfAbsent(odcidKey, conn) == null) {
@@ -3990,6 +3997,13 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
         long rc = recvIntoConn(conn.getConn(), len, toSeg, toLen);
         if (rc < 0 && rc != QuicheBindings.QUICHE_ERR_DONE) {
             noteConnectionError(conn, rc, "recv");
+        } else if (conn.isClosing() &&
+                QuicheBindings.quiche_conn_is_draining(conn.getConn())) {
+            // RFC 9000 Section 10.2.1: quiche ignores incoming packets once it
+            // is draining, so re-send the cached CONNECTION_CLOSE in response
+            // (rate-limited). The connection is reclaimed when quiche's
+            // draining timer expires (quiche_conn_is_closed()).
+            retransmitClose(conn, len, toSeg, toLen);
         }
     }
 
@@ -5738,6 +5752,36 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
 
 
     /**
+     * Re-sends the cached CONNECTION_CLOSE packet in response to a packet
+     * received on a draining connection (RFC 9000 Section 10.2.1), using the
+     * ngtcp2 reference server's close_wait_ anti-amplification accounting. The
+     * cached bytes are queued on the connection's pending-send queue so an
+     * EAGAIN is retried by the normal sweep.
+     *
+     * @param conn        The draining connection
+     * @param receivedLen The size of the received datagram
+     * @param to          The peer address of the received datagram
+     * @param toLen       The peer address length
+     */
+    private void retransmitClose(QuicheConnectionWrapper conn, int receivedLen,
+            MemorySegment to, int toLen) {
+        byte[] closePacket = conn.retransmitClose(receivedLen);
+        if (closePacket == null) {
+            return;
+        }
+        byte[] toBytes = new byte[toLen];
+        MemorySegment.copy(to, ValueLayout.JAVA_BYTE, 0, toBytes, 0, toLen);
+        ArrayDeque<QuicheConnectionWrapper.PendingSend> pending = conn.pendingSends();
+        pending.addLast(new QuicheConnectionWrapper.PendingSend(closePacket,
+                toBytes, toLen, null));
+        while (pending.size() > QuicheConnectionWrapper.MAX_PENDING_SENDS) {
+            pending.pollFirst();
+        }
+        flushSend(conn);
+    }
+
+
+    /**
      * Flushes a connection until quiche has no more output for this pass or
      * the deadline passes. A single {@link #flushSend(QuicheConnectionWrapper)}
      * call stops after its per-connection packet budget even when the pending
@@ -5896,6 +5940,17 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
                     break;
                 }
                 n0 = (int) n;
+                // The packet emitted once close() has been called is the
+                // CONNECTION_CLOSE (quiche then enters draining); cache it so
+                // the endpoint can re-send it on received packets
+                // (RFC 9000 Section 10.2.1).
+                if (conn != null && conn.isClosing() &&
+                        QuicheBindings.quiche_conn_is_draining(conn.getConn())) {
+                    byte[] closeBytes = new byte[n0];
+                    MemorySegment.copy(batchSlots, ValueLayout.JAVA_BYTE, 0,
+                            closeBytes, 0, n0);
+                    conn.captureClosePacket(closeBytes);
+                }
             }
             int toLen = sendInfo.get(ValueLayout.JAVA_INT, QuicheBindings.SEND_INFO_TO_LEN);
             MemorySegment to;

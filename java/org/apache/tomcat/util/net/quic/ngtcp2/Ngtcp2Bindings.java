@@ -66,6 +66,19 @@ import org.apache.tomcat.util.openssl.openssl_h;
  * 1.26, so that acceptance is a runtime-gate policy, not a separately proven
  * 1.26 layout. Re-validate these constants before widening the gate if a
  * header changes a slice.
+ * <p>
+ * The crypto backend manipulates the {@code SSL} objects created by Tomcat's
+ * {@code openssl_h} bindings (the same bindings used by the OpenSSL QUIC
+ * transport), so {@code libngtcp2_crypto_ossl} must be linked against the
+ * same OpenSSL major version that {@code openssl_h} resolves at runtime. A
+ * mixed pairing (for example an OpenSSL 4 {@code libssl.so.4} providing the
+ * SSL objects while the system {@code libngtcp2_crypto_ossl} is linked
+ * against OpenSSL 3 {@code libssl.so.3}) passes every availability check but
+ * crashes the JVM with a SIGSEGV inside {@code SSL_set_quic_tls_cbs} on the
+ * first connection, because the foreign {@code SSL} struct layout is not
+ * compatible. There is no safe in-process probe for this mismatch; the
+ * deployment must pair the libraries (see {@code run-http3-tests.sh} for the
+ * two supported pairings).
  */
 public final class Ngtcp2Bindings {
 
@@ -150,6 +163,13 @@ public final class Ngtcp2Bindings {
     private static final int NGTCP2_ERR_STREAM_NOT_FOUND = -220;
     static final int NGTCP2_ERR_CLOSING = -223;
     static final int NGTCP2_ERR_DRAINING = -224;
+    /**
+     * Fallback closing window (nanoseconds) used when the native PTO is not
+     * available (for example a pre-handshake close on an older ngtcp2 or a
+     * binding without a PTO symbol). The reference server uses 3 x PTO2; this
+     * bound keeps the connection reclaimable in every case.
+     */
+    private static final long DEFAULT_CLOSING_WINDOW_NS = 3_000_000_000L;
     static final int NGTCP2_ERR_RETRY = -231;
     static final int NGTCP2_ERR_DROP_CONN = -232;
     static final int NGTCP2_ERR_IDLE_CLOSE = -238;
@@ -404,6 +424,12 @@ public final class Ngtcp2Bindings {
     private static final MethodHandle ngtcp2ConnGetExpiry$handle = createHandle(
             "ngtcp2_conn_get_expiry",
             FunctionDescriptor.of(ValueLayout.JAVA_LONG, openssl_h.C_POINTER));
+    private static final MethodHandle ngtcp2ConnGetPto2$handle =
+            createOptionalHandle("ngtcp2_conn_get_pto2",
+                    FunctionDescriptor.of(ValueLayout.JAVA_LONG, openssl_h.C_POINTER));
+    private static final MethodHandle ngtcp2ConnGetPto$handle =
+            createOptionalHandle("ngtcp2_conn_get_pto",
+                    FunctionDescriptor.of(ValueLayout.JAVA_LONG, openssl_h.C_POINTER));
     private static final MethodHandle ngtcp2ConnUpdatePktTxTime$handle = createHandle(
             "ngtcp2_conn_update_pkt_tx_time",
             FunctionDescriptor.ofVoid(openssl_h.C_POINTER, ValueLayout.JAVA_LONG));
@@ -768,6 +794,19 @@ public final class Ngtcp2Bindings {
          */
         volatile boolean closeWritten;
         volatile boolean closeSent;
+        /*
+         * Cached CONNECTION_CLOSE packet bytes. ngtcp2_conn_write_pkt()
+         * refuses to write in CLOSING (NGTCP2_ERR_CLOSING), so the endpoint
+         * re-sends these bytes itself on incoming packets (RFC 9000 Section
+         * 10.2.1) until closingDeadline, mirroring the ngtcp2 reference
+         * server's conn_closebuf_/close_wait_ logic.
+         */
+        byte[] closePacket;
+        long closingDeadline;
+        long closeBytesRecv;
+        int closeNumPktsRecv;
+        long closeBytesSent;
+        int closeNextPktsRecv = 1;
         volatile boolean closeApp;
         volatile long closeError;
         volatile String closeReason;
@@ -1257,8 +1296,7 @@ public final class Ngtcp2Bindings {
     static int ngtcp2_header_info(MemorySegment pkt, long len, int shortDcidLen,
             MemorySegment versionOut, MemorySegment typeOut, MemorySegment scidOut,
             MemorySegment scidLenInOut, MemorySegment dcidOut,
-            MemorySegment dcidLenInOut, MemorySegment tokenOut, MemorySegment tokenLenInOut,
-            MemorySegment vcScratch) {
+            MemorySegment dcidLenInOut, MemorySegment vcScratch) {
         try {
             MemorySegment vc = vcScratch;
             int rc = (int) ngtcp2PktDecodeVersionCid$handle.invokeExact(vc, pkt, len,
@@ -1305,9 +1343,6 @@ public final class Ngtcp2Bindings {
                 type = FACADE_PKT_SHORT;
             }
             typeOut.set(ValueLayout.JAVA_BYTE, 0, (byte) type);
-            if (tokenLenInOut != null) {
-                tokenLenInOut.set(ValueLayout.JAVA_LONG, 0, 0L);
-            }
             return 0;
         } catch (Throwable t) {
             // Distinct from -1 (malformed/oversized header): a binding
@@ -1420,6 +1455,20 @@ public final class Ngtcp2Bindings {
                         // yet: sendLoop() marks it sent only after sendmsg()
                         // accepted it (or its parked retry drained).
                         st.closeWritten = true;
+                        // Cache the generated close packet: the library refuses
+                        // write_pkt() in CLOSING, so the endpoint re-sends these
+                        // bytes itself (RFC 9000 Section 10.2.1). Bound the
+                        // closing window like the ngtcp2 reference server
+                        // (3 x PTO2).
+                        byte[] closeBytes = new byte[(int) n];
+                        dest.asSlice(0, n).asByteBuffer().get(closeBytes);
+                        st.closePacket = closeBytes;
+                        long pto2 = ngtcp2_conn_get_pto2(st.conn);
+                        long window = pto2 > 0 ?
+                                (pto2 > Long.MAX_VALUE / 3 ? Long.MAX_VALUE : 3 * pto2) :
+                                DEFAULT_CLOSING_WINDOW_NS;
+                        st.closingDeadline = safeAdd(now(), window);
+                        st.closeNextPktsRecv = 1;
                         updatePktTxTime(st.conn);
                         fillSendInfo(st, sendInfo);
                         return n;
@@ -2138,10 +2187,10 @@ public final class Ngtcp2Bindings {
     static boolean ngtcp2_conn_is_closed(MemorySegment conn) {
         ConnState st = state(conn);
         if (st != null && !st.peerErrorSet && !st.closeQueued && !st.closeWritten &&
-                (st.closed || connInClosing(conn))) {
+                (st.closed || connInClosing(conn) || connInDraining(conn))) {
             capturePeerError(st);
         }
-        return st == null || st.closed || connInClosing(conn);
+        return st == null || st.closed || connInDraining(conn) || closeWindowExpired(st);
     }
 
     /**
@@ -2168,8 +2217,89 @@ public final class Ngtcp2Bindings {
         ConnState st = state(conn);
         if (st != null && st.closeWritten && !st.closeSent) {
             st.closeSent = true;
-            st.closed = true;
+            // Deliberately do NOT set st.closed: the connection stays in
+            // CLOSING so the cached close can be retransmitted until
+            // closingDeadline (RFC 9000 Section 10.2.1).
         }
+    }
+
+
+    /**
+     * Whether the bounded closing window (3 x PTO2, matching the ngtcp2
+     * reference server) has elapsed for a locally generated close.
+     *
+     * @param st The connection state
+     *
+     * @return {@code true} if the closing window has expired
+     */
+    private static boolean closeWindowExpired(ConnState st) {
+        return st.closeWritten && st.closingDeadline != 0 &&
+                now() >= st.closingDeadline;
+    }
+
+
+    /**
+     * Returns the closing-window deadline (in {@code System.nanoTime()}
+     * units), or 0 when no locally generated close is in progress.
+     *
+     * @param conn The ngtcp2 connection
+     *
+     * @return The closing deadline, or 0
+     */
+    static long ngtcp2_conn_close_deadline(MemorySegment conn) {
+        ConnState st = state(conn);
+        return st == null || !st.closeWritten ? 0 : st.closingDeadline;
+    }
+
+
+    /**
+     * Returns the cached CONNECTION_CLOSE bytes when RFC 9000 Section 10.2.1
+     * requires a retransmission in response to a received packet, applying the
+     * ngtcp2 reference server's close_wait_ anti-amplification accounting.
+     *
+     * @param conn    The ngtcp2 connection
+     * @param recvLen The size of the received datagram
+     *
+     * @return The cached close packet to re-send, or {@code null} if no
+     *         retransmission is due
+     */
+    static byte[] ngtcp2_conn_close_retransmit(MemorySegment conn, int recvLen) {
+        ConnState st = state(conn);
+        if (st == null || st.closePacket == null || !st.closeSent ||
+                st.closed || connInDraining(conn) || closeWindowExpired(st)) {
+            return null;
+        }
+        st.closeBytesRecv += recvLen;
+        st.closeNumPktsRecv++;
+        long sentCredit = st.closeBytesSent + st.closePacket.length;
+        long recvCredit = st.closeBytesRecv > Long.MAX_VALUE / 3 ?
+                Long.MAX_VALUE : st.closeBytesRecv * 3;
+        if (st.closeNumPktsRecv < st.closeNextPktsRecv || recvCredit < sentCredit) {
+            return null;
+        }
+        st.closeBytesSent = sentCredit;
+        st.closeNextPktsRecv *= 2;
+        return st.closePacket;
+    }
+
+
+    private static long ngtcp2_conn_get_pto2(MemorySegment conn) {
+        MethodHandle handle = ngtcp2ConnGetPto2$handle != null ?
+                ngtcp2ConnGetPto2$handle : ngtcp2ConnGetPto$handle;
+        if (handle == null) {
+            return 0;
+        }
+        try {
+            return (long) handle.invokeExact(conn);
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+
+    private static long safeAdd(long a, long b) {
+        long r = a + b;
+        return ((a ^ r) & (b ^ r)) < 0 ? Long.MAX_VALUE : r;
     }
 
     /**
@@ -2544,7 +2674,14 @@ public final class Ngtcp2Bindings {
         try {
             ConnState st = stateFromUserData(userData);
             if (st == null) {
-                return NGTCP2_ERR_CALLBACK_FAILURE;
+                // A raw rejection connection (rejectIncoming()) has no
+                // registered wrapper. A standard HTTP/3 first flight can carry
+                // a STREAM frame while such a connection is being rejected;
+                // returning NGTCP2_ERR_CALLBACK_FAILURE (-502) here aborts
+                // read_pkt with the code this codebase reserves for
+                // fail-the-whole-generation binding failures. Discard the data
+                // like the sibling callbacks do.
+                return 0;
             }
             StreamState ss = st.stream(Long.valueOf(id));
             ss.nativeOpen = true;
@@ -2974,6 +3111,29 @@ public final class Ngtcp2Bindings {
             return Linker.nativeLinker().downcallHandle(addr, desc);
         } catch (Throwable e) {
             MISSING_SYMBOLS.add(symbol);
+            return null;
+        }
+    }
+
+
+    /**
+     * Resolves an optional native symbol: unlike {@link #createHandle}, a
+     * missing symbol does not mark the endpoint unavailable, so a version
+     * difference (for example {@code ngtcp2_conn_get_pto2} appearing after
+     * 1.16) can be handled with a fallback instead of disabling the transport.
+     */
+    private static MethodHandle createOptionalHandle(String symbol,
+            FunctionDescriptor desc) {
+        try {
+            if (NGTCP2_LOOKUP == null) {
+                return null;
+            }
+            MemorySegment addr = NGTCP2_LOOKUP.find(symbol).orElse(null);
+            if (addr == null) {
+                return null;
+            }
+            return Linker.nativeLinker().downcallHandle(addr, desc);
+        } catch (Throwable e) {
             return null;
         }
     }

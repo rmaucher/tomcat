@@ -133,7 +133,7 @@ public interface QuicProtocol {
 
     /**
      * Returns whether the given ALPN-negotiated protocol identifier (the
-     * result of the TLS ALPN negotiation, RFC 9001 Section 7) is one the
+     * result of the TLS ALPN negotiation, RFC 9001 Section 8.1) is one the
      * application protocol can serve. A connection that negotiated no
      * protocol, or one the application protocol does not serve, must not
      * have protocol data dispatched to the connection; the transport tears

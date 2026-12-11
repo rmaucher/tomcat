@@ -293,7 +293,7 @@ public class QuicheConnectionWrapper implements QuicConnection {
     /**
      * Applies a pending-state transition, reporting whether it actually
      * changed the flag. Package-private: the owning endpoint keeps its
-     * endpoint-wide pending count consistent with the flag.
+     * protocol-data sweep bookkeeping consistent with the flag.
      *
      * @param pending The new pending state
      *
@@ -817,6 +817,60 @@ public class QuicheConnectionWrapper implements QuicConnection {
 
 
     /**
+     * Cached locally generated CONNECTION_CLOSE packet bytes. quiche emits the
+     * close once and then ignores incoming packets while draining, so the
+     * endpoint re-sends these bytes on received packets (RFC 9000 Section
+     * 10.2.1) with the ngtcp2 reference server's close_wait_
+     * anti-amplification accounting. Poll-thread confined.
+     */
+    private byte[] closePacket;
+    private long closeBytesRecv;
+    private int closeNumPktsRecv;
+    private long closeBytesSent;
+    private int closeNextPktsRecv = 1;
+
+
+    /**
+     * Captures the CONNECTION_CLOSE packet emitted by quiche (once) so it can
+     * be re-sent while the connection drains.
+     *
+     * @param packet The generated close packet bytes
+     */
+    void captureClosePacket(byte[] packet) {
+        if (closePacket == null) {
+            closePacket = packet;
+        }
+    }
+
+
+    /**
+     * Returns the cached CONNECTION_CLOSE bytes when a retransmission is due
+     * after receiving {@code recvLen} bytes, applying the reference server's
+     * close_wait_ anti-amplification accounting.
+     *
+     * @param recvLen The size of the received datagram
+     *
+     * @return The cached close packet to re-send, or {@code null}
+     */
+    byte[] retransmitClose(int recvLen) {
+        if (closePacket == null) {
+            return null;
+        }
+        closeBytesRecv += recvLen;
+        closeNumPktsRecv++;
+        long sentCredit = closeBytesSent + closePacket.length;
+        long recvCredit = closeBytesRecv > Long.MAX_VALUE / 3 ?
+                Long.MAX_VALUE : closeBytesRecv * 3;
+        if (closeNumPktsRecv < closeNextPktsRecv || recvCredit < sentCredit) {
+            return null;
+        }
+        closeBytesSent = sentCredit;
+        closeNextPktsRecv *= 2;
+        return closePacket;
+    }
+
+
+    /**
      * One parked datagram: payload plus a snapshot of the destination (and
      * optional pinned source) quiche had recorded for it.
      */
@@ -1153,7 +1207,8 @@ public class QuicheConnectionWrapper implements QuicConnection {
      * in one native {@code quiche_conn_stream_send()} call. Must be called
      * on the QUIC poll thread (quiche connections are not thread-safe), or by
      * the stop thread's shutdown-drain after the poll loop has stopped (the
-     * ngtcp2/OpenSSL wrappers document the same extension).
+     * OpenSSL wrapper documents the same extension; ngtcp2's shutdown drain
+     * does not flush protocol data).
      * <p>
      * As required by the {@link QuicConnection#writeToStream} contract, the
      * buffer's position is advanced by exactly the number of accepted bytes.
@@ -1197,89 +1252,131 @@ public class QuicheConnectionWrapper implements QuicConnection {
             data.position(startPos + len);
             return len;
         }
-        try (Arena localArena = Arena.ofConfined()) {
-            long capacity = QuicheBindings.quiche_conn_stream_capacity(conn, s.getStreamId());
-            // DONE here can be transient: quiche reports Done while the
-            // stream's tx_cap is zero under congestion, so the stream_finished
-            // gate below is load-bearing (dropping it would drop QPACK decoder
-            // instructions). See quiche 0.30.1 stream_do_send.
-            // A positive capacity smaller than the buffer is a partial write,
-            // not a reason to accept nothing: send the prefix the peer's
-            // stream/connection credit currently admits, so receiving it can
-            // release more credit instead of stalling until the window happens
-            // to grow. A negative capacity is not necessarily terminal: a
-            // local server-initiated stream does not exist in quiche's map
-            // until its first stream_send() creates it (capacity then reports
-            // INVALID_STREAM_STATE). Attempt the full send there and classify
-            // the result: STREAM_LIMIT/FLOW_CONTROL/DONE are retryable, while
-            // STOPPED/RESET/INVALID_STREAM_STATE/FINAL_SIZE are terminal.
-            int toSend = len;
-            if (capacity > 0 && capacity < len) {
-                toSend = (int) capacity;
-            }
-            MemorySegment dataSeg = localArena.allocate(toSend);
-            dataSeg.asByteBuffer().put(bytes, 0, toSend);
-            MemorySegment errPtr = localArena.allocate(ValueLayout.JAVA_LONG);
-            errPtr.set(ValueLayout.JAVA_LONG, 0, 0L);
-            long written = QuicheBindings.quiche_conn_stream_send(conn, s.getStreamId(),
-                    dataSeg, toSend, false, errPtr);
-            if (written > 0) {
-                int accepted = (int) Math.min(written, toSend);
-                data.position(startPos + accepted);
-                return accepted;
-            }
-            if (written == QuicheBindings.QUICHE_ERR_DONE &&
-                    s.getStreamType() == QuicheStreamWrapper.TYPE_WRITE &&
-                    QuicheBindings.quiche_conn_stream_finished(conn,
-                            s.getStreamId())) {
-                // quiche returns Done for a collected local stream (the send
-                // cannot recreate a stream ID it has collected). The generic
-                // contract requires terminal streams to consume the caller's
-                // bytes so the protocol stops retrying; mark the wrapper
-                // terminal so later writes are dropped as well. This branch is
-                // gated on TYPE_WRITE because writeToStream's only production
-                // caller is the server unidirectional QPACK decoder stream;
-                // bidirectional request streams use QuicheSocketWrapper's
-                // write path. Broaden the gate if writeToStream is ever used
-                // for another stream type.
-                s.setDeregistered();
-                s.setFreed();
-                data.position(startPos + len);
-                return len;
-            }
-            if (written == 0 ||
-                    written == QuicheBindings.QUICHE_ERR_FLOW_CONTROL ||
-                    written == QuicheBindings.QUICHE_ERR_DONE ||
-                    written == QuicheBindings.QUICHE_ERR_STREAM_LIMIT) {
-                // Nothing accepted but the stream may still take the data
-                // later: leave the buffer intact for a retry.
+        try {
+            try (Arena localArena = Arena.ofConfined()) {
+                long capacity = QuicheBindings.quiche_conn_stream_capacity(conn, s.getStreamId());
+                // DONE here can be transient: quiche reports Done while the
+                // stream's tx_cap is zero under congestion, so the stream_finished
+                // gate below is load-bearing (dropping it would drop QPACK decoder
+                // instructions). See quiche 0.30.1 stream_do_send.
+                // A positive capacity smaller than the buffer is a partial write,
+                // not a reason to accept nothing: send the prefix the peer's
+                // stream/connection credit currently admits, so receiving it can
+                // release more credit instead of stalling until the window happens
+                // to grow. A negative capacity is not necessarily terminal: a
+                // local server-initiated stream does not exist in quiche's map
+                // until its first stream_send() creates it (capacity then reports
+                // INVALID_STREAM_STATE). Attempt the full send there and classify
+                // the result: STREAM_LIMIT/FLOW_CONTROL/DONE are retryable, while
+                // STOPPED/RESET/INVALID_STREAM_STATE/FINAL_SIZE are terminal.
+                int toSend = len;
+                if (capacity > 0 && capacity < len) {
+                    toSend = (int) capacity;
+                }
+                MemorySegment dataSeg = localArena.allocate(toSend);
+                dataSeg.asByteBuffer().put(bytes, 0, toSend);
+                MemorySegment errPtr = localArena.allocate(ValueLayout.JAVA_LONG);
+                errPtr.set(ValueLayout.JAVA_LONG, 0, 0L);
+                long written = QuicheBindings.quiche_conn_stream_send(conn, s.getStreamId(),
+                        dataSeg, toSend, false, errPtr);
+                if (written > 0) {
+                    int accepted = (int) Math.min(written, toSend);
+                    data.position(startPos + accepted);
+                    return accepted;
+                }
+                if (written == QuicheBindings.QUICHE_ERR_DONE &&
+                        s.getStreamType() == QuicheStreamWrapper.TYPE_WRITE &&
+                        QuicheBindings.quiche_conn_stream_finished(conn,
+                                s.getStreamId())) {
+                    // quiche returns Done for a collected local stream (the send
+                    // cannot recreate a stream ID it has collected). The generic
+                    // contract requires terminal streams to consume the caller's
+                    // bytes so the protocol stops retrying; mark the wrapper
+                    // terminal so later writes are dropped as well. This branch is
+                    // gated on TYPE_WRITE because writeToStream's only production
+                    // caller is the server unidirectional QPACK decoder stream;
+                    // bidirectional request streams use QuicheSocketWrapper's
+                    // write path. Broaden the gate if writeToStream is ever used
+                    // for another stream type.
+                    s.setDeregistered();
+                    s.setFreed();
+                    notifyServerUniStreamClosed(s);
+                    data.position(startPos + len);
+                    return len;
+                }
+                if (written == 0 ||
+                        written == QuicheBindings.QUICHE_ERR_FLOW_CONTROL ||
+                        written == QuicheBindings.QUICHE_ERR_DONE ||
+                        written == QuicheBindings.QUICHE_ERR_STREAM_LIMIT) {
+                    // Nothing accepted but the stream may still take the data
+                    // later: leave the buffer intact for a retry.
+                    data.position(startPos);
+                    return 0;
+                }
+                if (written == QuicheBindings.QUICHE_ERR_STREAM_STOPPED ||
+                        written == QuicheBindings.QUICHE_ERR_STREAM_RESET ||
+                        written == QuicheBindings.QUICHE_ERR_INVALID_STREAM_STATE ||
+                        written == QuicheBindings.QUICHE_ERR_FINAL_SIZE) {
+                    // Terminal send error: consume the whole caller buffer so the
+                    // protocol drops its pending state rather than retrying bytes
+                    // the stream can never accept. Notify the protocol manager
+                    // so a critical server-uni stream (the QPACK decoder
+                    // stream) fails the connection instead of silently losing
+                    // its instructions.
+                    notifyServerUniStreamClosed(s);
+                    data.position(startPos + len);
+                    return len;
+                }
+                if (isClosed() || isFreed()) {
+                    data.position(startPos + len);
+                    return len;
+                }
+                // Unknown error: treat as would-block and retry later, but make the
+                // unclassified code visible so a permanently failing send does not
+                // depend silently on a caller-side backlog cap.
+                if (log.isDebugEnabled()) {
+                    log.debug(sm.getString("quicheEndpoint.unclassifiedSendError",
+                            Long.valueOf(written)));
+                }
                 data.position(startPos);
                 return 0;
             }
-            if (written == QuicheBindings.QUICHE_ERR_STREAM_STOPPED ||
-                    written == QuicheBindings.QUICHE_ERR_STREAM_RESET ||
-                    written == QuicheBindings.QUICHE_ERR_INVALID_STREAM_STATE ||
-                    written == QuicheBindings.QUICHE_ERR_FINAL_SIZE) {
-                // Terminal send error: consume the whole caller buffer so the
-                // protocol drops its pending state rather than retrying bytes
-                // the stream can never accept.
-                data.position(startPos + len);
-                return len;
-            }
-            if (isClosed() || isFreed()) {
-                data.position(startPos + len);
-                return len;
-            }
-            // Unknown error: treat as would-block and retry later, but make the
-            // unclassified code visible so a permanently failing send does not
-            // depend silently on a caller-side backlog cap.
-            if (log.isDebugEnabled()) {
-                log.debug(sm.getString("quicheEndpoint.unclassifiedSendError",
-                        Long.valueOf(written)));
-            }
+        } catch (RuntimeException | Error t) {
+            // A native call failed before accepting anything: restore the
+            // contract-visible position so the caller's queued data survives
+            // (mirrors the ngtcp2 and OpenSSL wrappers).
             data.position(startPos);
-            return 0;
+            throw t;
         }
+    }
+
+
+    /**
+     * Notifies the protocol manager that a server unidirectional stream was
+     * closed locally so a critical stream (for example the QPACK decoder
+     * stream) that can no longer be written fails the connection instead of
+     * silently dropping instructions. Mirrors the endpoint's notification for
+     * the other server-uni streams.
+     *
+     * @param stream The closed server unidirectional stream
+     */
+    private void notifyServerUniStreamClosed(QuicheStreamWrapper stream) {
+        if (isClosed() || isFreed() || isClosing()) {
+            return;
+        }
+        QuicConnectionManager connManager = getQuicConnectionManager();
+        if (connManager == null) {
+            return;
+        }
+        long streamId = stream.getStreamId();
+        if (streamId < 3 || (streamId & 3) != 3) {
+            return;
+        }
+        long index = (streamId - 3) / 4;
+        if (index > Integer.MAX_VALUE) {
+            return;
+        }
+        connManager.serverUniStreamClosed(this, (int) index);
     }
 
 

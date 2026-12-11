@@ -96,9 +96,9 @@ final class Http3Settings {
                         Long.valueOf(identifier));
             }
             // RFC 9220 Section 3 inherits RFC 8441 Section 3: the value of
-            // SETTINGS_ENABLE_CONNECT_PROTOCOL MUST be 0 or 1. An invalid
-            // value of a defined setting is a connection error of type
-            // H3_SETTINGS_ERROR.
+            // SETTINGS_ENABLE_CONNECT_PROTOCOL MUST be 0 or 1. The RFCs do not
+            // mandate a receiver error for other values; Tomcat rejects them
+            // as H3_SETTINGS_ERROR as a conservative implementation choice.
             if (identifier == Constants.H3_SETTINGS_ENABLE_CONNECT_PROTOCOL &&
                     value > 1) {
                 throw error(Http3Error.H3_SETTINGS_ERROR,
@@ -211,11 +211,14 @@ final class Http3Settings {
         // other negatives as a silently different value.
         Qpack.encodeQuicInteger(buffer,
                 Constants.clampToNonNegativeInt(qpackMaxTableCapacity));
-        // QPACK_BLOCKED_STREAMS (0x07, RFC 9204 Section 5) is sent only when
-        // the decoder accepts blocked streams: by default the server does not
-        // insert into the QPACK dynamic table and does not wait for encoder
-        // stream inserts, so no stream can be blocked and the RFC 9204
-        // Section 5 default of 0 applies.
+        // QPACK_BLOCKED_STREAMS (0x07, RFC 9204 Section 5) states how many
+        // streams this endpoint's decoder is willing to block waiting for the
+        // peer's encoder-stream inserts (RFC 9204 Sections 2.1.2 and 2.2.1).
+        // It is sent only when the decoder accepts blocked streams: by
+        // default qpackBlockedStreams is 0, Http3Processor.decodeFieldSection()
+        // never waits for inserts and fails the connection instead, so no
+        // stream can be blocked and the RFC 9204 Section 5 default of 0
+        // applies.
         if (qpackBlockedStreams > 0) {
             Qpack.encodeQuicInteger(buffer, Constants.H3_SETTINGS_QPACK_BLOCKED_STREAMS);
             Qpack.encodeQuicInteger(buffer, qpackBlockedStreams);

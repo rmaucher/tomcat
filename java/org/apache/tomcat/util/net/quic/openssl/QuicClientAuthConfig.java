@@ -24,7 +24,6 @@ import java.lang.foreign.ValueLayout;
 import java.security.KeyStore;
 import java.security.cert.CRL;
 import java.security.cert.CRLException;
-import java.security.cert.CertPathParameters;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.PKIXBuilderParameters;
@@ -115,6 +114,15 @@ public final class QuicClientAuthConfig {
 
     /** The configured client-certificate verification mode. */
     public final SSLHostConfig.CertificateVerification verification;
+
+    /*
+     * The locator/truststore fields below are retained snapshots of the host
+     * configuration, kept for diagnostics/javadoc cross-reference only: the
+     * transport consumes only verification, verificationDepth, javaTrust,
+     * optionalNoCa, verifyStore, trustManager and clientCaNames. In
+     * particular truststorePassword is never read or logged; it is retained
+     * only because the snapshot is a faithful copy of the host config.
+     */
 
     /** The configured certificate verification chain depth. */
     public final int verificationDepth;
@@ -404,8 +412,12 @@ public final class QuicClientAuthConfig {
 
     /**
      * Creates the per-host native trust store. With no configured CA source
-     * the OpenSSL default verify paths are loaded; a failure to load either
-     * the configured source or the defaults is fatal.
+     * the OpenSSL default verify paths are loaded best-effort, as documented
+     * on the class: {@code X509_STORE_set_default_paths()} ignores a missing
+     * or unreadable default CA file/directory (leaving an empty store, so
+     * presented certificates are rejected) and reports failure only for
+     * allocation failures, for which the check below is defensive. A
+     * configured CA source that cannot be loaded is fatal.
      */
     private static MemorySegment createNativeStore(String hostName,
             String caFile, String caPath, String crlFile, String crlPath,
@@ -601,8 +613,7 @@ public final class QuicClientAuthConfig {
             // setRevocationEnabled(false) a CertStore added here would be
             // inert anyway.
             params.setRevocationEnabled(false);
-            CertPathParameters certPathParameters = params;
-            tmf.init(new CertPathTrustManagerParameters(certPathParameters));
+            tmf.init(new CertPathTrustManagerParameters(params));
         } else {
             tmf.init(trustStore);
             if (hostConfig.isCertificateVerificationDepthConfigured()) {
@@ -622,8 +633,11 @@ public final class QuicClientAuthConfig {
                     "quicClientAuth.trustManagerMissing", hostName));
         }
         if (crlFile != null || revocationEnabled) {
-            return new LocalCrlTrustManager(trustManager,
-                    crls == null ? java.util.Collections.emptyList() : crls);
+            // getCRLs() never returns null; this path is only reached when a
+            // CRL source is configured (revocationEnabled without a CRL is
+            // rejected earlier), so the explicit empty-list fallback was
+            // unreachable.
+            return new LocalCrlTrustManager(trustManager, crls);
         }
         return trustManager;
     }
@@ -795,7 +809,7 @@ public final class QuicClientAuthConfig {
             success = true;
             return names;
         } finally {
-            if (!success && !names.equals(MemorySegment.NULL)) {
+            if (!success) {
                 freeClientCaNames(names);
             }
         }

@@ -24,8 +24,9 @@ import java.nio.ByteBuffer;
  * QUIC multiplexes the data of an application protocol over one transport
  * connection, so the stream is the unit of I/O the application protocol
  * works with. Every stream normally belongs to a parent
- * {@link QuicConnection} (the only null-returning implementation is a test
- * double; production streams always have one) and is either readable,
+ * {@link QuicConnection}, though the OpenSSL wrapper additionally supports
+ * defensive construction without one (and a test double returns null), so
+ * callers must null-check {@link #getConnection()}. A stream is readable,
  * writable or both, depending on
  * how it was created and by which peer (RFC 9000 Section 2).
  * <p>
@@ -88,10 +89,10 @@ public interface QuicStream {
     /**
      * Returns the connection this stream belongs to.
      *
-     * @return The parent QUIC connection; production implementations always
-     *         return a non-null connection (the only null-returning
-     *         implementation is a test double), so production callers may
-     *         dereference it without a null check
+     * @return The parent QUIC connection, or {@code null} when the stream
+     *         was defensively constructed without one (the OpenSSL wrapper
+     *         supports this, and a test double returns null); callers must
+     *         null-check the result
      */
     QuicConnection getConnection();
 

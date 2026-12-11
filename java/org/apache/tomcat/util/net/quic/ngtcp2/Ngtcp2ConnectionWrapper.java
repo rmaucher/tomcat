@@ -223,6 +223,13 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
     private final AtomicBoolean pendingFree = new AtomicBoolean(false);
 
     /**
+     * Reused staging array for {@link #writeToStream} (poll-thread confined;
+     * grown on demand) so a QPACK decoder-instruction flush does not allocate
+     * a fresh byte[] on every call.
+     */
+    private byte[] writeScratch;
+
+    /**
      * The server-initiated unidirectional streams of this connection, keyed
      * by the protocol-assigned stream index (index 0 is the primary stream
      * the endpoint uses for its own writes, e.g. the HTTP/3 control stream).
@@ -438,6 +445,13 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
             try {
                 result = endpoint.callOnPollThread(this, this::readSniHostNameCached);
             } catch (Throwable t) {
+                Throwable fatal = endpoint.recordFatalBindingFailure(
+                        "getSniHostName", t);
+                if (fatal != null) {
+                    // A broken binding must fail the generation closed rather
+                    // than silently degrade every connection to "no SNI".
+                    throw (Error) fatal;
+                }
                 ExceptionUtils.handleThrowable(t);
                 // The poll thread is not (or no longer) reachable: the SNI
                 // host name is not critical, report "no SNI".
@@ -499,11 +513,31 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
             if (data.equals(MemorySegment.NULL) || len == 0) {
                 return "";
             }
+            // The TLS SNI field has a 16-bit length ceiling. Reject a value
+            // outside that range rather than reinterpreting an out-of-range
+            // native length (parity with the quiche/OpenSSL readers).
+            if (len < 0 || len > 65535) {
+                return "";
+            }
             byte[] bytes = data.reinterpret(len).toArray(ValueLayout.JAVA_BYTE);
             // Host names are case-insensitive and the endpoint's SSL host
             // config look-ups are keyed by lower-cased names.
-            return new String(bytes, java.nio.charset.StandardCharsets.US_ASCII)
+            String name = new String(bytes,
+                    java.nio.charset.StandardCharsets.US_ASCII)
                     .toLowerCase(Locale.ENGLISH);
+            // The SNI name is client-controlled and may be logged (strict SNI
+            // mismatch) or used by the certificate manager, so reject control
+            // and non-ASCII characters like the quiche/OpenSSL transports; a
+            // malformed name is treated like a missing one. US_ASCII decoding
+            // maps bytes >= 0x80 to U+FFFD, which is also rejected. RFC 6066
+            // host names are ASCII.
+            for (int i = 0; i < name.length(); i++) {
+                char c = name.charAt(i);
+                if (c > 0x7F || Character.isISOControl(c)) {
+                    return "";
+                }
+            }
+            return name;
         }
     }
 
@@ -1292,12 +1326,25 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
     @Override
     public int writeToStream(QuicStream stream, ByteBuffer data) {
         int startPos = data.position();
-        byte[] bytes = new byte[data.remaining()];
-        data.get(bytes);
-        if (bytes.length == 0) {
+        int length = data.remaining();
+        byte[] bytes = writeScratch;
+        if (bytes == null || bytes.length < length) {
+            bytes = new byte[Math.max(length, 1024)];
+            writeScratch = bytes;
+        }
+        data.get(bytes, 0, length);
+        if (length == 0) {
             return 0;
         }
         Ngtcp2StreamWrapper s = (Ngtcp2StreamWrapper) stream;
+        if (isClosed() || isFreed() || s.isFreed() || s.isDeregistered()) {
+            // Terminal state: consume the buffer so the caller drops its
+            // pending state instead of retrying a dead stream/connection
+            // (mirrors the quiche/OpenSSL wrappers; callers must not rely
+            // solely on the endpoint's caller-side guard).
+            data.position(data.limit());
+            return length;
+        }
         long capacity = Ngtcp2Bindings.ngtcp2_conn_stream_capacity(conn, s.getStreamId());
         if (Ngtcp2Bindings.isTerminalWriteCapacity(capacity)) {
             // Any negative ngtcp2_conn_stream_capacity - StreamStopped
@@ -1311,8 +1358,8 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
             // its pending state instead of re-attempting the write on
             // every poll iteration for the remaining lifetime of the
             // connection.
-            data.position(startPos + bytes.length);
-            return bytes.length;
+            data.position(startPos + length);
+            return length;
         }
         if (capacity <= 0) {
             // Nothing accepted: leave the buffer for a retry with the
@@ -1320,8 +1367,8 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
             data.position(startPos);
             return 0;
         }
-        int toSend = bytes.length;
-        if (capacity < bytes.length) {
+        int toSend = length;
+        if (capacity < length) {
             // Send the prefix admitted by the current stream/connection
             // credit so the peer can acknowledge it and release more credit
             // instead of stalling until the whole window grows.
@@ -1346,10 +1393,20 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
         if (Ngtcp2Bindings.isTerminalStreamWriteError(written)) {
             // Terminal send error: same drop-and-report semantics as the
             // terminal capacity path above.
-            data.position(startPos + bytes.length);
-            return bytes.length;
+            data.position(startPos + length);
+            return length;
         }
         int accepted = written > 0 ? (int) Math.min(written, toSend) : 0;
+        if (written < 0) {
+            // Unclassified negative result (neither the callback failure nor a
+            // terminal error): treated as a retryable no-progress write, but
+            // log it so a permanently failing send does not depend silently on
+            // a caller-side backlog cap (mirrors the quiche wrapper).
+            if (log.isDebugEnabled()) {
+                log.debug("ngtcp2_conn_stream_send returned unclassified code " +
+                        written + " for stream " + s.getStreamId());
+            }
+        }
         data.position(startPos + accepted);
         return accepted;
     }
@@ -1576,14 +1633,18 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
             }
             if (!freed.getAndSet(true)) {
                 // The CAS winner owns the native object; get_ssl() must not be
-                // called after an explicit free won the race.
-                MemorySegment ssl = Ngtcp2Bindings.ngtcp2_conn_get_ssl(conn);
+                // called after an explicit free won the race. Keep the call
+                // inside the try so a binding failure is handled like the
+                // explicit path (freeConnOnce()) instead of leaving freed=true
+                // and silently leaking the native object.
+                MemorySegment ssl = MemorySegment.NULL;
                 try {
+                    ssl = Ngtcp2Bindings.ngtcp2_conn_get_ssl(conn);
                     Ngtcp2Bindings.ngtcp2_conn_free(conn);
                 } catch (Throwable t) {
-                    // A partial free makes a retry unsafe. Keep the flags
-                    // consistent with the explicit path: sticky failure, not
-                    // freed.
+                    // A partial free (or a get_ssl failure) makes a retry
+                    // unsafe. Keep the flags consistent with the explicit
+                    // path: sticky failure, not freed.
                     connectionFreeFailed.set(true);
                     freed.set(false);
                 } finally {

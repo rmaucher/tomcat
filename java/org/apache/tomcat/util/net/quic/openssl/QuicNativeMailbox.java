@@ -87,6 +87,17 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
     static final long STREAM_DRAIN_TIMEOUT_MS = 5000;
 
     /**
+     * Upper bound on the nesting of stalled-stream handler invocations. The
+     * handler fails the owning connection synchronously, which re-enters
+     * {@link #drainPendingStreamDrains(QuicConnectionWrapper, boolean)} and
+     * can stall on streams of other connections, recursing one level per
+     * distinct stalled connection. Beyond this bound the failure is deferred
+     * to the next poll-loop iteration. See
+     * {@link #invokeStalledDrainHandler(QuicStreamWrapper)}.
+     */
+    private static final int MAX_STALL_DRAIN_CASCADE = 8;
+
+    /**
      * Streams whose native write buffer still holds bytes the peer has not
      * acknowledged. Their SSL must stay alive until the buffer drains,
      * otherwise the buffered response bytes are discarded instead of being
@@ -109,6 +120,15 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      * its native send state.
      */
     private final Consumer<QuicStreamWrapper> stalledDrainHandler;
+
+    /**
+     * Current nesting depth of {@link #invokeStalledDrainHandler(
+     * QuicStreamWrapper)} calls, used to bound the re-entrant stall cascade.
+     * Drains are single-threaded (see the class-level threading rule), so a
+     * plain field is sufficient; the re-entrant drain that increments it runs
+     * on the same thread.
+     */
+    private int stallDrainCascadeDepth;
 
     /**
      * Receives a fatal native-binding failure detected during a deferred
@@ -202,14 +222,28 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      */
     @Override
     public void close() {
-        super.close();
-        // Serialize the drain with the endpoint's other native sections that
-        // may run after the poll loop has stopped (a late handler reclaiming a
-        // retained connection, bind cleanup). super.close() has already
-        // released submitLock, so taking nativeAccessLock here preserves the
-        // submitLock -> nativeAccessLock order used by the discard listeners.
-        synchronized (nativeAccessLock) {
-            drainDeferredQueues();
+        try {
+            super.close();
+        } finally {
+            // The deferred queues must not stay stranded if super.close()
+            // rethrows a fatal discard failure, so drain them regardless. A
+            // secondary drain failure is logged rather than masking the
+            // primary close() failure.
+            try {
+                // Serialize the drain with the endpoint's other native sections
+                // that may run after the poll loop has stopped (a late handler
+                // reclaiming a retained connection, bind cleanup). super.close()
+                // has already released submitLock, so taking nativeAccessLock
+                // here preserves the submitLock -> nativeAccessLock order used
+                // by the discard listeners.
+                synchronized (nativeAccessLock) {
+                    drainDeferredQueues();
+                }
+            } catch (Throwable drainFailure) {
+                ExceptionUtils.handleThrowable(drainFailure);
+                log.warn(sm.getString("quicEndpoint.deferredQueueDrainError"),
+                        drainFailure);
+            }
         }
     }
 
@@ -273,7 +307,9 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      * <p>
      * The poll loop treats a non-empty queue as pending work, so a free that
      * is already queued when an iteration computes its wait is not delayed by
-     * an idle-rate {@code SSL_poll()} timeout. Enqueues made by poll-thread
+     * the loop's idle-rate wakeup wait ({@code IDLE_POLL_TIMEOUT_MS}); a
+     * queued free keeps the loop on the busy cadence via {@code isIdle()} and
+     * {@code reactiveWake}. Enqueues made by poll-thread
      * close paths are seen before the next wait. Enqueues made by executor
      * workers ({@code finishStreamDispatch}, {@code closeStreamByHandler}, the
      * async processor and the claim-waiter drop path) and Cleaner enqueues do
@@ -311,7 +347,11 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      * invisible to the rejected-free fallback's reclaim, and freeing it
      * inline keeps it ahead of the connection SSL per
      * {@code SSL_new_stream(3)}. The once-CAS freed flag makes this safe
-     * against any other free path.
+     * against any other free path. Callers of this method must own the
+     * stream's teardown and hold its active-handler reference: the
+     * mailbox-closed inline free deliberately does not take the processing
+     * claim, so a caller that does not own the teardown would reintroduce the
+     * claim-less-free use-after-free the claim discipline exists to prevent.
      *
      * @param stream The stream whose free is deferred until its write buffer
      *               drains
@@ -353,10 +393,11 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      * Re-checks the streams queued by {@link #queueStreamDrain()} and frees
      * the stream SSL directly once its native write buffer has drained. The
      * direct free has no second deferral hop: callers must invoke this after
-     * {@code SSL_poll()} has flushed any pending frame (the normal poll-loop
-     * point) or after a batch {@code SSL_handle_events()} tick on a stopped
-     * poll loop, because freeing the SSL before the engine sends the queued
-     * stream output discards it. Must run on the poll thread, or on a single
+     * the engine has flushed any pending stream output - the poll loop's
+     * {@code SSL_handle_events()} tick at the normal poll-loop point, or a
+     * batch {@code SSL_handle_events()} tick on a stopped poll loop - because
+     * freeing the SSL before the engine sends the queued stream output
+     * discards it. Must run on the poll thread, or on a single
      * permitted thread once the poll loop has stopped (see the class-level
      * threading rule).
      *
@@ -437,7 +478,7 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
                         }
                         stream.freeSslOnce();
                         if (stream.isFreed()) {
-                            stalledDrainHandler.accept(stream);
+                            invokeStalledDrainHandler(stream);
                         }
                     } else {
                         // A positive value means unacknowledged bytes remain. A
@@ -498,6 +539,46 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
             }
         }
         pendingStreamDrains.addAll(waiting);
+    }
+
+
+    /**
+     * Invokes the stalled-stream handler with bounded nesting. The endpoint
+     * handler fails the owning connection synchronously, which re-enters
+     * {@link #drainPendingStreamDrains(QuicConnectionWrapper, boolean)} through
+     * the connection teardown. That re-entrant drain only force-frees the dying
+     * connection's own streams; streams belonging to other stalled connections
+     * hit the stall branch again and re-invoke the handler, recursing one level
+     * per distinct stalled connection. The nesting depth is driven by the peer
+     * (a client can hold many connections and withhold stream-level ACKs), so
+     * without a bound a determined peer could drive the poll thread into a
+     * {@link StackOverflowError}, which escapes the poll loop's Exception-only
+     * catch and fails the whole endpoint. Past {@link #MAX_STALL_DRAIN_CASCADE}
+     * the failure is handed to the next poll-loop iteration instead of
+     * recursing on the current thread.
+     *
+     * @param stream the stalled stream whose SSL was just freed
+     */
+    private void invokeStalledDrainHandler(QuicStreamWrapper stream) {
+        if (stallDrainCascadeDepth < MAX_STALL_DRAIN_CASCADE) {
+            stallDrainCascadeDepth++;
+            try {
+                stalledDrainHandler.accept(stream);
+            } finally {
+                stallDrainCascadeDepth--;
+            }
+            return;
+        }
+        // Too deep: defer the handler to the next poll-loop iteration so the
+        // remaining failures are processed iteratively rather than recursively.
+        if (!submitPollTask(() -> stalledDrainHandler.accept(stream))) {
+            // The mailbox is closed (stop/unbind path). submitPollTask()
+            // cannot defer, and invoking the handler here would reintroduce
+            // the unbounded cascade on the stop thread. The endpoint's stop
+            // cleanup owns the connection and will free its SSL.
+            log.warn(sm.getString("quicEndpoint.streamDrainCascadeDeferred",
+                    Long.toHexString(stream.getStreamId())));
+        }
     }
 
 

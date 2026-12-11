@@ -513,12 +513,12 @@ public class QpackEncoder {
      * Line (RFC 9204 Section 4.5.2) rather than as a Literal Field Line with
      * Name Reference (Section 4.5.4). This is only a choice between two
      * representations of the static table; the encoder never inserts into a
-     * dynamic table. Connection framing metadata (content-length/date/etag)
-     * and values likely to vary use the literal name-reference form. The
-     * sensitive-name cases (authorization/set-cookie/cookie) are defensive:
-     * their static entries have empty values, so they cannot produce the
-     * non-null exact match that reaches this method. The same applies to the
-     * date and etag static entries, which are empty-valued as well.
+     * dynamic table. A fixed list of names whose values are server-generated
+     * per response or potentially sensitive (content-length, date, etag,
+     * authorization, set-cookie, cookie) is never emitted as an Indexed Field
+     * Line. The date/etag/authorization/set-cookie/cookie exclusions are
+     * defensive: those static entries have empty values, so they cannot
+     * produce the non-null exact match that reaches this method.
      *
      * @param name  The (lower-cased) field name
      * @param value The field value
@@ -567,7 +567,7 @@ public class QpackEncoder {
         int nameOnly = -1;
         int firstName = -1;
         for (int i = 0; i < Qpack.STATIC_TABLE_LENGTH; i++) {
-            Qpack.HeaderField sf = Qpack.STATIC_TABLE[i];
+            Qpack.HeaderField sf = Qpack.staticTableEntry(i);
             if (!sf.name.equals(name)) {
                 continue;
             }

@@ -21,12 +21,13 @@ import java.util.Objects;
 
 
 /**
- * Signals an HTTP/3 protocol error with its associated error code (RFC 9114
- * Section 8.1). The exception is part of the public QPACK decoder emitter
- * contract ({@link QpackDecoder.HeaderEmitter}); its constructors are public so
- * an external emitter implementation can signal the declared checked
- * exceptions. The concrete stream-scoped subclass remains an internal
- * implementation detail.
+ * Signals an HTTP/3 protocol error (RFC 9114 Section 8.1) or a QPACK error
+ * (RFC 9204 Section 6) with its associated error code. The exception is part
+ * of the public QPACK decoder emitter contract
+ * ({@link QpackDecoder.HeaderEmitter}); its constructors are public so an
+ * external emitter implementation can signal the declared checked exceptions.
+ * The concrete stream-scoped subclass remains an internal implementation
+ * detail.
  */
 public class Http3Exception extends Exception {
 
@@ -71,10 +72,10 @@ public class Http3Exception extends Exception {
 
 
     /**
-     * Returns the HTTP/3 error code carried by this exception (RFC 9114
-     * Section 8.1).
+     * Returns the HTTP/3 or QPACK error code carried by this exception
+     * (RFC 9114 Section 8.1 or RFC 9204 Section 6).
      *
-     * @return The HTTP/3 error code
+     * @return The HTTP/3 or QPACK error code
      */
     public long getErrorCode() {
         return error.getCode();

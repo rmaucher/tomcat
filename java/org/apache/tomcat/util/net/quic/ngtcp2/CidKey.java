@@ -44,10 +44,11 @@ final class CidKey {
 
     CidKey(MemorySegment buffer, int length) {
         if (length < 0 || length > 20) {
-            // RFC 9000 limits connection IDs to 20 bytes; the native CID
-            // structs this key is built from hold at most that many. All
-            // current callers validate, but a future caller mistake must fail
-            // cleanly rather than copy an arbitrary length.
+            // RFC 9000 limits connection IDs to 20 bytes; the endpoint buffers
+            // this key is built from (hdrDcid/mintedScid) are sized
+            // NGTCP2_MAX_CONN_ID_LEN (20 bytes). All current callers validate,
+            // but a future caller mistake must fail cleanly rather than copy an
+            // arbitrary length.
             throw new IllegalArgumentException(
                     "CID length " + length + " outside 0..20");
         }

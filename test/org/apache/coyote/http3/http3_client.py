@@ -131,8 +131,9 @@ MAX_WAIT_GRACE = 2.0
 # bounded grace period before the client exits. Closing the QUIC connection
 # immediately after sending STOP_SENDING can race the server's handling of the
 # cancellation (including async-listener error delivery), which makes
-# cancellation observations flaky under load.
-CANCEL_GRACE = 1.5
+# cancellation observations flaky under load. 3 s gives the server's poll
+# thread more room to dispatch the async error under full-suite load.
+CANCEL_GRACE = 3.0
 
 # HTTP/3 frame types (RFC 9114 Section 7.2, Table 2)
 H3_DATA = 0x00

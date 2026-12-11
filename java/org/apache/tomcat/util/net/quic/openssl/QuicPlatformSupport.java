@@ -455,7 +455,10 @@ abstract class QuicPlatformSupport {
 
     /**
      * A classified platform failure. Native error codes are captured at the
-     * call site and exposed only through semantic predicates.
+     * call site and exposed only through semantic predicates. A
+     * {@code nativeCode} of 0 means no native call was attempted (for example
+     * a platform-unavailable failure); the rendered {@code (error=[0])}
+     * suffix is then not an errno.
      */
     static class QuicPlatformException extends IOException {
 
@@ -500,7 +503,6 @@ abstract class QuicPlatformSupport {
      * @param tvUsec               The {@code tv_usec} field layout
      * @param tvSecOffset          The {@code tv_sec} byte offset
      * @param tvUsecOffset         The {@code tv_usec} byte offset
-     * @param sslPollItem          The {@code SSL_POLL_ITEM} layout
      * @param sslPollItemStride    The {@code SSL_POLL_ITEM} array stride
      * @param descTypeOffset       The descriptor type byte offset
      * @param descValueOffset      The descriptor value byte offset
@@ -512,7 +514,7 @@ abstract class QuicPlatformSupport {
     record Abi(ValueLayout.OfLong sizeT, ValueLayout.OfLong cLong,
             MemoryLayout timeval, ValueLayout.OfLong tvSec,
             ValueLayout.OfLong tvUsec, long tvSecOffset, long tvUsecOffset,
-            MemoryLayout sslPollItem, long sslPollItemStride,
+            long sslPollItemStride,
             long descTypeOffset, long descValueOffset, long eventsOffset,
             long reventsOffset, boolean supported, String description) {
 
@@ -560,17 +562,9 @@ abstract class QuicPlatformSupport {
             MemoryLayout tv = MemoryLayout.structLayout(
                     ValueLayout.JAVA_LONG.withName("tv_sec"),
                     ValueLayout.JAVA_LONG.withName("tv_usec"));
-            MemoryLayout desc = MemoryLayout.structLayout(
-                    ValueLayout.JAVA_INT.withName("type"),
-                    ValueLayout.JAVA_INT.withName("padding"),
-                    ValueLayout.ADDRESS.withName("value"));
-            MemoryLayout item = MemoryLayout.structLayout(
-                    desc.withName("desc"),
-                    ValueLayout.JAVA_LONG.withName("events"),
-                    ValueLayout.JAVA_LONG.withName("revents"));
             return new Abi(ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, tv,
                     ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, 0, 8,
-                    item, 32, 0, 8, 16, 24,
+                    32, 0, 8, 16, 24,
                     false, "unavailable placeholder ABI");
         }
     }

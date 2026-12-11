@@ -89,8 +89,8 @@ public interface QuicConnectionManager {
      * thread). The ngtcp2 and quiche shutdown drains re-invoke it on the stop
      * thread after the poll thread has been joined; the OpenSSL shutdown drain
      * instead runs the queued protocol-data flush there. The implementation
-     * must not assume it runs off the poll
-     * thread, and MUST NOT touch the native QUIC connection or
+     * must not assume it always runs on the poll thread, and MUST NOT touch
+     * the native QUIC connection or
      * the poll set - it may only manipulate protocol state and the
      * protocol-specific decoder/encoder (whose own monitor serialises them
      * against worker threads). Any side effect that reaches the wire (for
@@ -115,11 +115,13 @@ public interface QuicConnectionManager {
     /**
      * Returns whether a client-initiated unidirectional stream has been
      * identified as an unknown type whose payload is being read and discarded
-     * (RFC 9114 Section 9). The OpenSSL endpoint uses this to keep such a
-     * stream on a small read buffer: its data is not retained, so the full
-     * re-assembly window is not needed. Other transports may ignore the hook
-     * and allocate their normal read buffer (the default {@code false} keeps
-     * the buffer-growth path fully functional).
+     * (RFC 9114 Section 9). The OpenSSL and quiche endpoints use this to keep
+     * such a stream on a small read buffer: its data is not retained, so the
+     * full re-assembly window is not needed (quiche gates its buffer growth
+     * on it; OpenSSL additionally shrinks the buffer back after
+     * identification). The ngtcp2 endpoint ignores the hook and allocates its
+     * normal read buffer; the default {@code false} keeps that path fully
+     * functional.
      *
      * @param connection The QUIC connection
      * @param streamId   The client unidirectional stream identifier
@@ -250,7 +252,8 @@ public interface QuicConnectionManager {
      * The ordering relative to the delivery of
      * {@link #getServerUniStreamInitData(int)} is backend-specific (the
      * OpenSSL transport reports the stream before the queued init-data write
-     * is flushed, quiche after it, ngtcp2 as documented by its caller), so
+     * is flushed, quiche after it, and ngtcp2 announces streams in index order
+     * once the lower-index streams' init data has been written), so
      * implementations must not assume the init data has already been written
      * when this is called.
      *

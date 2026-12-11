@@ -438,7 +438,8 @@ public class QuicBindings {
     }
 
     /**
-     * {@code int SSL_stream_reset(SSL *ssl, const uint8_t *args, size_t args_len)}
+     * {@code int SSL_stream_reset(SSL *ssl, const SSL_STREAM_RESET_ARGS *args,
+     * size_t args_len)}
      * Resets a QUIC stream with an error code.
      * The args parameter is the SSL_STREAM_RESET_ARGS structure: an 8-byte
      * native-endian {@code uint64_t} application error code, with
@@ -450,7 +451,8 @@ public class QuicBindings {
                             openssl_h.C_POINTER, ABI.sizeT()));
 
     /**
-     * {@code int SSL_stream_reset(SSL *ssl, const uint8_t *args, size_t args_len)}
+     * {@code int SSL_stream_reset(SSL *ssl, const SSL_STREAM_RESET_ARGS *args,
+     * size_t args_len)}
      *
      * @param ssl     The stream SSL object
      * @param args    Pointer to the reset arguments structure, or {@code NULL}
@@ -656,8 +658,9 @@ public class QuicBindings {
     /**
      * {@code int SSL_get_value_uint(SSL *s, uint32_t class_, uint32_t id, uint64_t *v)}
      * Gets a QUIC value (e.g., available streams, idle timeout). The
-     * uint32_t parameters are marshalled as C ints, which FFM sign-extends
-     * correctly for values below 2^31 (all defined identifiers are).
+     * uint32_t parameters are marshalled as same-width 32-bit C ints (FFM
+     * performs no sign extension), which is correct for the defined
+     * identifiers (all below 2^31).
      */
     public static final MethodHandle SSL_get_value_uint$handle =
             createHandle("SSL_get_value_uint",
@@ -687,8 +690,9 @@ public class QuicBindings {
      * Sets a QUIC value (e.g., idle timeout). Not every SSL_VALUE_* is
      * settable: some (for example the stream write buffer size) are read-only
      * and the native call rejects them.
-     * uint32_t parameters are marshalled as C ints, which FFM sign-extends
-     * correctly for values below 2^31 (all defined identifiers are).
+     * uint32_t parameters are marshalled as same-width 32-bit C ints (FFM
+     * performs no sign extension), which is correct for the defined
+     * identifiers (all below 2^31).
      */
     public static final MethodHandle SSL_set_value_uint$handle =
             createHandle("SSL_set_value_uint",
@@ -734,7 +738,9 @@ public class QuicBindings {
     public static long SSL_get_stream_write_buf_stat(MemorySegment ssl, int id) {
         // Reuse the calling thread's 8-byte value scratch instead of
         // allocating a confined arena per call: this method runs once per
-        // stream per drain pass from the mailbox drain loop.
+        // stream per drain pass from the mailbox drain loop. The caller must
+        // pair this with QuicPoll.releaseThreadScratch() before the thread
+        // goes away (the poll loop and the stop-thread reclaim paths do).
         MemorySegment value = QuicPoll.getValueScratch();
         value.set(ValueLayout.JAVA_LONG, 0, 0L);
         if (SSL_get_value_uint(ssl, SSL_VALUE_CLASS_GENERIC, id, value) != 1) {
@@ -1429,10 +1435,9 @@ public class QuicBindings {
      *
      * @param stack The stack
      * @param value The value to push
-     * @return The number of elements after the push, zero on failure, or -1 if
-     *         the stack is {@code NULL} (callers must NULL-check the stack; a
-     *         {@code == 0}-style failure test does not catch the NULL-stack
-     *         case)
+     * @return The number of elements after the push ({@code >= 1}) on
+     *         success, or {@code 0} on failure, including when the stack is
+     *         {@code NULL}
      */
     public static int OPENSSL_sk_push(MemorySegment stack, MemorySegment value) {
         try {

@@ -77,8 +77,11 @@ public class QuicStreamWrapper implements QuicStream {
      * The stream's transport read buffer. Bidirectional request streams start
      * with {@code null} and allocate the configured buffer lazily on the first
      * actual read, so an attacker cannot open many empty request streams and
-     * force one full read buffer per stream. Unidirectional streams still get
-     * their small initial buffer (unknown-type reassembly) at construction.
+     * force one full read buffer per stream. Client-initiated (readable)
+     * unidirectional streams still get their small initial buffer
+     * (unknown-type reassembly) at construction; server-initiated write-only
+     * unidirectional streams get an already-empty buffer (see
+     * {@link #readBufferCapacity}).
      */
     private volatile ByteBuffer readBuffer;
 
@@ -91,9 +94,11 @@ public class QuicStreamWrapper implements QuicStream {
 
     /**
      * Write buffer for pending data to send on the stream. Not volatile: it is
-     * written and read on the poll thread (and by an executor worker only after
-     * the poll-thread publication happens-before via the executor); see the
-     * QuicStream.getWriteBuffer() contract.
+     * written and read on the poll thread. There is no executor-worker
+     * publication path for it in this transport: server-initiated
+     * unidirectional streams get no socket wrapper/handler, and the only
+     * other thread that can touch it (the stop thread) is serialized by the
+     * poll-thread join. See the QuicStream.getWriteBuffer() contract.
      */
     private ByteBuffer writeBuffer;
 
@@ -113,8 +118,11 @@ public class QuicStreamWrapper implements QuicStream {
 
     /**
      * Stream ownership claim: set for the duration of a dispatch, a teardown
-     * free, or a native-release attempt; all native frees and dispatches
-     * claim it atomically to serialize against each other.
+     * free, or a native-release attempt; inline native frees and dispatches
+     * claim it atomically to serialize against each other. Two paths
+     * deliberately do not: the Cleaner's {@link DeferredStreamFree} and the
+     * closed-mailbox inline free in {@code QuicNativeMailbox.queueStreamDrain}
+     * (see their javadocs).
      */
     private final AtomicBoolean processing = new AtomicBoolean(false);
 

@@ -1140,6 +1140,9 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
             int remaining = buffer.remaining();
             if (remaining == 0) {
                 // Entire buffer written; conclude the stream if requested.
+                // Reserved extension hook: the only in-tree caller passes
+                // conclude=false, so this branch is unreachable in-tree; keep
+                // it in sync with the public concludeStream().
                 if (conclude) {
                     concludeStream(stream);
                     stream.setConcluded();
@@ -1357,8 +1360,8 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
      * least once right after this hop lands (the mailbox kick wakes the
      * wait and every drained hop sets the tick reason) - the loop's once-
      * per-iteration engine tick flushes data and FIN together. The
-     * full-engine pump calls this method used to make (one tick per hop) are
-     * redundant under the single-tick loop and their cost scaled with the
+     * full-engine pump calls that this method used to make (one tick per hop)
+     * are redundant under the single-tick loop, and their cost scaled with the
      * whole connection fleet, so they were removed; this is what keeps the
      * per-response worker-hop cost constant in the fleet size.
      * <p>

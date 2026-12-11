@@ -80,8 +80,9 @@ public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
      * permit and the wake check re-validates it against the sequence
      * counter). Only one waiter per direction is supported in practice (the
      * stream's processing flag serialises handlers); a second registration
-     * overwrites the waiter slot, so the replaced thread falls back to waiting
-     * out the configured timeout.
+     * overwrites the waiter slot, but the replaced waiter is still woken by
+     * any signal because the wake check is gated on the shared sequence
+     * counter, not on the slot, so it does not wait out the whole timeout.
      */
     private final AtomicReference<Thread> readWaiter = new AtomicReference<>();
     private final AtomicReference<Thread> writeWaiter = new AtomicReference<>();
@@ -162,7 +163,9 @@ public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
      * <p>
      * Contract: implementations must include any transport-owned prefetch
      * buffer whose bytes will be served by the next read from this wrapper
-     * (the clean-FIN probe depends on it), and the method may be called from
+     * (the clean-FIN probe depends on it). Transports with a prefetch buffer
+     * override this method (all three bundled transports do) because their
+     * probes need per-transport liveness guards. The method may be called from
      * any thread, including the transport's poll thread. It must therefore
      * never block on a lock that a worker may hold while waiting for a
      * poll-thread hop; an implementation whose buffers are guarded by such a
@@ -174,24 +177,7 @@ public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
      */
     public boolean hasBufferedReadData() {
         SocketBufferHandler handler = getSocketBufferHandler();
-        if (handler != null && !handler.isReadBufferEmpty()) {
-            return true;
-        }
-        return hasPrefetchReadData();
-    }
-
-
-    /**
-     * Returns whether a transport-owned prefetch buffer holds bytes that the
-     * next read from this wrapper will serve. The default is {@code false};
-     * transports with a prefetch buffer override this hook, which lets them
-     * reuse the base buffer check instead of reimplementing the whole probe.
-     * Like {@link #hasBufferedReadData()}, it must be non-blocking.
-     *
-     * @return {@code true} if a transport prefetch buffer holds bytes
-     */
-    protected boolean hasPrefetchReadData() {
-        return false;
+        return handler != null && !handler.isReadBufferEmpty();
     }
 
 

@@ -57,8 +57,8 @@ import org.apache.tomcat.util.res.StringManager;
  * PSK change requires a certificate/configuration reload to rebuild the
  * selector and the native snapshot.
  * <p>
- * The snapshot is built once by {@link #buildCertConfig(SSLHostConfig,
- * SSLHostConfig[])} on top of {@link CertificateLoader#loadCertEntry} for the
+ * The snapshot is built once by {@link #buildCertConfigOrThrow} on top of
+ * {@link CertificateLoader#loadCertEntry} for the
  * server certificates and one {@link QuicClientAuthConfig} per host for the
  * client-certificate verification policy and trust material, and is released
  * with {@link #free()} when discarded (on certificate reload or endpoint
@@ -738,6 +738,9 @@ public class QuicCertConfig {
             sb.append(uri.getScheme()).append("://");
             if (uri.getHost() != null) {
                 sb.append(uri.getHost());
+            }
+            if (uri.getPort() != -1) {
+                sb.append(':').append(uri.getPort());
             }
             if (uri.getRawPath() != null) {
                 sb.append(uri.getRawPath());

@@ -44,9 +44,15 @@ import org.apache.tomcat.util.net.AbstractEndpoint;
  * @param <U> Unused placeholder for the underlying-socket type parameter of
  *            AbstractEndpoint. QUIC has no per-connection accept loop, so
  *            every transport instantiates this as {@code Long} and leaves
- *            {@code serverSocketAccept()}, {@code setSocketOptions(U)},
- *            {@code destroySocket(U)} and {@code doCloseServerSocket()} as
- *            throwing/no-op stubs.
+ *            {@code serverSocketAccept()} and {@code setSocketOptions(U)}/
+ *            {@code destroySocket(U)} as throwing/no-op stubs.
+ *            {@code doCloseServerSocket()} must never close the multiplexed
+ *            listener socket: every transport leaves it a no-op (OpenSSL and
+ *            quiche also set {@code paused} there for defense-in-depth).
+ *            The graceful-shutdown new-work refusal comes from
+ *            {@code AbstractEndpoint.closeServerSocketGraceful()} calling
+ *            {@code getHandler().pause()}, so new work is refused while
+ *            existing connections drain.
  */
 public abstract class QuicEndpoint<U> extends AbstractEndpoint<QuicStream, U> {
 
@@ -78,6 +84,16 @@ public abstract class QuicEndpoint<U> extends AbstractEndpoint<QuicStream, U> {
     public void setQuicProtocol(QuicProtocol protocol) {
         this.quicProtocol = protocol;
     }
+
+
+    /**
+     * Returns the per-stream read buffer size in bytes. The application
+     * protocol layer uses this value as the retention-window bound for
+     * partially re-assembled QPACK instructions and frames.
+     *
+     * @return The read buffer size in bytes
+     */
+    public abstract int getReadBufferSize();
 
 
     /**

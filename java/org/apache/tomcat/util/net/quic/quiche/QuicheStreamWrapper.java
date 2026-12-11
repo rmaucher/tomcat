@@ -17,6 +17,7 @@
 package org.apache.tomcat.util.net.quic.quiche;
 
 import java.nio.ByteBuffer;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.tomcat.util.net.quic.QuicStream;
@@ -106,8 +107,8 @@ public class QuicheStreamWrapper implements QuicStream {
      * lands on a free claim (the retry wins it) or observes the parked
      * waiter and re-runs it.
      */
-    private final java.util.concurrent.ConcurrentLinkedQueue<Runnable> claimWaiters =
-            new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<Runnable> claimWaiters =
+            new ConcurrentLinkedQueue<>();
 
     /**
      * Current read state of the stream.

@@ -140,7 +140,6 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
             ValueLayout.JAVA_LONG,
             TV_SEC_OFFSET,
             TV_USEC_OFFSET,
-            SSL_POLL_ITEM_LAYOUT,
             SSL_POLL_ITEM_STRIDE,
             DESC_TYPE_OFFSET,
             DESC_VALUE_OFFSET,
@@ -210,6 +209,10 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
             reason = sm.getString("quicPlatform.missingSymbols",
                     String.join(", ", MISSING_SYMBOLS));
         } else if (TIMEVAL_LAYOUT.byteSize() != 16 ||
+                // These layouts are defined by this class, so the checks are
+                // defensive invariant assertions for a future edit, not a
+                // runtime ABI probe (the runtime ABI gate is ADDRESS.byteSize()
+                // above).
                 POLLFD_SIZE != 8 || SSL_POLL_ITEM_SIZE != 32 ||
                 SSL_POLL_ITEM_STRIDE != 32 || DESC_TYPE_OFFSET != 0 ||
                 DESC_VALUE_OFFSET != 8 || SSL_POLL_EVENTS_OFFSET != 16 ||
@@ -580,6 +583,14 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
         private final Arena arena;
         private final int wakeFd;
         private boolean closed;
+        /**
+         * Whether close(2) actually released {@link #wakeFd}. A failed close
+         * must not be recorded as released, otherwise the eventfd would leak
+         * for the lifetime of the JVM (the previous code marked the wakeup
+         * closed before attempting the release, making it non-retryable).
+         * Guarded by this instance's monitor together with {@link #closed}.
+         */
+        private boolean fdReleased;
         private final MemorySegment pollfds;
         private final MemorySegment counter;
         /**
@@ -681,6 +692,7 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
                     deadline = Long.MAX_VALUE;
                 }
             }
+            boolean firstIteration = true;
             while (true) {
                 long remainingMs = 0;
                 if (finite) {
@@ -692,11 +704,19 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
                         if (remainingMs > Integer.MAX_VALUE) {
                             remainingMs = Integer.MAX_VALUE;
                         } else if (remainingMs < 0) {
-                            return 0;
+                            if (firstIteration) {
+                                // Do not skip the first poll when the deadline
+                                // computation was descheduled past timeout 0
+                                // (the ngtcp2 twin has the same guard).
+                                remainingMs = 0;
+                            } else {
+                                return 0;
+                            }
                         }
                     }
                 }
                 int rc;
+                firstIteration = false;
                 try {
                     rc = (int) poll$handle.invokeExact(pollfds, 2L,
                             finite ? (int) remainingMs : -1);
@@ -729,13 +749,16 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
                 if ((sockRevents & POLLIN) != 0) {
                     events |= EVENT_SOCK;
                 }
-                // The OpenSSL transport treats poll error/hangup events as
-                // fatal only when nothing readable is reported; the
-                // ngtcp2/quiche wakeups instead map them to "readable". The
-                // difference is documented as an intentional divergence: an
-                // error event here means the wake primitive itself is broken
-                // (the endpoint backs off on -1), while the twins let the
-                // poll loop consume the event and continue.
+                // The OpenSSL transport treats POLLERR/POLLHUP as fatal only
+                // when nothing readable is reported; the ngtcp2/quiche
+                // wakeups instead map those two to "readable" so the loop's
+                // own read surfaces the condition. POLLNVAL is surfaced as a
+                // wait failure by all three implementations when nothing
+                // readable was reported. The difference is documented as an
+                // intentional divergence: an error event here means the wake
+                // primitive itself is broken (the endpoint backs off on -1),
+                // while the twins let the poll loop consume the event and
+                // continue.
                 if (events == 0 && ((wakeRevents | sockRevents) &
                         (POLLERR | POLLHUP | POLLNVAL)) != 0) {
                     if (log.isDebugEnabled()) {
@@ -768,21 +791,32 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
         @Override
         public void close() {
             synchronized (this) {
-                if (closed) {
+                if (closed && fdReleased) {
                     return;
                 }
+                // Stop kicks first; the descriptor release below is retried on
+                // later calls until close(2) actually succeeds.
                 closed = true;
+                if (!fdReleased) {
+                    // Do not mark the descriptor released unless close(2)
+                    // actually succeeded: a failed close would otherwise leak
+                    // the eventfd for the lifetime of the JVM (the old code
+                    // set closed before the close and made the method
+                    // non-retryable).
+                    if (closeFd(wakeFd) == 0) {
+                        fdReleased = true;
+                    } else {
+                        log.warn(sm.getString(
+                                "quicEndpoint.wakeupCloseError"));
+                    }
+                }
                 try {
-                    closeFd(wakeFd);
-                } finally {
-                    try {
-                        arena.close();
-                    } catch (Throwable t) {
-                        ExceptionUtils.handleThrowable(t);
-                        if (log.isDebugEnabled()) {
-                            log.debug(sm.getString(
-                                    "quicEndpoint.wakeupCloseError"), t);
-                        }
+                    arena.close();
+                } catch (Throwable t) {
+                    ExceptionUtils.handleThrowable(t);
+                    if (log.isDebugEnabled()) {
+                        log.debug(sm.getString(
+                                "quicEndpoint.wakeupCloseError"), t);
                     }
                 }
             }
@@ -795,12 +829,18 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
     }
 
 
-    private static void closeFd(int fd) {
+    /**
+     * Invokes close(2) and returns its result ({@code 0} on success,
+     * {@code -1} on a syscall or binding failure). Callers that own a
+     * long-lived descriptor must check the result and retry on failure;
+     * constructor-failure cleanup may ignore it.
+     */
+    private static int closeFd(int fd) {
         try {
-            close$handle.invokeExact(fd);
+            return (int) close$handle.invokeExact(fd);
         } catch (Throwable t) {
             ExceptionUtils.handleThrowable(t);
-            // Ignore close failures on cleanup paths.
+            return -1;
         }
     }
 }

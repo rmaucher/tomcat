@@ -6001,7 +6001,7 @@ class Http3Processor extends AbstractProcessor
         // frames the application writes. Only a non-CONNECT response with
         // such a status takes the no-body branch below.
         if (successfulConnect ||
-                !(statusCode < 200 || statusCode == 204 || statusCode == 205 || statusCode == 304)) {
+                !(statusCode == 204 || statusCode == 205 || statusCode == 304)) {
             if (successfulConnect) {
                 // RFC 9110 Section 9.3.6: a server MUST NOT send
                 // Transfer-Encoding or Content-Length in a 2xx response to
@@ -6045,9 +6045,11 @@ class Http3Processor extends AbstractProcessor
                 normalizeContentLengthHeaders(h, response.getContentLengthLong());
             }
         } else {
-            if (statusCode < 200 || statusCode == 204) {
+            if (statusCode == 204) {
                 // RFC 9110 Section 8.6: a server MUST NOT send a
-                // Content-Length field in a 1xx or 204 response.
+                // Content-Length field in a 204 response. (Interim 1xx
+                // responses never reach this method: statuses are normalized
+                // to [200,599] before the response-headers path.)
                 h.removeHeader("content-length");
             }
             if (statusCode == 205) {

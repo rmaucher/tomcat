@@ -247,14 +247,6 @@ public class QuicCertificateManager {
     private long sniCertApplyFailureCount;
 
     /**
-     * Last time a client-auth application failure was logged and the number
-     * of failures seen so far (same rate limit as the certificate-application
-     * failure above).
-     */
-    private long lastSniClientAuthApplyFailureLogMs;
-    private long sniClientAuthApplyFailureCount;
-
-    /**
      * Last time an invalid SNI host name was rejected and the number seen so
      * far; client-triggered and rate-limited like the other handshake warnings.
      */
@@ -1203,19 +1195,7 @@ public class QuicCertificateManager {
                 setSniAlert(al, QuicBindings.SSL_AD_INTERNAL_ERROR);
                 return QuicBindings.SSL_TLSEXT_ERR_ALERT_FATAL;
             }
-            if (!applyClientAuth(ssl, config, hostKey)) {
-                long count = ++sniClientAuthApplyFailureCount;
-                long now = System.currentTimeMillis();
-                if (now - lastSniClientAuthApplyFailureLogMs >=
-                        CERT_APPLY_FAILURE_LOG_INTERVAL_MS) {
-                    lastSniClientAuthApplyFailureLogMs = now;
-                    log.error(sm.getString(
-                            "quicEndpoint.sniClientAuthApplyFailed") +
-                            " (occurrence [" + count + "])");
-                }
-                setSniAlert(al, QuicBindings.SSL_AD_INTERNAL_ERROR);
-                return QuicBindings.SSL_TLSEXT_ERR_ALERT_FATAL;
-            }
+            applyClientAuth(ssl, config, hostKey);
             return QuicBindings.SSL_TLSEXT_ERR_OK;
         } catch (Throwable t) {
             reportFatalFailure(t);
@@ -1348,9 +1328,9 @@ public class QuicCertificateManager {
      * @param config  The current configuration snapshot
      * @param hostKey The lower-cased serving host key
      *
-     * @return {@code true} if the policy was applied
+     * @throws IllegalStateException If the policy cannot be resolved or applied
      */
-    private boolean applyClientAuth(MemorySegment ssl, QuicCertConfig config,
+    private void applyClientAuth(MemorySegment ssl, QuicCertConfig config,
             String hostKey) {
         QuicClientAuthConfig auth = resolveClientAuth(config, hostKey);
         if (auth == null) {
@@ -1384,12 +1364,18 @@ public class QuicCertificateManager {
         }
         QuicBindings.SSL_set_verify_depth(ssl, auth.verificationDepth);
         applyClientCaNames(ssl, auth);
+        // A native SSL address may be reused after a connection is freed.
+        // Drop any Java-trust verdict memoized for a previous connection at
+        // this address before capturing the new policy, so a reused address
+        // can never inherit a stale verdict even if a transport misses the
+        // forget callback.
+        Long key = Long.valueOf(ssl.address());
+        javaTrustVerdicts.remove(key);
         // Capture the policy now. The later Certificate/CertificateVerify
         // flights may run in another engine tick, after a certificate reload
         // has replaced certConfig; the verify callbacks must continue with the
         // policy and trust source that were applied to this connection.
-        connectionClientAuth.put(Long.valueOf(ssl.address()), auth);
-        return true;
+        connectionClientAuth.put(key, auth);
     }
 
 
@@ -1561,17 +1547,25 @@ public class QuicCertificateManager {
 
     /**
      * Returns a callback that performs the same removal as
-     * {@link #forgetConnection(long)} but captures only the policy map, not
-     * this manager. Transports that hand the callback to a Cleaner state need
-     * this form: capturing the manager (or an adapter that holds endpoint
-     * method references) would keep the endpoint and its connection wrappers
-     * strongly reachable from the Cleaner.
+     * {@link #forgetConnection(long)} but captures only the per-connection
+     * maps, not this manager. Transports that hand the callback to a Cleaner
+     * state need this form: capturing the manager (or an adapter that holds
+     * endpoint method references) would keep the endpoint and its connection
+     * wrappers strongly reachable from the Cleaner. Both the captured
+     * client-auth policy and the memoized Java-trust verdict are removed, so
+     * the verdict cache cannot retain entries for freed connections and a
+     * reused native {@code SSL*} address cannot inherit a stale verdict.
      *
      * @return The map-only forget callback
      */
     public LongConsumer getForgetConnectionCallback() {
-        Map<Long, QuicClientAuthConfig> map = connectionClientAuth;
-        return sslAddress -> map.remove(Long.valueOf(sslAddress));
+        Map<Long, QuicClientAuthConfig> authMap = connectionClientAuth;
+        Map<Long, Boolean> verdictMap = javaTrustVerdicts;
+        return sslAddress -> {
+            Long key = Long.valueOf(sslAddress);
+            authMap.remove(key);
+            verdictMap.remove(key);
+        };
     }
 
 

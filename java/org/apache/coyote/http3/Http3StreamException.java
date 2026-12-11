@@ -38,12 +38,6 @@ class Http3StreamException extends Http3Exception {
     }
 
 
-    Http3StreamException(String msg, Http3Error error, long streamId, Throwable cause) {
-        super(msg, error, cause);
-        this.streamId = streamId;
-    }
-
-
     /**
      * @return The identifier of the stream that must be reset with this
      *         error.

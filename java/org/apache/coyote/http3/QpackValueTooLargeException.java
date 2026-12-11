@@ -57,13 +57,13 @@ import java.io.Serial;
  * an oversize value is rejected before it can mutate any decoder state.
  * </p>
  */
-class QpackValueTooLargeException extends QpackException {
+public class QpackValueTooLargeException extends QpackException {
 
     @Serial
     private static final long serialVersionUID = 1L;
 
 
-    QpackValueTooLargeException(String msg) {
+    public QpackValueTooLargeException(String msg) {
         super(msg);
     }
 }

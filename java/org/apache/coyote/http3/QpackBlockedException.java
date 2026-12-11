@@ -57,7 +57,7 @@ public class QpackBlockedException extends QpackException {
     private final long requiredInsertCount;
 
 
-    QpackBlockedException(long requiredInsertCount) {
+    public QpackBlockedException(long requiredInsertCount) {
         super(sm.getString("qpack.blocked",
                 Long.valueOf(requiredInsertCount)));
         this.requiredInsertCount = requiredInsertCount;

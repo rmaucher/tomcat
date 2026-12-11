@@ -71,10 +71,13 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
 
     /**
      * Maximum size of the staging buffer used by a direct-path read. A single
-     * native read returns at most one received STREAM-frame chunk, so staging
-     * the caller's whole remaining space (up to the HTTP/3 processor's 64 KiB
-     * input buffer) amplified transient allocation for every read. Reads
-     * report partial results, so a bounded staging buffer is correct.
+     * native read returns up to the staging capacity of bytes from quiche's
+     * coalesced stream receive buffer (which may span several STREAM frames).
+     * Sizing the staging buffer to the caller's whole remaining space (up to
+     * the HTTP/3 processor's 64 KiB input buffer) would only increase the
+     * transient per-read heap allocation; reads report partial results, so
+     * a bounded staging buffer is correct and the caller loops to drain the
+     * stream.
      */
     private static final int DIRECT_READ_STAGING_LIMIT = 16 * 1024;
 
@@ -962,6 +965,11 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
             dataLeft = !socketBufferHandler.isWriteBufferEmpty();
         }
         if (!dataLeft && !nonBlockingWriteBuffer.isEmpty()) {
+            // This resolves to the public WriteBuffer.Sink overload (this
+            // class implements WriteBuffer.Sink); the package-private
+            // SocketWrapperBase overload is not accessible outside
+            // org.apache.tomcat.util.net. ByteBufferHolder.flip() is
+            // idempotent, so a partially drained holder resumes correctly.
             dataLeft = nonBlockingWriteBuffer.write(this, false);
             if (!dataLeft && !socketBufferHandler.isWriteBufferEmpty()) {
                 doWrite(false);
@@ -1559,6 +1567,12 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                     MemorySegment der = out.get(ValueLayout.ADDRESS, 0);
                     long length = outLen.get(ValueLayout.JAVA_LONG, 0);
                     if (der.equals(MemorySegment.NULL) || length <= 0) {
+                        return null;
+                    }
+                    // A malformed/huge native length must not drive an
+                    // oversized allocation: cap it like the sibling
+                    // readAlpnProtocol()/readReason() native-output readers.
+                    if (length > 65535) {
                         return null;
                     }
                     byte[] bytes = der.reinterpret(length, localArena, null)

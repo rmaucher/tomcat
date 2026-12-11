@@ -26,8 +26,11 @@ import org.apache.tomcat.util.ExceptionUtils;
 
 /**
  * The OpenSSL QUIC polling building blocks: the {@code SSL_POLL_EVENT_*},
- * {@code SSL_STREAM_*} and {@code SSL_ACCEPT_STREAM_*} protocol constants and
- * the static {@code SSL_poll()} driver. The native {@code SSL_POLL_ITEM} /
+ * {@code SSL_STREAM_*} and {@code SSL_ACCEPT_STREAM_*} protocol constants, the
+ * static {@code SSL_poll()} driver, the per-thread confined native scratch
+ * lifecycle (with its paired {@code releaseThreadScratch()} contract) and the
+ * write-state predicates ({@code isWriteStateClosed} /
+ * {@code isTerminalWriteState}). The native {@code SSL_POLL_ITEM} /
  * {@code BIO_POLL_DESCRIPTOR} struct layouts themselves are defined by the
  * platform implementation ({@link QuicLinuxPlatformSupport}) and exposed to
  * this driver as offsets/stride through {@link QuicPlatformSupport.Abi}.
@@ -62,7 +65,8 @@ import org.apache.tomcat.util.ExceptionUtils;
 public final class QuicPoll {
 
     private QuicPoll() {
-        // Utility class - constants, layout and the SSL_poll() driver only.
+        // Utility class - constants, layout, the SSL_poll() driver, the
+        // per-thread native scratch lifecycle and the write-state predicates.
     }
 
     /**
@@ -87,8 +91,12 @@ public final class QuicPoll {
      * Failure: {@code SSL_poll()} failed to poll the item. {@code SSL_poll()}
      * sets it on the failing item and returns 0; items after the first failing
      * item are not processed and therefore report no events ({@code SSL_poll(3)}
-     * still initialises all revents before returning). The endpoint must evict
-     * such items.
+     * still initialises all revents before returning). Consumers must evict
+     * such items or otherwise neutralise the failure so the flag cannot starve
+     * the rest of the poll set. QuicOpenSSLEndpoint evicts failing stream and
+     * connection items; it deliberately retains a failing listener item and
+     * engages its backoff, because dropping the listener would break the whole
+     * endpoint.
      */
     public static final long SSL_POLL_EVENT_F = 1L << 0;
     /**
@@ -220,8 +228,7 @@ public final class QuicPoll {
      * getters and stays undefined.
      */
     /**
-     * Stream state is OK. The {@code SSL_STREAM_STATE_NONE} (0) sentinel is
-     * never reported through the read/write state getters and stays undefined.
+     * Stream state is OK.
      */
     public static final int SSL_STREAM_STATE_OK = 1;
     /**

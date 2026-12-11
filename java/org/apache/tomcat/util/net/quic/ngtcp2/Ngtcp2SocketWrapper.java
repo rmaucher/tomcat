@@ -56,8 +56,9 @@ import org.apache.tomcat.util.res.StringManager;
  * OpenSSL wrapper: it uses the same {@code hasBufferedWrites} contract, with
  * the native calls expressed through the ngtcp2 stream API on the parent
  * connection
- * ({@code ngtcp2_conn_stream_recv/send/shutdown}) instead of quiche's
- * per-stream handle. The held-back FIN tail is an optional frame-efficiency
+ * ({@code ngtcp2_conn_stream_recv/send/shutdown}) instead of the OpenSSL
+ * transport's per-stream {@code SSL} objects. The held-back FIN tail is an
+ * optional frame-efficiency
  * optimization; normal HTTP/3 response flushes release it without the FIN,
  * which ngtcp2 retransmits reliably as a separate frame.
  */
@@ -75,11 +76,13 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
 
     /**
      * Maximum size of the staging buffer used by a direct-path read. A single
-     * native read returns at most the stream prefetch buffer or one received
-     * STREAM-frame chunk, so staging the caller's whole remaining space (up to
-     * the HTTP/3 processor's 64 KiB input buffer) amplified transient
-     * allocation for every read by up to ~64x. Read requests report partial
-     * results, so a bounded staging buffer is functionally correct.
+     * native read returns up to the staging capacity of bytes from the
+     * stream's receive buffer (bounded by the transport's prefetch/flow-control
+     * window, not by a single STREAM frame), so sizing the staging buffer to
+     * the caller's whole remaining space (up to the HTTP/3 processor's 64 KiB
+     * input buffer) would inflate the transient per-read allocation by up to
+     * ~64x. Read requests report partial results, so a bounded staging buffer
+     * is functionally correct.
      */
     private static final int DIRECT_READ_STAGING_LIMIT = 16 * 1024;
 
@@ -218,7 +221,8 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
      * {@code null} result into their own contract: read paths throw
      * {@code EOFException}, write paths throw {@code IOException}, and
      * best-effort paths ({@code concludeStream}, {@code resetStream},
-     * {@code processSendfile}) return silently.
+     * {@code shutdownRead}) return silently. {@code processSendfile} never
+     * calls this method and fails closed independently.
      *
      * @return the live stream, or {@code null} if it must not be touched
      */
@@ -448,8 +452,9 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
 
     /*
      * The stream for the park-time re-arm index registration (the re-arm
-     * sweep work set). Null when the stream is already detached, in which
-     * case there is no sweep that could serve this wait anyway.
+     * sweep work set). {@link #getSocket()} never returns null; a stream that
+     * has been detached is handled by the re-arm bookkeeping rather than by a
+     * null return here.
      */
     private Ngtcp2StreamWrapper rearmStream() {
         return getSocket();
@@ -611,7 +616,9 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                     int limit = socketBufferHandler.getReadBufferSize();
                     if (to.remaining() >= limit) {
                         // Direct path: read straight from the QUIC stream into
-                        // the caller's buffer, up to its full remaining space.
+                        // the caller's buffer, bounded per call by
+                        // DIRECT_READ_STAGING_LIMIT; the blocking retry loop
+                        // picks up the remainder.
                         nRead = fillReadBufferDirectCopy(to);
                     } else {
                         nRead = fillReadBuffer();
@@ -1497,6 +1504,15 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
 
 
     @Override
+    public boolean hasAsyncIO() {
+        // HTTP/3 never initiates vectored I/O on QUIC streams, and the sibling
+        // transports reject the capability explicitly. Do not advertise an
+        // untested surface (see the wrapper's vectored-I/O hooks).
+        return false;
+    }
+
+
+    @Override
     public void registerWriteInterest() {
         Ngtcp2StreamWrapper stream = getSocket();
         if (stream != null && stream.setWriteInterestIfAbsent()) {
@@ -1921,9 +1937,11 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
     /**
      * SSLSupport implementation for QUIC streams on the ngtcp2 transport.
      * The negotiated cipher suite and TLS session ID are read from the
-     * connection's OpenSSL {@code SSL} object (on the poll thread); the peer
-     * certificate chain is empty because the endpoint never requests a client
-     * certificate. QUIC always runs over TLS 1.3 (RFC 9001 Section 4.2).
+     * connection's OpenSSL {@code SSL} object (on the poll thread). The peer
+     * certificate chain reflects the certificates the client presented when
+     * client-certificate authentication was requested; it is empty when no
+     * client certificate was requested or presented. QUIC always runs over
+     * TLS 1.3 (RFC 9001 Section 4.2).
      */
     private static class Ngtcp2SSLSupport implements SSLSupport {
         private final Ngtcp2SocketWrapper wrapper;

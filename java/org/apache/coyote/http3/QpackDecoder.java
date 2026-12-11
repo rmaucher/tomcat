@@ -104,7 +104,8 @@ public class QpackDecoder {
     /**
      * Set when the connection owning this decoder is closed. Blocked stream
      * waits must stop instead of waiting for inserts that can no longer
-     * arrive. Volatile because waiters check it outside the decoder monitor.
+     * arrive. Volatile for defensive visibility; every current reader and the
+     * writer hold this decoder's monitor.
      */
     private volatile boolean closed = false;
 
@@ -211,10 +212,11 @@ public class QpackDecoder {
      * flag.
      * <p>
      * This narrowing shim is used for the int-bounded values of this
-     * decoder: literal name/value lengths on both the encoder and request
-     * streams, the Set Dynamic Table Capacity value, and the table indexes of
-     * encoder instructions (Insert with Name Reference and Duplicate). A
-     * value above {@code Integer.MAX_VALUE} is reported as a QPACK
+     * decoder: literal name lengths on both the encoder and request streams,
+     * the Set Dynamic Table Capacity value, and the table indexes of encoder
+     * instructions (Insert with Name Reference and Duplicate). String value
+     * lengths are bounded by the same rule inside {@link Qpack#decodeString}.
+     * A value above {@code Integer.MAX_VALUE} is reported as a QPACK
      * implementation-limit failure (RFC 9204 Section 7.4; the caller scopes
      * it to a stream or connection error according to the stream the
      * instruction arrived on).
@@ -287,8 +289,16 @@ public class QpackDecoder {
      * connection and may be invoked concurrently from different worker
      * threads, so instruction processing and header block decoding are
      * mutually exclusive.
+     * <p>
+     * On return the buffer position is past the consumed instruction. If the
+     * instruction is incomplete the position is restored to where the
+     * instruction started, so the caller can retain the bytes and re-invoke
+     * this method with more data; a zero-progress return therefore means
+     * "incomplete, retain". The decoder mutates no state on an incomplete
+     * instruction.
      *
-     * @param buffer The buffer containing the instruction
+     * @param buffer The buffer containing the instruction; on return its
+     *               position reflects the contract above
      * @throws QpackException If the instruction is invalid
      */
     public synchronized void processInstruction(ByteBuffer buffer) throws QpackException {
@@ -349,7 +359,7 @@ public class QpackDecoder {
                     // from an unknown instruction type.
                     throw new QpackException(sm.getString("qpackdecoder.invalidIndex", Integer.valueOf(nameIndex)));
                 }
-                name = Qpack.STATIC_TABLE[nameIndex].name;
+                name = Qpack.staticTableEntry(nameIndex).name;
             } else {
                 // Per RFC 9204 Section 3.2.5, in encoder instructions a
                 // relative index of 0 refers to the most recently inserted
@@ -934,7 +944,7 @@ public class QpackDecoder {
             if (index >= Qpack.STATIC_TABLE_LENGTH) {
                 throw new QpackException(sm.getString("qpackdecoder.invalidIndex", Long.valueOf(index)));
             }
-            return Qpack.STATIC_TABLE[(int) index];
+            return Qpack.staticTableEntry((int) index);
         }
         return getDynamicEntryByAbsolute(currentBase - 1 - index);
     }
@@ -1156,15 +1166,19 @@ public class QpackDecoder {
         // wrapped one fewer time
         if (ric > maxValue) {
             if (ric <= fullRange) {
-                // The encoding is ambiguous, not invalid: a conformant encoder
-                // whose encoder stream lags by more than MaxEntries inserts can
-                // produce it (RFC 9204 Section 2.2.1 explicitly allows such
-                // lag, which is why blocked streams exist). MaxWrapped is zero
+                // The encoding is ambiguous: a lagging encoder stream can
+                // produce it. RFC 9204 Section 4.5.1.1 requires failing the
+                // connection with QPACK_DECOMPRESSION_FAILED, but Tomcat
+                // deliberately blocks the stream instead (blocked streams exist
+                // precisely to tolerate encoder-stream lag). MaxWrapped is zero
                 // in this branch, so `ric` (= encoded - 1) is the smallest
                 // candidate Required Insert Count and, being above MaxValue,
                 // it exceeds TotalNumberOfInserts: the caller blocks the
                 // stream and re-runs the reconstruction once further inserts
-                // have arrived instead of failing the connection.
+                // have arrived. This deliberate deviation is pinned by
+                // testLaggedEncoderStreamBlocksAmbiguousInsertCount; the
+                // earlier "Section 2.2.1 allows such lag" rationale misstated
+                // the RFC.
                 return ric;
             }
             ric -= fullRange;

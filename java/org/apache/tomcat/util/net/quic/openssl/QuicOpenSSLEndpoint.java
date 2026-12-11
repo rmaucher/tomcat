@@ -6256,8 +6256,9 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                     }
                     break;
                 case ERROR_OTHER:
-                    // Error bucket with no specific handler (for example a non-listener
-                    // EL with no EC/ECD/ER/EW): nothing to run, but the bucket was hit.
+                    // Defensive fallback: no specific handler claims this
+                    // bucket (see QuicEventDispatcher.ERROR_OTHER). Nothing to
+                    // run, but the bucket was hit.
                     break;
                 case INCOMING_CONNECTION:
                     try {
@@ -9232,8 +9233,8 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         }
 
         // Accept UNI streams first
-        // Read UNI stream data immediately. Client control stream (1) carries
-        // SETTINGS, QPACK encoder stream (5) carries encoder instructions.
+        // Read UNI stream data immediately. Client control stream (2) carries
+        // SETTINGS, QPACK encoder stream (6) carries encoder instructions.
         // These must be read before processing BIDI stream data.
         int[] accepted = acceptStreams(connItem.getSsl(), QuicPoll.SSL_ACCEPT_STREAM_UNI,
                 conn, "handleIncomingStream: accepted UNI", true);
@@ -12962,9 +12963,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         stream.clearProcessing();
         wakeClaimWaiters(stream, conn);
 
-        // Defer the native free until the next poll iteration, after
-        // SSL_poll() has flushed any pending packets (for example a
-        // RESET_STREAM requested just before this close) to the network.
+        // Defer the native free until the next poll iteration, after the
+        // engine's SSL_handle_events() tick has flushed any pending packets
+        // (for example a RESET_STREAM requested just before this close) to
+        // the network.
         // freeSslOnce() is atomic with the Cleaner and runs unconditionally,
         // including while the owning connection is closing: a stream SSL
         // holds a reference on the connection and must be freed before the

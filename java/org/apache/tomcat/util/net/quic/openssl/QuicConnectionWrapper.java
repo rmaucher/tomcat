@@ -81,7 +81,7 @@ public class QuicConnectionWrapper implements QuicConnection {
     /**
      * Poll item for this connection.
      */
-    private QuicPollItem pollItem;
+    private volatile QuicPollItem pollItem;
 
     /**
      * Map of stream ID to stream wrapper.
@@ -454,7 +454,8 @@ public class QuicConnectionWrapper implements QuicConnection {
     /**
      * Applies a pending-state transition, reporting whether it actually
      * changed the flag. Package-private: the owning endpoint keeps its
-     * endpoint-wide pending count consistent with the flag.
+     * endpoint-wide protocol-data mark bookkeeping (mark queue and
+     * per-connection sweep sets) consistent with the flag.
      *
      * @param pending The new pending state
      *
@@ -717,7 +718,13 @@ public class QuicConnectionWrapper implements QuicConnection {
         for (int i = 0; i < name.length(); i++) {
             char c = name.charAt(i);
             int type = Character.getType(c);
-            if (Character.isISOControl(c) || type == Character.LINE_SEPARATOR ||
+            // Reject non-ASCII as well as control/format characters: the
+            // QuicConnection contract treats non-ASCII names like a missing
+            // SNI, and the ngtcp2/quiche wrappers reject c > 0x7F. OpenSSL
+            // accepts such names, so filter them here for parity and to keep
+            // them out of the log.
+            if (c > 0x7F || Character.isISOControl(c) ||
+                    type == Character.LINE_SEPARATOR ||
                     type == Character.PARAGRAPH_SEPARATOR ||
                     type == Character.FORMAT) {
                 return INVALID_SNI;
@@ -1060,6 +1067,14 @@ public class QuicConnectionWrapper implements QuicConnection {
             return false;
         }
         if (freed.getAndSet(true)) {
+            return false;
+        }
+        // Re-check the sticky failure flag after claiming the free: a
+        // concurrent SSL_free() that failed between the initial check and the
+        // CAS sets connectionFreeFailed and then resets freed, which would
+        // otherwise let this call perform a second (and unsafe) SSL_free().
+        if (connectionFreeFailed.get()) {
+            freed.set(false);
             return false;
         }
         try {

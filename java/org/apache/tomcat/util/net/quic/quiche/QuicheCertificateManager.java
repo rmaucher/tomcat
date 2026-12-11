@@ -84,11 +84,12 @@ import org.apache.tomcat.util.res.StringManager;
  * paths with a warning; that is a deliberate conservative policy.
  * <p>
  * The configured certificate file is passed to the native BoringSSL PEM
- * loader. The Java-side certificate parsing does not inspect or reject
- * private-key PEM blocks, so a combined certificate+private-key file is not
- * rejected up front (whether the native loader accepts it depends on
- * BoringSSL's PEM tolerance); put the private key in
- * {@code certificateKeyFile} to keep the two separate.
+ * loader after a Java-side certificate pre-parse (needed for chain
+ * detection). That pre-parse rejects private-key PEM blocks, so
+ * {@code certificateFile} must contain certificate(s) only; a combined
+ * certificate+private-key file fails the build with a certificate-parse
+ * error (fail-closed). Supply the private key via
+ * {@code certificateKeyFile}.
  * <p>
  * Relative {@code certificateFile}, {@code certificateKeyFile},
  * {@code certificateChainFile} and {@code caCertificateFile} values resolve
@@ -117,11 +118,13 @@ class QuicheCertificateManager {
     /**
      * Server-advertised limit for client-initiated unidirectional streams.
      * HTTP/3 needs three (control, QPACK encoder, QPACK decoder). Keep a
-     * small headroom for unknown/grease streams, but do not multiply the
-     * per-stream read buffers: each client uni stream materializes a full
-     * {@code readBufferSize} buffer, so the limit of 16 streams costs
-     * 256 KiB per connection with the default 16 KiB buffer (128 streams
-     * would cost 2 MiB).
+     * small headroom for unknown/grease streams. Per-stream read buffers are
+     * small initially: each client uni stream starts with
+     * min(readBufferSize, UNI_INITIAL_READ_BUFFER_SIZE) and only identified
+     * (non-discarded) streams grow to {@code readBufferSize} when the initial
+     * buffer fills, so the limit of 16 bounds the aggregate per-connection
+     * stream/bookkeeping cost without preallocating a full buffer per opened
+     * stream.
      */
     private static final long INITIAL_MAX_STREAMS_UNI = 16;
 
@@ -170,7 +173,6 @@ class QuicheCertificateManager {
     static final class Config {
         private final MemorySegment ptr;
         private final File materializedPem;
-        private final File materializedKey;
         private final File materializedCa;
         private final long generation;
         // The reload trigger that built this generation; part of the object
@@ -180,11 +182,10 @@ class QuicheCertificateManager {
         // Null for the generation built by initialize().
         private final String reason;
 
-        Config(MemorySegment ptr, File materializedPem, File materializedKey,
+        Config(MemorySegment ptr, File materializedPem,
                 File materializedCa, long generation, String reason) {
             this.ptr = ptr;
             this.materializedPem = materializedPem;
-            this.materializedKey = materializedKey;
             this.materializedCa = materializedCa;
             this.generation = generation;
             this.reason = reason;
@@ -334,7 +335,6 @@ class QuicheCertificateManager {
             }
         }
         deleteQuietly(c.materializedPem);
-        deleteQuietly(c.materializedKey);
         deleteQuietly(c.materializedCa);
         if (fatalError != null) {
             throw fatalError;
@@ -352,6 +352,16 @@ class QuicheCertificateManager {
     private Config buildConfig(SSLHostConfig sslHostConfig, String reason)
             throws IOException {
         String hostName = sslHostConfig.getHostName();
+        if (!sslHostConfig.getPreSharedKeys().isEmpty()) {
+            // quiche 0.30.1 exposes no pre-shared-key configuration in its C
+            // API. Silently ignoring a configured PSK would drop PSK
+            // authentication on a mixed host or leave a PSK-only host failing
+            // with a misleading "no certificate configured" error, so reject
+            // the configuration at bind/reload time instead (fail-closed, like
+            // the other unsupported security settings below).
+            throw new IOException(sm.getString("quicheEndpoint.pskUnsupported",
+                    hostName));
+        }
         SSLHostConfig.CertificateVerification verification =
                 sslHostConfig.getCertificateVerification();
         String caFile = trimToNull(sslHostConfig.getCaCertificateFile());
@@ -491,8 +501,8 @@ class QuicheCertificateManager {
         String keyPath;
         try {
             SSLHostConfigCertificate certificate = resolveCertificate(sslHostConfig);
-            String certFile = certificate.getCertificateFile();
-            String keyFile = certificate.getCertificateKeyFile();
+            String certFile = trimToNull(certificate.getCertificateFile());
+            String keyFile = trimToNull(certificate.getCertificateKeyFile());
             if (certFile == null || certFile.length() == 0) {
                 throw new IOException(sm.getString(
                         "quicheEndpoint.certificateLoadFailed",
@@ -503,10 +513,9 @@ class QuicheCertificateManager {
             if (keyFile == null || keyFile.length() == 0) {
                 // Mirrors the documented Certificate attribute default: the
                 // key is loaded from the certificate file. The Java-side
-                // parsing does not reject a combined PEM, so this fallback
-                // relies on the native BoringSSL loader accepting a
-                // certificate+key file (certificateKeyFile is the safe
-                // configuration).
+                // pre-parse below rejects a
+                // combined certificate+key PEM up front (fail-closed), so
+                // certificateKeyFile is the reliable configuration.
                 keyFile = certFile;
             }
             if (certFile.toLowerCase(java.util.Locale.ENGLISH).endsWith(".p12") ||
@@ -517,9 +526,10 @@ class QuicheCertificateManager {
                         "PKCS#12 certificate sources are not supported by the " +
                         "quiche transport (PEM files required)"));
             }
-            String chainFile = certificate.getCertificateChainFile();
+            String chainFile = trimToNull(certificate.getCertificateChainFile());
             URI certUri = configFileUri(certFile);
-            boolean certIncludesChain = certificateCount(certFile) > 1;
+            List<X509Certificate> parsedCertificates = readCertificates(certFile);
+            boolean certIncludesChain = parsedCertificates.size() > 1;
             boolean useChainFile = chainFile != null && chainFile.length() > 0 &&
                     !certIncludesChain;
             if (certIncludesChain && chainFile != null && chainFile.length() > 0) {
@@ -528,7 +538,7 @@ class QuicheCertificateManager {
             }
             if (useChainFile || !"file".equalsIgnoreCase(certUri.getScheme())) {
                 materializedPem = materializeChainPem(certFile,
-                        useChainFile ? chainFile : null);
+                        parsedCertificates, useChainFile ? chainFile : null);
                 certPath = materializedPem.getAbsolutePath();
             } else {
                 // A local file resource: quiche can load it directly, and no
@@ -711,7 +721,7 @@ class QuicheCertificateManager {
             deleteQuietly(materializedCa);
             throw e;
         }
-        return new Config(cfg, materializedPem, materializedKey, materializedCa,
+        return new Config(cfg, materializedPem, materializedCa,
                 gen, reason);
     }
 
@@ -772,8 +782,9 @@ class QuicheCertificateManager {
      * location without new configuration surface, and no config-free
      * alternative here changes the risk.
      */
-    private File materializeChainPem(String certFile, String chainFile) throws IOException {
-        List<X509Certificate> certificates = readCertificates(certFile);
+    private File materializeChainPem(String certFile,
+            List<X509Certificate> certificates, String chainFile)
+            throws IOException {
         if (certificates.isEmpty()) {
             throw new IOException(sm.getString(
                     "quicheEndpoint.certParseError", certFile));
@@ -858,11 +869,6 @@ class QuicheCertificateManager {
             }
         }
         return sb.toString().getBytes(StandardCharsets.US_ASCII);
-    }
-
-
-    private static int certificateCount(String path) throws IOException {
-        return readCertificates(path).size();
     }
 
 

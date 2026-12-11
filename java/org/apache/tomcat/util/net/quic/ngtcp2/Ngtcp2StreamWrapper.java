@@ -17,6 +17,7 @@
 package org.apache.tomcat.util.net.quic.ngtcp2;
 
 import java.nio.ByteBuffer;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.tomcat.util.net.quic.QuicStream;
@@ -110,8 +111,8 @@ public class Ngtcp2StreamWrapper implements QuicStream {
      * lands on a free claim (the retry wins it) or observes the parked
      * waiter and re-runs it.
      */
-    private final java.util.concurrent.ConcurrentLinkedQueue<Runnable> claimWaiters =
-            new java.util.concurrent.ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<Runnable> claimWaiters =
+            new ConcurrentLinkedQueue<>();
 
     /**
      * Current read state of the stream.
@@ -163,7 +164,10 @@ public class Ngtcp2StreamWrapper implements QuicStream {
 
     /**
      * Whether the endpoint has removed this stream from its bookkeeping.
-     * Set on the poll thread by the endpoint's stream close paths.
+     * Set by the endpoint's stream close paths; the connection wrapper's
+     * {@code closeAllStreams()} may also set it from the start/stop threads
+     * (or a handler worker completing a deferred free) after the poll loop
+     * has stopped, hence the volatile field.
      */
     private volatile boolean deregistered;
 
@@ -177,10 +181,12 @@ public class Ngtcp2StreamWrapper implements QuicStream {
     /**
      * Write interest flag, latched by {@link #setWriteInterestIfAbsent()}
      * and consulted by the writable sweep to decide which buffered writes to
-     * retry. CAS-based so the false→true / true→false transitions can be
-     * counted exactly against the connection's write re-arm index (a stream is
-     * keyed in that index while the latch - or a parked blocking writer -
-     * holds interest).
+     * retry. The latch and the connection's write re-arm index are two
+     * separate atomics: a worker can CAS the latch after the sweep already
+     * observed and cleared it, so transiently unbalanced index entries are
+     * possible (the deregistered race cleanup removes all index units rather
+     * than exactly one). The writable sweep and {@code closeAllStreams()}
+     * self-heal such entries.
      */
     private final AtomicBoolean writeInterest = new AtomicBoolean(false);
 
@@ -293,7 +299,9 @@ public class Ngtcp2StreamWrapper implements QuicStream {
 
     /**
      * Whether the stream's pre-read buffer currently holds bytes. The buffer
-     * contents are confined to the poll thread and the read lock; the probe is
+     * contents are confined to the poll thread (all mutations happen on the
+     * poll thread via {@code onPollThread} hops); the read lock guards the
+     * wrapper's separate socket buffer, not this pre-read buffer. The probe is
      * called from the poll-thread re-arm sweeps and from worker-thread read
      * waits (a benign atomic read of the buffer position; a stale observation
      * is covered by the re-check after waiter registration).

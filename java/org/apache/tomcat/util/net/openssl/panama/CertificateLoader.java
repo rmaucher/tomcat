@@ -93,11 +93,12 @@ public final class CertificateLoader {
 
     /**
      * A single native certificate + private key pair (for one key type),
-     * loaded from one {@link SSLHostConfigCertificate}. The native objects
-     * are allocated in the arena of the configuration snapshot that owns
-     * them and are
-     * referenced (not copied) when applied to a connection by the SNI
-     * callback.
+     * loaded from one {@link SSLHostConfigCertificate}. The {@code X509} and
+     * {@code EVP_PKEY} objects are allocated on the OpenSSL heap; the owning
+     * arena holds only the DER staging bytes. They are released by
+     * {@link #freeCertEntry(CertificateEntry)} when the configuration snapshot
+     * is discarded, not by closing the arena, and are referenced (not copied)
+     * when applied to a connection by the SNI callback.
      */
     public static final class CertificateEntry {
 
@@ -113,7 +114,10 @@ public final class CertificateLoader {
 
         /**
          * Intermediate chain certificates ({@code X509 *}), sent after the
-         * leaf. May be empty.
+         * leaf. May be empty. The array is a mutable Java-side view owned by
+         * this entry; it must not be modified after the entry has been
+         * published. Its elements are OpenSSL-heap objects released by
+         * {@link CertificateLoader#freeCertEntry(CertificateEntry)}.
          */
         public final MemorySegment[] chain;
 

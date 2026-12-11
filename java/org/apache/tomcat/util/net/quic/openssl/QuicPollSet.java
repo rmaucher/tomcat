@@ -67,8 +67,9 @@ import org.apache.tomcat.util.res.StringManager;
  * updates made through the items) happens on the QUIC poll thread:
  * {@code bind()} adds the listener item before the poll thread starts,
  * worker threads hop poll-set mutations to the poll thread, and the set is
- * cleared by {@code stopInternal()} and closed by {@code unbind()} only after
- * the poll thread has stopped. The mutation entry points perform no locking
+ * cleared by {@code stopInternal()}, and cleared and closed again by
+ * {@code unbind()}'s bind-resource release, all only after the poll thread
+ * has stopped. The mutation entry points perform no locking
  * of their own; the lookup map is a ConcurrentHashMap purely as a defensive
  * measure - all access is poll-thread-confined as stated above.
  */
@@ -87,8 +88,8 @@ public class QuicPollSet {
      * Debug-only confinement check applied to the mutating entry points
      * ({@link #add(QuicPollItem)}, {@link #remove(long)} and
      * {@link #clear()}). The endpoint supplies its assertNativeAccess()
-     * checker; the no-arg constructor installs a no-op so the class stays
-     * usable stand-alone.
+     * checker; every constructor requires a non-null checker, so the class is
+     * not usable without one.
      */
     private final Consumer<String> confinementCheck;
 
@@ -175,16 +176,6 @@ public class QuicPollSet {
      * Segment that holds the result_count value for SSL_poll.
      */
     private final MemorySegment resultCountSegment;
-
-
-    /**
-     * Creates a new poll set.
-     */
-    public QuicPollSet() {
-        this(operation -> {
-            // No confinement enforcement for stand-alone/test use.
-        });
-    }
 
 
     /**
@@ -348,20 +339,24 @@ public class QuicPollSet {
      * same item marks the set changed so the next poll pass observes a
      * want-events update made just before the call.
      * <p>
-     * A different item for the same {@code SSL*} address is a regression: the
-     * address has been reused, or an old item survived a failed removal while
-     * its SSL object was released. Keeping the old item would make the new
-     * stream/connection unpolled and, once the native address is reused, could
-     * poll the new SSL with stale application state. The stale item is
-     * therefore evicted and the new item is disposed; the caller must abort or
-     * clean up the new object rather than continue with an unregistered item.
+     * A different item for the same {@code SSL*} address is handled in two
+     * ways. If the existing item belongs to a live object (the live-item test
+     * reports it as live), the existing registration is retained and only the
+     * new item is disposed: two live SSL objects cannot share an address, so
+     * the duplicate is an erroneous registration and evicting the healthy item
+     * would stop polling a live object. If the existing item is stale (its SSL
+     * was released or its wrapper is gone), the stale item is evicted, the
+     * eviction listener is notified, and the new item is disposed; the caller
+     * must abort or clean up the new object rather than continue with an
+     * unregistered item.
      *
      * @param item     The item being added
      * @param previous The item already tracked for the same SSL address
      *
      * @return {@code true} if {@code item} is the already-tracked item,
-     *         {@code false} after evicting the stale item and disposing the
-     *         new one
+     *         {@code false} if the new item was disposed, either because a
+     *         live item already owns the address or because the stale item was
+     *         evicted
      */
     private boolean handleDuplicateAdd(QuicPollItem item, QuicPollItem previous) {
         if (previous != item) {
@@ -499,10 +494,11 @@ public class QuicPollSet {
                     "Poll item is not a member of this set");
         }
         if (pollCount == pollItems.length) {
-            // Defensive capacity guard: within one pass addPollItem() only
-            // appends to the subset (membership add()/remove() run in event
-            // handlers, after writePollItems()), so this fires when every
-            // member is selected (the full-member compatibility path).
+            // Unreachable defensive guard: pollCount <= count <= capacity <=
+            // pollItems.length always holds, and if every member were already
+            // selected each addPollItem() call would return early at the
+            // isPollActive() check above. Kept as belt-and-braces for a
+            // future invariant change; the grow below preserves the subset.
             // Preserve the subset that was already selected.
             QuicPollItem[] newPollItems =
                     new QuicPollItem[Math.max(pollItems.length * 2, pollCount + 1)];

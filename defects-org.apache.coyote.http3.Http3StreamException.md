@@ -1,0 +1,16 @@
+# Review: org.apache.coyote.http3.Http3StreamException
+
+**Role:** Package-private stream-scoped subclass of `Http3Exception` carrying the identifier of the stream that must be reset (`streamId`) plus the inherited `Http3Error` code. It is the vehicle by which `Http3Processor` tells the endpoint "reset *this* stream only, with this error code"; the base `Http3Exception` covers connection-scoped failures. Consumed by `Http3Processor.handleStreamOrConnectionError` and defensively excluded from connection-error-code extraction in `Http3ConnectionManager.getProtocolErrorCode`.
+**Reviewed:** java/org/apache/coyote/http3/Http3StreamException.java lines 1-54 (full file), 2026-12-10.
+
+## Issues
+
+No issues found (all reported issues fixed).
+
+## Verified non-issues
+
+- **Stream ID correctness:** every construction site passes the processor's own `streamId` field, which is set from the QUIC stream at the start of `service()` (Http3Processor.java:798-801) before any frame/QPACK processing; the initial `-1` (line 334) is unreachable from these sites. `getStreamId()` is consumed only for debug logging (Http3Processor.java:1167); the actual RESET_STREAM targets the wrapper's own stream, so even a stale ID could not misroute a reset.
+- **Error-code scoping:** all 24 sites carry stream-appropriate codes — `H3_MESSAGE_ERROR` (malformed field lines, oversized field sections, Content-Length violations), `H3_FRAME_ERROR` (oversized frame, Http3Processor.java:4328-4331), `H3_QPACK_DECOMPRESSION_FAILED` (truncated field line, Http3Processor.java:4801-4805), `H3_REQUEST_CANCELLED` (peer reset while blocked, Http3Processor.java:5131-5132). No connection-only code (e.g. `H3_EXCESSIVE_LOAD`, which is thrown as a base `Http3Exception` at Http3Processor.java:1412-1415) is ever wrapped in `Http3StreamException`, so the classifier's short-circuit cannot turn a connection code into a RESET_STREAM code.
+- **Classifier contract:** `handleStreamOrConnectionError` (Http3Processor.java:1353-1361) treats any `Http3StreamException` as stream-scoped via `e instanceof Http3StreamException || e.getError().isStreamError()`; `Http3ConnectionManager.getProtocolErrorCode` (Http3ConnectionManager.java:1904-1917) returns 0 for `Http3StreamException` as defence in depth, so a stream code can never be propagated into a QUIC CONNECTION_CLOSE frame.
+- **Hierarchy placement:** extending the public `Http3Exception` (rather than `Exception`) lets the single `catch (Http3Exception)` in service()/trailer paths handle it when the more specific catch does not fire first, and the catch ordering in service() (Http3StreamException at 1165 before Http3Exception at 1186) gives it priority. Package-private visibility matches the base class javadoc ("the concrete stream-scoped subclass remains an internal implementation detail", Http3Exception.java:28-29); all consumers are in `org.apache.coyote.http3`.
+- **Serialization:** `@Serial private static final long serialVersionUID = 1L;` present (lines 29-30), consistent with the rest of the package.

@@ -117,9 +117,11 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
 
     /**
      * Largest blocked-stream timeout whose millisecond-to-nanosecond
-     * conversion does not overflow {@link Long}. Larger values would make the
-     * deadline arithmetic wrap to a negative time and turn a deliberately
-     * long wait into an immediate return.
+     * conversion stays within {@link Long}. The deadline consumer
+     * ({@code Http3Processor.deadlineFromNow}) uses a saturating conversion
+     * plus an explicit overflow guard, so an oversized value would not wrap to
+     * a negative deadline; this bound keeps the configured delay representable
+     * and is enforced by the configuration setter.
      */
     public static final long MAX_QPACK_BLOCKED_STREAM_TIMEOUT_MS =
             Long.MAX_VALUE / 1_000_000L;
@@ -203,7 +205,7 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      * Whether to advertise the experimental (unregistered) H2 compatible
      * identity setting (0x22). Disabled by default.
      */
-    private boolean h2CompatibleIdentity = false;
+    private volatile boolean h2CompatibleIdentity = false;
 
     /**
      * Whether to accept requests whose :scheme pseudo-header is not
@@ -211,7 +213,7 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      * policy (and default) as the HTTP/2 implementation. Since QUIC always
      * uses TLS, the consistent scheme is "https".
      */
-    private boolean allowSchemeMismatch = false;
+    private volatile boolean allowSchemeMismatch = false;
 
     /**
      * Idle timeout in milliseconds (RFC 9000 Section 10.1).
@@ -233,6 +235,24 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
         // DefaultServlet uses the buffered copy path.
         endpoint.setUseSendfile(false);
         endpoint.setQuicProtocol(this);
+    }
+
+
+    /**
+     * HTTP/3 has no sendfile path: response bodies must be written through the
+     * output buffer as HTTP/3 DATA frames. This is reported as unsupported
+     * unconditionally rather than trusting the endpoint's {@code useSendfile}
+     * attribute, because that attribute is writable at runtime (for example
+     * via JMX) and {@code AbstractEndpoint} defaults it to {@code true}.
+     * Honouring it would make {@code DefaultServlet} take the sendfile path,
+     * whose filename attributes no HTTP/3 component consumes, silently
+     * dropping large static response bodies.
+     *
+     * @return always {@code false}; HTTP/3 never supports sendfile
+     */
+    @Override
+    public boolean isSendfileSupported() {
+        return false;
     }
 
 
@@ -284,6 +304,12 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
 
     /**
      * Returns the maximum QPACK dynamic table capacity in bytes.
+     * <p>
+     * The value actually advertised by a connection may be lower: the
+     * connection manager clamps it so a conformant peer's largest legal
+     * QPACK Insert instruction fits the endpoint's per-stream read-buffer
+     * re-assembly window (see the readBufferSize connector property) and
+     * logs a warning when it lowers the configured value.
      *
      * @return The configured capacity
      */
@@ -756,16 +782,18 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      * Characters that are additionally permitted in the request target
      * (path) received by this connector, above those RFC 9110 Section 7.1
      * allows. Same semantics (and same {@link HttpParser} whitelist) as the
-     * HTTP/1.1 and HTTP/2 connector property.
+     * HTTP/1.1 connector property; HTTP/2 request-target validation uses the
+     * same whitelist through the underlying HTTP/1.1 protocol.
      */
-    private String relaxedPathChars = null;
+    private volatile String relaxedPathChars = null;
 
     /**
      * Characters that are additionally permitted in the query string
-     * received by this connector. Same semantics as the HTTP/1.1 and HTTP/2
-     * connector property.
+     * received by this connector. Same semantics as the HTTP/1.1 connector
+     * property; HTTP/2 request-target validation uses the same whitelist
+     * through the underlying HTTP/1.1 protocol.
      */
-    private String relaxedQueryChars = null;
+    private volatile String relaxedQueryChars = null;
 
     /**
      * Parser holding the (relaxed) request-target and query character
@@ -778,7 +806,8 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
     /**
      * Returns the characters that are additionally permitted in the request
      * target (path), above those RFC 9110 Section 7.1 allows. Same semantics
-     * as the HTTP/1.1 and HTTP/2 connector property.
+     * as the HTTP/1.1 connector property; HTTP/2 request-target validation
+     * uses the same whitelist through the underlying HTTP/1.1 protocol.
      *
      * @return The additional path characters, or {@code null} if none
      */
@@ -789,8 +818,9 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
 
     /**
      * Sets the characters that are additionally permitted in the request
-     * target (path). Same semantics as the HTTP/1.1 and HTTP/2 connector
-     * property.
+     * target (path). Same semantics as the HTTP/1.1 connector property;
+     * HTTP/2 request-target validation uses the same whitelist through the
+     * underlying HTTP/1.1 protocol.
      *
      * @param relaxedPathChars The additional characters, or {@code null}
      *                         for none
@@ -803,7 +833,9 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
 
     /**
      * Returns the characters that are additionally permitted in the query
-     * string. Same semantics as the HTTP/1.1 and HTTP/2 connector property.
+     * string. Same semantics as the HTTP/1.1 connector property; HTTP/2
+     * request-target validation uses the same whitelist through the underlying
+     * HTTP/1.1 protocol.
      *
      * @return The additional query characters, or {@code null} if none
      */
@@ -814,7 +846,9 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
 
     /**
      * Sets the characters that are additionally permitted in the query
-     * string. Same semantics as the HTTP/1.1 and HTTP/2 connector property.
+     * string. Same semantics as the HTTP/1.1 connector property; HTTP/2
+     * request-target validation uses the same whitelist through the underlying
+     * HTTP/1.1 protocol.
      *
      * @param relaxedQueryChars The additional characters, or {@code null}
      *                          for none
@@ -922,13 +956,13 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      * set, the application-provided value is used unless
      * {@code serverRemoveAppProvidedValues} is enabled.
      */
-    private String server = null;
+    private volatile String server = null;
 
     /**
      * Whether an application-provided Server header is removed from
      * responses when no {@code server} value is configured.
      */
-    private boolean serverRemoveAppProvidedValues = false;
+    private volatile boolean serverRemoveAppProvidedValues = false;
 
     /**
      * The alternative service to announce via the Alt-Svc response header
@@ -936,7 +970,7 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      * service is assumed to listen on the port of the request. An
      * Alt-Svc header set by the application takes precedence.
      */
-    private String altService = null;
+    private volatile String altService = null;
 
 
     /**
@@ -1163,7 +1197,7 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
     /**
      * The maximum number of trailer headers allowed per request.
      */
-    private int maxTrailerCount = 100;
+    private volatile int maxTrailerCount = 100;
 
 
     /**
@@ -1191,7 +1225,7 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
     /**
      * The maximum size of trailer headers in bytes.
      */
-    private int maxTrailerSize = 8 * 1024;
+    private volatile int maxTrailerSize = 8 * 1024;
 
 
     /**
@@ -1458,7 +1492,11 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
 
     @Override
     public void addUpgradeProtocol(UpgradeProtocol upgradeProtocol) {
-        // No-op: HTTP/3 doesn't support nested upgrade protocols
+        // HTTP/3 doesn't support nested upgrade protocols; mirror the AJP
+        // precedent and warn rather than silently discarding the
+        // configuration.
+        getLog().warn(sm.getString("http3Protocol.noUpgrade",
+                upgradeProtocol.getClass().getName()));
     }
 
 

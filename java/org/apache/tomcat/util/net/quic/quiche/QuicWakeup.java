@@ -40,16 +40,20 @@ import org.apache.tomcat.util.res.StringManager;
  * which is what the mailbox does for every queued poll task.
  * <p>
  * This is a deliberate duplicate of the
- * {@code org.apache.tomcat.util.net.quic.openssl.QuicWakeup} primitive
- * (the OpenSSL original cannot be shared: it lives in an FFM-gated transport
- * package and its libc downcalls route through the OpenSSL bindings, whose
- * initialization requires libssl). It keeps the same public surface, but its
- * libc downcalls are served by {@link QuicheBindings} so a machine running
- * only the quiche endpoint never needs libssl.
+ * {@code org.apache.tomcat.util.net.quic.openssl.QuicWakeup} primitive.
+ * That primitive cannot be shared: it lives in the libssl-gated openssl
+ * package behind the platform-selector/availability machinery and takes a
+ * {@code QuicPlatformSupport.SocketHandle} rather than a raw fd, so importing
+ * it would drag that package's gating into the quiche transport. This class
+ * keeps the same public surface, but its libc downcalls are served by
+ * {@link QuicheBindings} so a machine running only the quiche endpoint never
+ * needs libssl.
  * <p>
  * {@link #kick()} may be called from any thread. {@link #await(long)},
  * {@link #consumeWake()} and {@link #close()} are called only from the poll
- * thread (close also from the stop path after the poll loop has stopped).
+ * thread (close also from the endpoint's unbind/re-bind and bind-failure
+ * cleanup paths, each after the poll loop has stopped or was never started
+ * for the generation).
  */
 final class QuicWakeup {
 
@@ -121,6 +125,8 @@ final class QuicWakeup {
      * Set once {@code close(2)} has actually released the eventfd. A failed
      * close leaves this false so a later {@link #close()} can retry the
      * descriptor release even though {@link #closed} already stopped kicks.
+     * No current caller closes an instance twice (the endpoint nulls the
+     * wakeup field before closing), so the retry is defense-in-depth only.
      */
     private boolean fdReleased;
 
@@ -271,6 +277,7 @@ final class QuicWakeup {
                 deadline = Long.MAX_VALUE;
             }
         }
+        boolean firstIteration = true;
         while (true) {
             long remainingMs = 0;
             boolean finite = timeoutMs >= 0;
@@ -283,13 +290,22 @@ final class QuicWakeup {
                 if (remainingMs > Integer.MAX_VALUE) {
                     remainingMs = Integer.MAX_VALUE;
                 } else if (remainingMs < 0) {
-                    // Deadline already gone (a deschedule between the EINTR
-                    // deadline check and this recomputation can overshoot it).
-                    // A negative value passed to poll() would mean infinite
-                    // wait; report the timeout instead.
-                    return 0;
+                    if (firstIteration) {
+                        // The initial call must still run poll(2) once so
+                        // already-pending events are not missed when the
+                        // thread was descheduled past the deadline (parity
+                        // with the ngtcp2 twin).
+                        remainingMs = 0;
+                    } else {
+                        // Deadline already gone (a deschedule between the
+                        // EINTR deadline check and this recomputation can
+                        // overshoot it). A negative value passed to poll()
+                        // would mean infinite wait; report the timeout.
+                        return 0;
+                    }
                 }
             }
+            firstIteration = false;
             int rc = QuicheBindings.poll(pollfds, 2, finite ? (int) remainingMs : -1);
             if (rc < 0) {
                 // errno_location() returns an unbounded zero-length segment

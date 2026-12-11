@@ -1255,7 +1255,13 @@ public class TestHttp3Section_4_1 extends Http3TestBase {
                         "0123456789".getBytes(StandardCharsets.US_ASCII)),
                 "--fin-after", "0.5",
                 "--timeout", "15",
-                "--wait", "1"), CLIENT_TIMEOUT_SECONDS);
+                // The /sleep servlet answers after 1 s and the client stops
+                // observing COMPLETED_GRACE (0.5 s) after EOF, so a delayed
+                // response can be missed under load. The explicit --wait is
+                // capped at MAX_WAIT_GRACE (2 s); raise it from 1 to 5 to use
+                // the full grace and avoid the intermittent
+                // "expected 1 response but was 0" failure.
+                "--wait", "5"), CLIENT_TIMEOUT_SECONDS);
 
         validateStatus(output.getResponse(), 200);
         Assert.assertEquals("Expected stream error H3_MESSAGE_ERROR after the "

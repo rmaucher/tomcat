@@ -88,8 +88,11 @@ final class Ngtcp2CertificateManager {
             // The delegate is already initialized. Per its ownership contract
             // the rejected snapshot stays with the caller, so release it here;
             // the delegate never installed it and will not free it.
-            config.free();
-            CertificateLoader.closeQuietly(config.arena);
+            try {
+                config.free();
+            } finally {
+                CertificateLoader.closeQuietly(config.arena);
+            }
             throw new IOException(e);
         } catch (IOException e) {
             throw e;
@@ -129,13 +132,26 @@ final class Ngtcp2CertificateManager {
                 discardPrepared(config);
             }
             throw e;
+        } catch (Error e) {
+            // An Error escaping swapConfig (for example a VM error during the
+            // cipher-policy check) before ownership transfer would leak the
+            // staged native snapshot (X509/EVP_PKEY plus its arena). Release
+            // it before propagating, mirroring the OpenSSL endpoint's swap
+            // task.
+            if (!ownershipTransferred.get()) {
+                discardPrepared(config);
+            }
+            throw e;
         }
     }
 
     void discardPrepared(Config config) {
         if (config != null) {
-            config.config.free();
-            CertificateLoader.closeQuietly(config.config.arena);
+            try {
+                config.config.free();
+            } finally {
+                CertificateLoader.closeQuietly(config.config.arena);
+            }
         }
     }
 

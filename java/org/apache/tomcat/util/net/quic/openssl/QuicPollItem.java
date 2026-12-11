@@ -67,10 +67,11 @@ public class QuicPollItem {
     private int slot;
 
     /**
-     * Whether this item has been disposed after leaving the poll set or
-     * losing a duplicate-address add. Only a lifecycle marker: the native
-     * struct is written on every poll pass while the item is selected, so no
-     * pending-write state is needed.
+     * Whether this item has been permanently retired - after leaving the poll
+     * set, losing a duplicate-address add, or never having entered the poll
+     * set (refused or un-promoted streams, failed bootstrap). Only a lifecycle
+     * marker: the native struct is written on every poll pass while the item
+     * is selected, so no pending-write state is needed.
      */
     private volatile boolean disposed;
 
@@ -115,23 +116,9 @@ public class QuicPollItem {
      * {@link #setWantEvents(long)}. The endpoint uses it to force the next
      * poll pass even when no packet, hop or timer would otherwise wake the
      * loop; the forced poll-pass wake is one-shot (consumed by the poll
-     * loop). May be {@code null} for standalone/test items.
+     * loop). Must not be {@code null}.
      */
     private final Runnable interestChangeNotifier;
-
-
-    /**
-     * Creates a new poll item for the given SSL object. No native memory is
-     * allocated here; {@link #writeTo(MemorySegment, long)} materialises the
-     * struct into the poll set's native array when the item is selected.
-     *
-     * @param ssl    The SSL* pointer (listener, connection, or stream)
-     * @param events The events to monitor
-     * @param data   Application data associated with this item
-     */
-    QuicPollItem(MemorySegment ssl, long events, Object data) {
-        this(ssl, events, data, null);
-    }
 
 
     /**
@@ -141,8 +128,8 @@ public class QuicPollItem {
      * @param ssl                   The SSL* pointer
      * @param events                The initial events mask
      * @param data                  Application data
-     * @param interestChangeNotifier Notifier for interest changes, or
-     *                              {@code null}
+     * @param interestChangeNotifier Notifier for interest changes; required,
+     *                              must not be {@code null}
      */
     QuicPollItem(MemorySegment ssl, long events, Object data,
             Runnable interestChangeNotifier) {
@@ -150,7 +137,8 @@ public class QuicPollItem {
         this.wantEvents = events;
         this.revents = 0;
         this.appData = data;
-        this.interestChangeNotifier = interestChangeNotifier;
+        this.interestChangeNotifier = java.util.Objects.requireNonNull(
+                interestChangeNotifier, "interestChangeNotifier");
     }
 
     /**
@@ -208,9 +196,7 @@ public class QuicPollItem {
             return;
         }
         this.wantEvents = events;
-        if (interestChangeNotifier != null) {
-            interestChangeNotifier.run();
-        }
+        interestChangeNotifier.run();
     }
 
 
@@ -344,8 +330,10 @@ public class QuicPollItem {
     /**
      * Checks the poll failure flag (SSL_POLL_EVENT_F, OpenSSL 3.5+ / 4.0
      * {@code SSL_poll(3)}): SSL_poll() could not poll this item, returned 0
-     * and zeroed the revents of every item after it in the array. The
-     * endpoint evicts such items.
+     * and zeroed the revents of every item after it in the array. Consumers
+     * must evict such items or otherwise neutralise the failure; see
+     * {@link QuicPoll#SSL_POLL_EVENT_F} for the endpoint's listener
+     * exception.
      *
      * @return {@code true} if SSL_POLL_EVENT_F is set
      */
