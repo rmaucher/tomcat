@@ -221,6 +221,10 @@
         interface must implement this method. (markt)
       </fix>
       <!-- Entries for backport and removal before 12.0.0-M1 below this line -->
+      <fix>
+        Include unsolicited HTTP/2 <code>PING</code> acknowledgements in the
+        HTTP/2 overhead calculation. (markt)
+      </fix>
       <add>
         Prevent a partial PUT to the <code>DefaultServlet</code> from creating
         a much larger file than the data sent. The complete length in the
@@ -289,6 +293,21 @@
         a <code>war:</code> URL to a <code>jar:</code> URL. JARs in a packed WAR
         were not scanned if the path contained encoded characters such as
         spaces. (abernal)
+      </fix>
+      <fix>
+        Windows scripts: When <code>CATALINA_HOME</code> is not set, derive it
+        from the location of the script rather than from the current working
+        directory. (markt)
+      </fix>
+      <fix>
+        Quote the realm in BASIC and DIGEST authentication challenges so that a
+        realm name with a quote or a backslash produces a valid
+        <code>WWW-Authenticate</code> header. (abernal)
+      </fix>
+      <fix>
+        Include the <code>Vary</code> header in a 304 response from the
+        <code>DefaultServlet</code> for a resource that has a precompressed
+        variant. (abernal)
       </fix>
     </changelog>
   </subsection>
@@ -440,6 +459,20 @@
         insensitively so a <code>100 (Continue)</code> response is sent for
         <code>Expect: 100-Continue</code>. (abernal)
       </fix>
+      <fix>
+        When using HTTP/2, do not send a <code>RST_STREAM</code> frame for a
+        stream that the client has already reset. RFC 9113 does not permit any
+        frame other than <code>PRIORITY</code> to be sent on a stream after a
+        <code>RST_STREAM</code> has been received for it. (markt)
+      </fix>
+      <fix>
+        Make the parsing of the TLS client hello more strict. The length of each
+        extension must match its content, an extension type may only appear
+        once, and the server name extension is read as a list so that the host
+        name is found when other name types are present and a second host name
+        is rejected. A name of a type other than host name is no longer treated
+        as the host name. (markt)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Jasper">
@@ -554,6 +587,11 @@
         Manager: Remove unnecessary HTML escaping from the sub-title. As per the
         documentation, HTML markup is permitted here. (markt)
       </fix>
+      <fix>
+        Examples: Update the WebSocket examples to only accept a connection if
+        the <code>Origin</code> header, when present, has the same host and port
+        as the <code>Host</code> header of the request. (markt)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Tribes">
@@ -603,6 +641,11 @@
         report when the build is run with code coverage enabled. (dsoumis)
       </add>
       <!-- Entries for backport and removal before 12.0.0-M1 below this line -->
+      <update>
+        Align the classes in the internal fork of Apache Commons FileUpload
+        that were copied from Apache Commons IO with the code in Apache Commons
+        IO 2.19.0. (markt)
+      </update>
     </changelog>
   </subsection>
 </section>
