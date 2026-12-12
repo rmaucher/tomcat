@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -547,6 +548,9 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
             log.trace(sm.getString("upgradeHandler.upgradeDispatch.entry", connectionId, status));
         }
 
+        // With async IO, the preface read for a new connection starts reading frames itself
+        boolean newAsyncConnection = socketWrapper.hasAsyncIO() && connectionState.get() == ConnectionState.NEW;
+
         // WebConnection is not used so passing null here is fine
         // Might not be necessary. init() will handle that.
         init(null);
@@ -556,15 +560,10 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
         try {
             switch (status) {
                 case OPEN_READ:
-                    if (!prefaceReceived) {
+                    if (!prefaceReceived || newAsyncConnection) {
                         /*
-                         * The connection preface is being read asynchronously (a direct HTTP/2 connection or a
-                         * connection that used ALPN) and has not been received yet. The read for it is already
-                         * pending and, once it has completed, frame processing will be started by a further call to
-                         * this method.
-                         *
-                         * Do not start reading frames now. Starting a read here would replace the read timeout that
-                         * applies while waiting for the preface.
+                         * The preface read starts frame processing once it completes, so do not start a second
+                         * reader here. It would replace the preface read timeout or process frames out of order.
                          */
                         result = SocketState.ASYNC_IO;
                         break;
@@ -622,13 +621,15 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
                             }
                         }
 
-                        // Need to know the correct timeout before starting the read
-                        // but that may not be known at this time if one or more
-                        // requests are currently being processed so don't set a
-                        // timeout for the socket...
-                        socketWrapper.setReadTimeout(-1);
-
-                        // ...set a timeout on the connection
+                        // The socket read timeout is managed by the parser for the pending
+                        // frame read and must not be reset here. As with the synchronous
+                        // parser, once a frame read has started the protocol read timeout
+                        // applies until the frame has been completely read, so that a client
+                        // that stalls part way through a frame cannot hold the connection
+                        // open indefinitely. It is cleared again when the next frame read
+                        // starts. Set a timeout on the connection for the case where the
+                        // connection is waiting for a new frame. The number of active streams
+                        // determines whether the keep-alive timeout applies.
                         setConnectionTimeoutForStreamCount(activeRemoteStreamCount.get());
 
                     } catch (Http2Exception ce) {
@@ -2110,6 +2111,16 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
         try {
             Stream stream = getStream(streamId, false);
             if (stream == null) {
+                AbstractNonZeroStream closedStream = getAbstractNonZeroStream(streamId);
+                if (closedStream != null && closedStream.state.isFrameTypePermitted(FrameType.HEADERS)) {
+                    // Trailers sent before the client saw the reset. Decode them for the HPACK state and discard.
+                    increaseOverheadCount(FrameType.HEADERS);
+                    getHpackDecoder().setMaxHeaderCount(getProtocol().getMaxTrailerCount());
+                    getHpackDecoder().setMaxHeaderSize(getProtocol().getMaxTrailerSize());
+                    getHpackDecoder().setHeaderEmitter(new ResetStreamHeaderSink());
+                    return;
+                }
+
                 // New stream
 
                 /*
@@ -2182,6 +2193,11 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
 
     @Override
     public void headersEnd(int streamId, boolean endOfStream) throws Http2Exception {
+        if (getHpackDecoder().getHeaderEmitter() instanceof ResetStreamHeaderSink sink && sink.pseudoHeaderSeen) {
+            // Trailers do not have pseudo-headers so this is a new request re-using the stream ID
+            throw new ConnectionException(sm.getString("upgradeHandler.stream.old", Integer.valueOf(streamId),
+                    Integer.valueOf(maxProcessedStreamId)), Http2Error.PROTOCOL_ERROR);
+        }
         AbstractNonZeroStream abstractNonZeroStream =
                 getAbstractNonZeroStream(streamId, connectionState.get().isNewStreamAllowed());
         if (abstractNonZeroStream instanceof Stream stream) {
@@ -2463,51 +2479,52 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
             } finally {
                 getHpackDecoder().getStreamEmitterLock().unlock();
             }
-
-            int made;
-            original.windowAllocationLock.lock();
-            try {
-                windowAllocationLock.lock();
-                try {
-                    /*
-                     * If the stream being replaced is still in the backlog (usually because it has been reset) remove
-                     * the stream from the backlog along with its allocation request
-                     */
-                    if (backLogStreams.remove(original)) {
-                        // Remove unallocated request from the backlog
-                        backLogSize -= original.getConnectionAllocationRequested();
-                        // Not strictly necessary, but set for consistency
-                        original.setConnectionAllocationRequested(0);
-                    }
-                    made = original.getConnectionAllocationMade();
-                    // Not strictly necessary, but set for consistency
-                    original.setConnectionAllocationMade(0);
-                } finally {
-                    windowAllocationLock.unlock();
-                }
-            } finally {
-                original.windowAllocationLock.unlock();
-            }
-
-            /*
-             * If the stream had received an allocation but not used it, return that allocation to the connection
-             * window.
-             */
-            if (made > 0) {
-                try {
-                    incrementWindowSize(made);
-                } catch (Http2Exception e) {
-                    /*
-                     * Should not happen in normal usage. The exception only occurs if the Window size is increased
-                     * beyond 2^31-1. If a client tries hard enough, it will be able to break its own connection.
-                     */
-                    throw new IllegalStateException(e);
-                }
-            }
         } else {
             if (log.isTraceEnabled()) {
                 log.trace(
                         sm.getString("upgradeHandler.replace.duplicate", getConnectionId(), original.getIdAsString()));
+            }
+        }
+
+        int made;
+        original.windowAllocationLock.lock();
+        try {
+            windowAllocationLock.lock();
+            try {
+                /*
+                 * If the stream being replaced is still in the backlog (usually because it has been reset) remove the
+                 * stream from the backlog along with its allocation request. This must be done even if the stream has
+                 * already been removed from the stream map (e.g. by pruning) otherwise the stream and its allocation
+                 * request will be retained until the connection closes or the backlog is cleared.
+                 */
+                if (backLogStreams.remove(original)) {
+                    // Remove unallocated request from the backlog
+                    backLogSize -= original.getConnectionAllocationRequested();
+                    // Not strictly necessary, but set for consistency
+                    original.setConnectionAllocationRequested(0);
+                }
+                made = original.getConnectionAllocationMade();
+                // Not strictly necessary, but set for consistency
+                original.setConnectionAllocationMade(0);
+            } finally {
+                windowAllocationLock.unlock();
+            }
+        } finally {
+            original.windowAllocationLock.unlock();
+        }
+
+        /*
+         * If the stream had received an allocation but not used it, return that allocation to the connection window.
+         */
+        if (made > 0) {
+            try {
+                incrementWindowSize(made);
+            } catch (Http2Exception e) {
+                /*
+                 * Should not happen in normal usage. The exception only occurs if the Window size is increased beyond
+                 * 2^31-1. If a client tries hard enough, it will be able to break its own connection.
+                 */
+                throw new IllegalStateException(e);
             }
         }
     }
@@ -2679,7 +2696,11 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
 
         @Override
         public void startFrame() {
-            // NO-OP
+            // The header array is reused for every frame of the block and the flags byte is only
+            // assigned for the first frame and added to for the last one, so without the reset a
+            // flag set on an earlier frame (e.g. END_STREAM) would leak onto the following
+            // CONTINUATION frames, which do not define it.
+            Arrays.fill(header, (byte) 0);
         }
 
 
@@ -2719,6 +2740,20 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
                         sm.getString("upgradeHandler.headerWorkspaceTooBig", Integer.toString(workspaceLimit)));
             }
             payload = ByteBuffer.allocate(Integer.min(payload.capacity() * 2, workspaceLimit));
+        }
+    }
+
+
+    // Discards the headers for a stream the server has reset but notes any pseudo-header
+    private static class ResetStreamHeaderSink extends HeaderSink {
+
+        private boolean pseudoHeaderSeen = false;
+
+        @Override
+        public void emitHeader(String name, String value) {
+            if (name.startsWith(":")) {
+                pseudoHeaderSeen = true;
+            }
         }
     }
 }

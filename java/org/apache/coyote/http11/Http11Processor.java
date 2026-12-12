@@ -619,7 +619,13 @@ public class Http11Processor extends AbstractProcessor {
 
 
     private void checkExpectationAndResponseStatus() {
-        if (request.hasExpectation() && !isRequestBodyFullyRead() &&
+        // A 101 Switching Protocols response is a successful protocol switch
+        // rather than a failed request, so when an upgrade is in progress the
+        // unread request body must still be swallowed. swallowInput is left at
+        // its default of true in that case so the body is discarded rather than
+        // surviving as leftover input that would be delivered to the upgraded
+        // protocol.
+        if (!isUpgrade() && request.hasExpectation() && !isRequestBodyFullyRead() &&
                 (response.getStatus() < 200 || response.getStatus() > 299)) {
             // Client sent Expect: 100-continue but received a
             // non-2xx final response. Disable keep-alive (if enabled)
@@ -1140,6 +1146,14 @@ public class Http11Processor extends AbstractProcessor {
 
             int size = headers.size();
             for (int i = 0; i < size; i++) {
+                // RFC 9110, section 5.1 requires a field name to be a token
+                if (!HttpParser.isToken(headers.getName(i).toString())) {
+                    log.warn(sm.getString("http11processor.response.invalidHeader", headers.getName(i),
+                            headers.getValue(i)));
+                    headers.removeHeader(i--);
+                    size--;
+                    continue;
+                }
                 try {
                     outputBuffer.sendHeader(headers.getName(i), headers.getValue(i));
                 } catch (IllegalArgumentException iae) {

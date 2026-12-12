@@ -222,6 +222,34 @@
       </fix>
       <!-- Entries for backport and removal before 12.0.0-M1 below this line -->
       <fix>
+        When processing an SSI <code>exec</code> directive with a
+        <code>cmd</code> parameter, split the command into arguments before
+        substituting variables rather than after so that the value of a
+        variable can no longer add to or alter the arguments of the command.
+        (markt)
+      </fix>
+      <fix>
+        When evaluating an SSI conditional expression, only treat the right
+        hand side of a comparison as a regular expression if it is written as
+        one in the expression. A variable with a value that starts and ends
+        with <code>/</code> is now compared as a string. (markt)
+      </fix>
+      <fix>
+        When the <code>DefaultServlet</code>, <code>FormAuthenticator</code> or
+        <code>LoadBalancerDrainingValve</code> redirect to a request URI, treat
+        a leading <code>\</code> the same as a leading <code>/</code> when
+        collapsing leading slashes so that, if the connector is configured with
+        <code>allowBackslash</code> set to <code>true</code>, the redirect
+        cannot be to a different host. (markt)
+      </fix>
+      <fix>
+        Set a default umask of <code>0027</code> in <code>makebase.sh</code>, as
+        is already done in <code>catalina.sh</code>, so, unless the parent
+        directory has a default ACL, the directories and files it creates are
+        not accessible to users outside the owning group. The umask may be
+        overridden with the <code>UMASK</code> environment variable. (markt)
+      </fix>
+      <fix>
         Include unsolicited HTTP/2 <code>PING</code> acknowledgements in the
         HTTP/2 overhead calculation. (markt)
       </fix>
@@ -309,6 +337,91 @@
         <code>DefaultServlet</code> for a resource that has a precompressed
         variant. (abernal)
       </fix>
+      <fix>
+        When a database connection cannot be obtained, the
+        <code>DataSourceStore</code> session store operations now fail with an
+        <code>IOException</code> instead of silently reporting success. This
+        prevents sessions from being passivated out of memory and lost when the
+        database is temporarily unavailable. (remm)
+      </fix>
+      <fix>
+        Fix the merging of web application fragments that declare identical
+        <code>error-page</code> elements. <code>ErrorPage</code> did not
+        override <code>equals()</code> and <code>hashCode()</code>, so two
+        fragments declaring the same error page were reported as defined
+        inconsistently and the application failed to deploy. (remm)
+      </fix>
+      <fix>
+        Do not report a merge conflict for identical <code>display-name</code>
+        declarations when merging web application fragments. The display-name
+        merge failed whenever more than one fragment defined a display-name,
+        even when all the values were the same, so valid applications failed to
+        deploy. (remm)
+      </fix>
+      <fix>
+        Register naming resources for <code>@Resource</code> annotated fields
+        and setters that web application components inherit from superclasses.
+        Annotation processing only scanned the component class itself while the
+        runtime injection engine injects inherited members, so applications
+        using this common base-class pattern failed to deploy with a
+        <code>NameNotFoundException</code>. (remm)
+      </fix>
+      <fix>
+        When stopping or reloading a web application, the wait for in-flight
+        requests to complete no longer hangs if a small <code>unloadDelay</code>
+        of less than 20 ms truncates the wait to zero, and a negative
+        <code>unloadDelay</code> no longer throws an
+        <code>IllegalArgumentException</code> that left the wrapper stuck in
+        the unloading state. The wait is now always at least 1 ms and negative
+        values are rejected by the setter. (remm)
+      </fix>
+      <fix>
+        Isolate failures between the access logs wrapped by an
+        <code>AccessLogAdapter</code>. A failing access log no longer prevents
+        the remaining access logs from logging the request and no longer
+        escalates the failure into an HTTP 500 response for a request that was
+        processed successfully. (remm)
+      </fix>
+      <fix>
+        When the log file cannot be opened, for example because of a transient
+        I/O error when a new file is opened after a date rollover, the
+        <code>AccessLogValve</code> now retries the open on a subsequent
+        rotation check instead of silently discarding every access log entry
+        until the next date change or restart. (remm)
+      </fix>
+      <fix>
+        Do not persist, remove from the manager, or recycle the session for
+        requests rejected by the <code>PersistentValve</code> because the
+        per-session semaphore could not be acquired. The rejected request
+        could otherwise corrupt the session of the concurrent request holding
+        the semaphore, clearing its attributes and marking it invalid
+        mid-processing. (remm)
+      </fix>
+      <fix>
+        Fix the <code>ssoReauthenticationMode</code> setting of
+        <code>full</code> for an Authenticator. When the SSO Valve required
+        re-authentication, a request carrying only an SSO cookie could still be
+        re-authenticated from the user name and password cached in the SSO
+        entry, even though <code>full</code> mode is documented to perform only
+        a normal authentication and to effectively ignore the SSO Valve. The
+        fallback to cached credentials is now applied only in the default mode.
+        (remm)
+      </fix>
+      <fix>
+        The date format of the <code>%{xxx}t</code> access log pattern element
+        is now validated when the pattern is configured. Previously an invalid
+        <code>SimpleDateFormat</code> pattern was only detected when the first
+        request was logged, causing an <code>IllegalArgumentException</code> on
+        every request that broke request processing and meant that no access
+        log entries were written at all. (remm)
+      </fix>
+      <fix>
+        When writing the new configuration file fails, for example because of a
+        disk full error, the existing <code>server.xml</code> is no longer
+        replaced by the truncated or empty new file. The write error is now
+        detected and logged, and the store operation reports failure instead of
+        success. (remm)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Coyote">
@@ -361,6 +474,10 @@
         <bug>70392</bug>: Read all the extensions of a TLS client hello, so the
         supported groups and signature algorithms are not ignored when they
         follow the SNI, ALPN and supported versions extensions. (abernal)
+      </fix>
+      <fix>
+        <bug>70405</bug>: When using HTTP/2 with async IO, ensure that only one
+        thread reads frames when a new connection starts. (abernal)
       </fix>
       <fix>
         When an HTTP/2 request is rejected before any of its body has been
@@ -473,6 +590,78 @@
         is rejected. A name of a type other than host name is no longer treated
         as the host name. (markt)
       </fix>
+      <fix>
+        Fix a leak in the HTTP/2 backlog tracking when a stream is reset and
+        removed from the stream map before it is replaced. (markt)
+      </fix>
+      <fix>
+        When using HTTP/2, treat a connection preface whose first frame is not a
+        <code>SETTINGS</code> frame as a connection error. (abernal)
+      </fix>
+      <fix>
+        Ignore HTTP/1.1 response header fields whose name is not a token, as is
+        already done for HTTP/2, and log a warning. (abernal)
+      </fix>
+      <fix>
+        Do not add leading whitespace to an HTTP/1.1 header field value when an
+        obs-fold precedes the first non-whitespace character of the value.
+        (abernal)
+      </fix>
+      <fix>
+        When using HTTP/2, end the stream for a response to a <code>HEAD</code>
+        request, or a 204, 205 or 304 response, even if the application set
+        trailer fields. Previously the response never completed. (abernal)
+      </fix>
+      <fix>
+        When using HTTP/2 and non-blocking I/O, calling <code>close()</code> on
+        the <code>ServletOutputStream</code> with data still to write no longer
+        truncates and resets the response. (abernal)
+      </fix>
+      <fix>
+        When using HTTP/2, do not close the connection if the client sends
+        trailer fields for a stream that the server has reset. (abernal)
+      </fix>
+      <fix>
+        Fail fast when a pre-shared key is misconfigured. A pre-shared key with
+        a missing identity or a missing or empty key now causes the SSL host
+        configuration to fail at startup with a clear error message, instead of
+        the configuration being accepted and causing a
+        <code>NullPointerException</code> during a later TLS handshake which,
+        with the FFM OpenSSL implementation, can abort the JVM. (remm)
+      </fix>
+      <fix>
+        When using HTTP/2 with non-blocking IO, apply the read timeout to a
+        frame that has only been partially read. Previously a frame read that
+        had started but not completed was not time bounded while a stream was
+        active, allowing a client that stalled part way through a frame to
+        hold the connection open indefinitely. This matches the behaviour of
+        the HTTP/2 parser used with blocking IO. (remm)
+      </fix>
+      <fix>
+        When a request that used <code>Expect: 100-continue</code> was
+        completed by a protocol upgrade, the unread request body was not
+        swallowed and could be delivered to the upgraded protocol as leftover
+        input instead of being discarded. The request body is now swallowed
+        for upgrades in the same way as for any other request. (remm)
+      </fix>
+      <fix>
+        When a header block is abandoned because of a header validation error,
+        any undecoded bytes left at the end of the block are now discarded.
+        Previously they remained in the parser's header read buffer and were
+        decoded as part of the next header block on the same connection,
+        corrupting the headers of the subsequent requests on that connection.
+        (remm)
+      </fix>
+      <fix>
+        When a connector not using non-blocking IO sent a body-less response whose
+        encoded headers exceeded the 1024 byte frame workspace, the header block
+        was split across HEADERS and CONTINUATION frames and the END_STREAM flag
+        of the first HEADERS frame leaked onto the subsequent CONTINUATION frames.
+        That is not valid HTTP/2 framing and could cause strict peers to reset the
+        stream or connection. The flags of each frame are now reset before the
+        frame is serialised, matching the behaviour of the non-blocking IO path.
+        (remm)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Jasper">
@@ -538,6 +727,13 @@
   <subsection name="Cluster">
     <changelog>
       <!-- Entries for backport and removal before 12.0.0-M1 below this line -->
+      <fix>
+        When a stopped <code>SimpleTcpCluster</code> is started again, the
+        default cluster valves are recreated. Stopping the cluster destroyed
+        the valves registered in the container pipeline and they were never
+        recreated on the subsequent start, leaving the cluster running without
+        session replication or jvmRoute binding. (remm)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="WebSocket">
@@ -569,6 +765,26 @@
         <code>Writer</code> and <code>OutputStream</code>. (markt)
       </fix>
       <!-- Entries for backport and removal before 12.0.0-M1 below this line -->
+      <fix>
+        Correctly handle quoted-pairs in the quoted-string values of BASIC and
+        DIGEST authentication challenges in the WebSocket client and escape the
+        values sent in the DIGEST authorization header. (markt)
+      </fix>
+      <fix>
+        Do not allow the WebSocket client to follow a redirect from a
+        <code>wss</code> URI to a <code>ws</code> URI. (markt)
+      </fix>
+      <fix>
+        A failed send no longer leaves the remote endpoint stuck in a writing
+        state where every later send fails even though the session is still
+        open. For text that cannot be encoded, for example because it contains
+        unpaired surrogates, the endpoint state is now restored after the
+        failure, unless part of a message has already been written to the
+        wire, in which case the session is closed because that message can
+        never be completed. Asynchronous sends that cannot be encoded now
+        report the failure through the <code>SendHandler</code> instead of
+        throwing. (remm)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Web applications">
@@ -592,6 +808,17 @@
         the <code>Origin</code> header, when present, has the same host and port
         as the <code>Host</code> header of the request. (markt)
       </fix>
+      <fix>
+        Examples: Update the Cookies example to only create a cookie in
+        response to a <code>POST</code> request and to refuse to create a cookie
+        with the same name as the session cookie. (markt)
+      </fix>
+      <fix>
+        Examples: The source code pages for the servlet examples were out of
+        date. Link to source pages generated from the current code, as is
+        already done for the JSP examples, rather than using hand-written
+        listings. (markt)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Tribes">
@@ -606,6 +833,23 @@
         exception and leaving some members without the message. Errors during
         secure sends are now also reported as <code>ChannelException</code>s.
         (remm)
+      </fix>
+      <fix>
+        When a large message was fragmented, every fragment was built by cloning
+        the whole message and then discarding the copy, so sending a message
+        retained one full-size copy per fragment until the fragments had been
+        sent. A 10 MB message with the default fragment size retained about a
+        gigabyte and could exhaust the heap, stalling or crashing the node.
+        Each fragment is now built directly from its slice of the payload. (remm)
+      </fix>
+      <fix>
+        A failure while scheduling membership recovery no longer disables recovery
+        permanently for the whole JVM. Previously, when a receiver or sender thread
+        reached the recovery threshold after the service had been stopped, the
+        recovery could fail after the flag that only one recovery may run at a time
+        had been claimed, leaving the flag set for the lifetime of the JVM so that
+        no further recovery was ever attempted. The flag is now reset when
+        scheduling fails. (remm)
       </fix>
     </changelog>
   </subsection>
@@ -646,6 +890,14 @@
         that were copied from Apache Commons IO with the code in Apache Commons
         IO 2.19.0. (markt)
       </update>
+      <fix>
+        A <code>FileHandler</code> that failed to open its log file, for example
+        because of a transient file system error, now retries the open on the
+        next record. Previously the failure was reported once and the handler
+        never attempted to open the file again, so all further records were
+        discarded until the next date change for rotatable handlers, or
+        permanently for non-rotatable handlers. (remm)
+      </fix>
     </changelog>
   </subsection>
 </section>

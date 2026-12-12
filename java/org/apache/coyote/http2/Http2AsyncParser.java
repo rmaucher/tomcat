@@ -104,15 +104,15 @@ class Http2AsyncParser extends Http2Parser {
 
         @Override
         public void completed(Long result, Void attachment) {
-            if (streamException || error == null) {
+            /*
+             * A frame that is not a SETTINGS frame, which is the only frame type that is expected, is reported as a
+             * stream error. The connection preface is invalid, which is a connection error, so don't process it.
+             */
+            if (error == null) {
                 ByteBuffer payload = buffers[2];
                 payload.flip();
                 try {
-                    if (streamException) {
-                        swallowPayload(streamId, frameTypeId, payloadSize, false, payload);
-                    } else {
-                        readSettingsFrame(flags, payloadSize, payload);
-                    }
+                    readSettingsFrame(flags, payloadSize, payload);
                 } catch (RuntimeException | IOException | Http2Exception e) {
                     error = e;
                 }
@@ -203,6 +203,8 @@ class Http2AsyncParser extends Http2Parser {
             if (!parsedFrameHeader) {
                 // The first buffer should be 9 bytes long
                 if (frameHeaderBuffer.position() < 9) {
+                    // A frame read that has started but not completed must be bounded
+                    boundPartialFrameRead();
                     return CompletionHandlerCall.CONTINUE;
                 }
                 parsedFrameHeader = true;
@@ -237,10 +239,24 @@ class Http2AsyncParser extends Http2Parser {
                 if (payloadSize > payload.capacity()) {
                     return CompletionHandlerCall.DONE;
                 }
+                // A frame read that has started but not completed must be bounded
+                boundPartialFrameRead();
                 return CompletionHandlerCall.CONTINUE;
             }
 
             return CompletionHandlerCall.DONE;
+        }
+
+        /*
+         * Bound a frame read that has started but not yet completed with the protocol level read timeout. The
+         * synchronous parser achieves the same by reading the remainder of a frame with blocking IO that carries the
+         * read timeout. Without this, a client that stalls part way through a frame holds the connection open
+         * indefinitely: the connection level timeout is disabled while streams are active and the socket read timeout
+         * is otherwise cleared between frames, so neither the poller nor the connection timeout would ever trigger.
+         * The read timeout is cleared again by the next frame read, so this only applies while a frame is in progress.
+         */
+        private void boundPartialFrameRead() {
+            socketWrapper.setReadTimeout(upgradeHandler.getProtocol().getReadTimeout());
         }
 
         @Override
