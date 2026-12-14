@@ -222,6 +222,13 @@
       </fix>
       <!-- Entries for backport and removal before 12.0.0-M1 below this line -->
       <fix>
+        A depth 0 WebDAV lock on a collection now protects its internal members.
+        Adding (including with a <code>LOCK</code> request), removing or
+        renaming members requires the lock token, in addition to the token of
+        the member if it is locked separately, as required by RFC 4918 section
+        7.4. (abernal)
+      </fix>
+      <fix>
         When processing an SSI <code>exec</code> directive with a
         <code>cmd</code> parameter, split the command into arguments before
         substituting variables rather than after so that the value of a
@@ -422,6 +429,11 @@
         detected and logged, and the store operation reports failure instead of
         success. (remm)
       </fix>
+      <fix>
+        Validate the <code>Depth</code> header of WebDAV <code>COPY</code> and
+        <code>MOVE</code> requests before the destination is deleted, and reject
+        a <code>MOVE</code> of a collection with <code>Depth</code> 0. (abernal)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Coyote">
@@ -452,6 +464,11 @@
         Remove support for HTTP 0.9. (markt)
       </update>
       <!-- Entries for backport and removal before 12.0.0-M1 below this line -->
+      <fix>
+        When using HTTP/2, a blocking read of the request body now fails if the
+        stream has been reset because of a malformed request, rather than ending
+        as if the body was complete. (abernal)
+      </fix>
       <fix>
         When processing HTTP/2 <code>WINDOW_UPDATE</code> frames for a stream
         that is waiting for stream flow control window, include small
@@ -662,6 +679,20 @@
         frame is serialised, matching the behaviour of the non-blocking IO path.
         (remm)
       </fix>
+      <fix>
+        Do not add <code>Transfer-Encoding: chunked</code> to an HTTP/1.1 1xx,
+        204, 205 or 304 response when the application set trailer fields. A 205
+        response was left incomplete. (abernal)
+      </fix>
+      <fix>
+        Ignore AJP response header fields whose name is not a token, as is
+        already done for HTTP/1.1 and HTTP/2, and log a warning. (abernal)
+      </fix>
+      <fix>
+        When using HTTP/2, reset the stream if an error occurs after the
+        response has been committed so the client can see that the response is
+        incomplete. (abernal)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Jasper">
@@ -721,6 +752,11 @@
         Escape line terminators and backslashes in the text taken from JSP
         source files, TLDs and tag files that is written to comments in the
         generated Java source. (markt)
+      </fix>
+      <fix>
+        Accept a page directive buffer size of <code>0kb</code> again. The JSP
+        specification only requires the size to be expressed in kilobytes.
+        (abernal)
       </fix>
     </changelog>
   </subsection>
