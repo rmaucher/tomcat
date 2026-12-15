@@ -93,6 +93,12 @@ public class QuicCertificateManager {
     private static final StringManager sm =
             StringManager.getManager(QuicOpenSSLEndpoint.class);
 
+    // A single SSL_CTX serves all virtual hosts and session resumption is
+    // disabled, so the shared pre-shared key callback uses the default session
+    // ID context (matching the native connector's pre-shared key behaviour).
+    private static final byte[] SESSION_ID_CONTEXT =
+            new byte[] { 'd', 'e', 'f', 'a', 'u', 'l', 't' };
+
     /**
      * The current set of certificates loaded natively from the configured
      * {@link SSLHostConfig} entries. The SNI callback applies the matching
@@ -2092,7 +2098,7 @@ public class QuicCertificateManager {
         try {
             pskCallbackArena = Arena.ofShared();
             CertificateLoader.installFindSessionCallback(sslCtx,
-                    this::resolvePskSelector, pskCallbackArena);
+                    this::resolvePskSelector, SESSION_ID_CONTEXT, pskCallbackArena);
             if (log.isDebugEnabled()) {
                 log.debug("PSK find-session callback set for QUIC");
             }
