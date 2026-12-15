@@ -419,12 +419,15 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
     // resets), so each warning is emitted at most once per interval instead of
     // at the per-connection/per-stream rate. Most accesses are poll-thread
     // only; the stop-time shutdown drain may also emit server-uni/teardown
-    // warnings on the stop thread after the poll loop has stopped.
+    // warnings on the stop thread after the poll loop has stopped. The fields
+    // are volatile so that hand-off has a defined happens-before edge instead
+    // of relying only on the poll-thread join (a torn/lost update would only
+    // cause an extra or missed rate-limited log line).
     private static final long SECURITY_WARNING_LOG_INTERVAL_MS = 60_000;
-    private long lastAlpnNotServedLogMs = 0;
-    private long lastCriticalStreamClosedLogMs = 0;
-    private long lastStreamResetFailedLogMs = 0;
-    private long lastServerUniWriteLogMs = 0;
+    private volatile long lastAlpnNotServedLogMs = 0;
+    private volatile long lastCriticalStreamClosedLogMs = 0;
+    private volatile long lastStreamResetFailedLogMs = 0;
+    private volatile long lastServerUniWriteLogMs = 0;
     /**
      * Last warning time per message key for the remaining attacker-influenced
      * warning paths (server UNI stream creation failure, deferred stream-drain
@@ -1635,6 +1638,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         // therefore take retainedCleanupLock themselves; closing while holding
         // it would invert the stop path's lock order (submitLock then
         // retainedCleanupLock) and could deadlock a concurrent start/stop.
+        // The mailbox's closed fast path keeps that order safe even when a
+        // discard listener's reclaim drain re-enters the mailbox with a
+        // deferred submission: once closed, submitPollTask() and
+        // addDeferredWhileOpen() do not take submitLock.
         mailbox.close();
         synchronized (retainedCleanupLock) {
             // Connections retained because a handler outlived the stop budget
@@ -2190,6 +2197,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                                     sslHostConfigGenerations.get(hostName) == generation) {
                                 rollbackSslHostConfigAdd(hostName, previous);
                             }
+                            // Bound the token map: the late rollback owns the
+                            // token from here on and retires it once it has
+                            // run (a no-op if a newer operation replaced it).
+                            clearSslHostConfigGeneration(hostName, generation);
                         });
                 clearSslHostConfigGeneration(hostName, generation);
             } catch (CertificateReloadException e) {
@@ -2201,7 +2212,16 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                     // re-read of every certificate file.
                     rollbackSslHostConfigAdd(hostName, previous);
                 }
-                clearSslHostConfigGeneration(hostName, generation);
+                if (e.isRollbackManagementState()) {
+                    // Deterministic outcome: the inline rollback (if any) has
+                    // run, so the token can no longer be needed. For the
+                    // indeterminate outcome (!isRollbackManagementState) the
+                    // token must survive so the swap task's
+                    // markFailedBeforeSwap() late rollback can still repair
+                    // the management map; the late rollback runnable retires
+                    // it after running.
+                    clearSslHostConfigGeneration(hostName, generation);
+                }
                 throw e;
             } catch (RuntimeException e) {
                 if (hostName != null &&
@@ -2240,6 +2260,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                                         sslHostConfigGenerations.get(key) == generation) {
                                     restoreSslHostConfig(key, previous);
                                 }
+                                // Bound the token map: the late restore owns the
+                                // token from here on and retires it once it has
+                                // run (a no-op if a newer operation replaced it).
+                                clearSslHostConfigGeneration(key, generation);
                             });
                     clearSslHostConfigGeneration(key, generation);
                 }
@@ -2249,7 +2273,13 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                         previous != null && sslHostConfigs.get(key) != previous) {
                     restoreSslHostConfig(key, previous);
                 }
-                clearSslHostConfigGeneration(key, generation);
+                if (e.isRollbackManagementState()) {
+                    // Deterministic outcome: the inline restore (if any) has
+                    // run. An indeterminate outcome keeps the token so the swap
+                    // task's late rollback can still restore the management
+                    // map; the late rollback runnable retires it after running.
+                    clearSslHostConfigGeneration(key, generation);
+                }
                 throw e;
             } catch (RuntimeException e) {
                 if (key != null && previous != null &&
@@ -2921,7 +2951,14 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         // Compute the offset in long arithmetic: getPortWithOffset() adds two
         // ints and can wrap negative for an absurd portOffset, which would
         // bypass the range guard below and silently bind an ephemeral port.
-        long portWithOffset = (long) getPort() + getPortOffset();
+        //
+        // The offset applies only to a positive port: a non-positive port is
+        // Tomcat's ephemeral convention (base class
+        // AbstractEndpoint.getPortWithOffset() applies the offset only when
+        // port > 0), so the default port=-1 with a non-zero offset must still
+        // bind an OS-assigned ephemeral port.
+        long portWithOffset = getPort() > 0 ?
+                (long) getPort() + getPortOffset() : getPort();
         if (portWithOffset > 65535) {
             throw new IOException(sm.getString("quicEndpoint.portOutOfRange",
                     Long.valueOf(portWithOffset)));
@@ -3038,8 +3075,12 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      * Signals a bind candidate that failed for a reason which rules out only
      * its address family, so the default (no configured address) bind can fall
      * back from the dual-stack wildcard to the IPv4 wildcard. A genuine bind
-     * failure (busy port, no permission) is never reported this way: it
-     * propagates as the bind error it is.
+     * failure (busy port, no socket permission for this family) is never
+     * reported this way: it propagates as the bind error it is. A permission
+     * denial counts as family-related only for socket creation/bind (where an
+     * LSM or container policy can deny a family); socket-option policy
+     * failures (for example SO_RCVBUF) and getsockname failures always
+     * propagate.
      */
     private static final class DualStackUnavailable extends Exception {
 
@@ -3140,7 +3181,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         // discard listeners that reclaim retained connections (taking
         // retainedCleanupLock), so opening while holding it would invert the
         // stop path's lock order (submitLock then retainedCleanupLock) and
-        // could deadlock a concurrent start/stop.
+        // could deadlock a concurrent start/stop. The mailbox's closed fast
+        // path additionally keeps a discard listener's reclaim drain (which
+        // may queue a deferred submission) from blocking on submitLock while
+        // the mailbox is closed.
         if (pollThread == null || !pollThread.isAlive()) {
             mailbox.open();
         }
@@ -5694,6 +5738,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                     }
                     boolean dueTickHeld = deadlineDue && !reactiveWake &&
                             dueTickFloorCapMs > 0 &&
+                            nextDueTickFreeAtNanos != 0L &&
                             nowNanos < nextDueTickFreeAtNanos;
                     if (dueTickHeld) {
                         // Park until the floor releases the next due tick instead
@@ -6130,7 +6175,16 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      * @return The remaining milliseconds, saturating at {@link Long#MAX_VALUE}
      */
     private static long remainingMillis(long deadlineNanos) {
-        long remainingNanos = deadlineNanos - System.nanoTime();
+        long nowNanos = System.nanoTime();
+        long remainingNanos;
+        try {
+            remainingNanos = Math.subtractExact(deadlineNanos, nowNanos);
+        } catch (ArithmeticException e) {
+            // Opposite-sign operands: only reachable while System.nanoTime()
+            // is negative (permitted by its contract). A deadline below the
+            // (negative) clock is past due; one above is far future.
+            return deadlineNanos < nowNanos ? 0L : Long.MAX_VALUE;
+        }
         if (remainingNanos <= 0L) {
             return 0L;
         }
@@ -7445,7 +7499,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         // decision until the handshake has progressed far enough.
         QuicDiagnostics.clearErrorQueue();
         MemorySegment connSsl = QuicBindings.SSL_accept_connection(listener, 0L);
-        if (connSsl.equals(MemorySegment.NULL)) {
+        if (connSsl == null || connSsl.equals(MemorySegment.NULL)) {
             checkAcceptFailure("SSL_accept_connection");
             return;
         }
@@ -7696,6 +7750,12 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      * connection and stream objects but not on the listener (OpenSSL gates
      * {@code SSL_VALUE_EVENT_HANDLING_MODE} to those types), hence the
      * per-configuration rather than one listener-wide call.
+     * <p>
+     * The INHERIT resolution claim is verified against OpenSSL master
+     * {@code ssl/quic/quic_impl.c} ({@code qctx_should_autotick()} walks
+     * {@code obj->parent_obj} while the mode is
+     * {@code SSL_VALUE_EVENT_HANDLING_MODE_INHERIT}), so setting EXPLICIT on
+     * the connection reaches its streams through the parent chain.
      *
      * @param connSsl The connection SSL (live)
      */
@@ -10476,9 +10536,18 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             return;
         }
         boolean nowTracked = conn.getStreams().containsKey(Long.valueOf(streamId));
-        if (streamCounted && !nowTracked && state != null) {
-            // The map put did not happen, so deregisterAndReleaseStream() in
-            // cleanupAcceptedStream() cannot perform the matching decrement.
+        if (streamCounted && !nowTracked && !stream.isDeregistered() &&
+                state != null) {
+            // Decrement only when nothing else has already performed the
+            // matching decrement: a stream that was never entered in the
+            // connection map (the map put did not happen, so
+            // deregisterAndReleaseStream() below cannot count it) and that has
+            // not already been deregistered by an inline cleanup. The
+            // poll-set add failure path calls cleanupAcceptedStream() before
+            // rethrowing into this method, and that path's
+            // deregisterAndReleaseStream() already decremented exactly once;
+            // the previous condition (map membership only) then decremented a
+            // second time because the cleanup had just removed the entry.
             state.decrementActiveStreams();
         }
         cleanupAcceptedStream(stream);
@@ -12798,6 +12867,14 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             }
         }
         if (notificationFailure instanceof Error error) {
+            // The stream has already been deregistered, so connection teardown
+            // no longer tracks it. Queue its deferred SSL free before
+            // propagating the protocol Error: without it the native stream SSL
+            // would linger until the non-deterministic Cleaner reclamation and
+            // would also violate the stream-before-connection free ordering.
+            if (stream.isDeregistered() && !stream.isFreed()) {
+                mailbox.queueStreamDrain(stream);
+            }
             throw error;
         } else if (notificationFailure != null) {
             logRateLimitedWarning("quicEndpoint.streamNotificationError",

@@ -72,11 +72,14 @@ public final class QuicPoll {
     /**
      * Largest positive timeout accepted by
      * {@link #poll(MemorySegment, int, long, long, MemorySegment)}. Larger
-     * values are treated as an infinite wait because OpenSSL converts the
-     * timeval to a signed 64-bit nanosecond deadline (tv_sec * 1e9), which
-     * overflows above ~292 years and would produce a garbage deadline.
+     * values are treated as an infinite wait. The ceiling is conservative:
+     * OpenSSL computes {@code deadline = monotonic_now + tv_sec * 1e9 +
+     * tv_usec * 1e3} in a signed 64-bit nanosecond {@code OSSL_TIME}, so the
+     * safe value depends on the host's monotonic uptime; 4e12 ms keeps the sum
+     * below {@code Long.MAX_VALUE} for any plausible uptime (the old 9e12 ms
+     * ceiling could wrap once uptime exceeded roughly 7 years).
      */
-    private static final long MAX_TIMEOUT_MS = 9_000_000_000_000L;
+    private static final long MAX_TIMEOUT_MS = 4_000_000_000_000L;
 
     /**
      * BIO_POLL_DESCRIPTOR type value for an SSL object.
@@ -177,7 +180,10 @@ public final class QuicPoll {
     /**
      * Composite mask for listener, connection and stream errors. The separate
      * {@link #SSL_POLL_EVENT_ECD} connection-drained event is intentionally
-     * excluded and handled separately.
+     * excluded and handled separately. This matches OpenSSL's
+     * {@code SSL_POLL_EVENT_E} macro ({@code EL | EC | ER | EW}), verified
+     * against openssl-master {@code doc/man3/SSL_poll.pod:57} and
+     * {@code include/openssl/ssl.h.in}; the macro intentionally excludes ECD.
      */
     public static final long SSL_POLL_EVENT_E =
             SSL_POLL_EVENT_EL | SSL_POLL_EVENT_EC | SSL_POLL_EVENT_ER | SSL_POLL_EVENT_EW;
@@ -349,10 +355,12 @@ public final class QuicPoll {
         MemorySegment timeoutPtr;
         if (timeoutMs < 0 || timeoutMs > MAX_TIMEOUT_MS) {
             // Infinite timeout. A positive value above the safe ceiling is
-            // treated as infinite because SSL_poll() converts the timeval to
-            // a signed 64-bit nanosecond deadline (tv_sec * 1e9); above
-            // ~292 years that multiplication overflows and produces a garbage
-            // deadline (immediate return or an unintended wait interval).
+            // treated as infinite because SSL_poll() computes
+            // deadline = monotonic_now + tv_sec*1e9 + tv_usec*1e3 in a signed
+            // 64-bit nanosecond OSSL_TIME; a value near the ceiling could wrap
+            // once the host's monotonic uptime is large enough (see
+            // MAX_TIMEOUT_MS). The current sole caller passes 0, which takes
+            // the native immediate-readout path.
             timeoutPtr = MemorySegment.NULL;
         } else {
             // The poll loop calls this once per iteration; keep the confined

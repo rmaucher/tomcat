@@ -500,6 +500,18 @@ public class SSLHostConfigCertificate implements Serializable {
 
 
     /**
+     * Whether this certificate configuration carries an in-memory
+     * {@link KeyStore} rather than a keystore locator. Used by diagnostics
+     * helpers that must not perform keystore file I/O.
+     *
+     * @return {@code true} if an in-memory keystore is configured
+     */
+    public boolean hasInMemoryKeystore() {
+        return certificateKeystore != null;
+    }
+
+
+    /**
      * Sets the X509KeyManager for this certificate configuration.
      *
      * @param certificateKeyManager the X509KeyManager instance

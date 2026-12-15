@@ -81,7 +81,7 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
      * window, not by a single STREAM frame), so sizing the staging buffer to
      * the caller's whole remaining space (up to the HTTP/3 processor's 64 KiB
      * input buffer) would inflate the transient per-read allocation by up to
-     * ~64x. Read requests report partial results, so a bounded staging buffer
+     * 4x. Read requests report partial results, so a bounded staging buffer
      * is functionally correct.
      */
     private static final int DIRECT_READ_STAGING_LIMIT = 16 * 1024;
@@ -148,7 +148,9 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
         // the ngtcp2 transmit queue; a per-request 64 KiB buffer was pure
         // allocation churn for the common small response (HTTP/3 streams are
         // created per request). Match the configured application write
-        // buffer instead; large responses simply take more staging rounds.
+        // buffer instead, with an 8 KiB floor (a smaller configured value
+        // does not get its configured size); large responses simply take
+        // more staging rounds.
         this.socketBufferHandler = new SocketBufferHandler(
                 endpoint.getSocketProperties().getAppReadBufSize(),
                 Math.max(8192, endpoint.getSocketProperties().getAppWriteBufSize()),
@@ -452,9 +454,10 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
 
     /*
      * The stream for the park-time re-arm index registration (the re-arm
-     * sweep work set). {@link #getSocket()} never returns null; a stream that
-     * has been detached is handled by the re-arm bookkeeping rather than by a
-     * null return here.
+     * sweep work set). The wrapped socket is never replaced for QUIC wrappers;
+     * the null checks in the sibling accessors are defensive, and a stream
+     * that has been detached is handled by the re-arm bookkeeping rather than
+     * by a null return here.
      */
     private Ngtcp2StreamWrapper rearmStream() {
         return getSocket();
@@ -654,12 +657,21 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
      */
     private int fillReadBuffer() throws IOException {
         socketBufferHandler.configureReadBufferForWrite();
-        return fillReadBufferDirect(socketBufferHandler.getReadBuffer());
-    }
-
-
-    private int fillReadBufferDirect(ByteBuffer buffer) throws IOException {
-        return onPollThread(() -> fillReadBufferDirect0(buffer));
+        ByteBuffer handlerBuf = socketBufferHandler.getReadBuffer();
+        // The hop task must never hold the handler buffer (see
+        // fillReadBufferDirectCopy): fill a fresh staging buffer in the task
+        // and copy into the handler buffer on this thread after the hop
+        // returns, so an abandoned hop can only discard bytes into the
+        // staging buffer rather than mutating a buffer whose owner has given
+        // up without holding readLock.
+        ByteBuffer staging = ByteBuffer.allocate(
+                Math.min(handlerBuf.remaining(), DIRECT_READ_STAGING_LIMIT));
+        int nRead = onPollThread(() -> fillReadBufferDirect0(staging));
+        if (nRead > 0) {
+            staging.flip();
+            handlerBuf.put(staging);
+        }
+        return nRead;
     }
 
 
@@ -1617,6 +1629,12 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
 
     @Override
     public SSLSupport getSslSupport() {
+        // Unsynchronised check-then-act on the volatile field: two threads can
+        // each construct a support instance on the first TLS-attribute access
+        // of a multi-stream connection, and one instance is discarded. The
+        // produced object only holds this wrapper reference (no mutable
+        // state), so the race is benign; the check avoids a per-dispatch
+        // allocation on the (single-threaded) common path.
         if (sslSupport == null) {
             sslSupport = new Ngtcp2SSLSupport(this);
         }
@@ -1632,7 +1650,23 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
         // the staging buffers. Without the lock, a writer that passed
         // checkNotClosed() can race the socketBufferHandler=null release
         // below and dereference the cleared field.
-        writeLock.lock();
+        //
+        // The poll thread must never block on these I/O locks: a worker can
+        // hold writeLock/readLock across a blocking hop (for example a reset
+        // or a read) that needs this same poll thread, so blocking here would
+        // stall the entire transport until the hop's 30 s timeout. On the poll
+        // thread the locks are taken with tryLock() and the cleanup is skipped
+        // when a worker still owns one; this path only runs for inline
+        // dispatches during shutdown (no executor), where the stop path's
+        // connection teardown owns the stream and will free/deregister it.
+        boolean pollThread = endpoint.isPollThread();
+        if (pollThread) {
+            if (!writeLock.tryLock()) {
+                return;
+            }
+        } else {
+            writeLock.lock();
+        }
         try {
             try {
                 Ngtcp2StreamWrapper stream = getSocket();
@@ -1643,7 +1677,7 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                     // mid-sweep over the stream's state when it is removed.
                     // A stream already retired by teardown/connection close
                     // must not re-enter the address-keyed wrapper map.
-                    if (!endpoint.isPollThread()) {
+                    if (!pollThread) {
                         onPollThreadVoid(() -> endpoint.closeStreamByHandler(stream));
                     } else {
                         endpoint.closeStreamByHandler(stream);
@@ -1688,16 +1722,36 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                 // null and reports the closed stream instead of an NPE.
                 finTail = null;
                 finTailPos = 0;
-                readLock.lock();
-                try {
-                    socketBufferHandler = null;
-                } finally {
-                    readLock.unlock();
+                boolean readLocked = pollThread ? readLock.tryLock()
+                        : lockedReadLock();
+                if (readLocked) {
+                    try {
+                        socketBufferHandler = null;
+                    } finally {
+                        readLock.unlock();
+                    }
                 }
+                // Poll thread: a worker held the read lock across a hop that
+                // needs this thread; keep the handler instead of stalling the
+                // transport (reads still see the closed stream via the closed
+                // flag/stream state). Teardown owns the wrapper by then.
             }
         } finally {
             writeLock.unlock();
         }
+    }
+
+
+    /**
+     * Takes {@link #readLock} blocking and reports success. Split out only so
+     * the poll-thread branch above can use {@code tryLock} while the worker
+     * branch keeps the previous blocking behaviour.
+     *
+     * @return always {@code true}
+     */
+    private boolean lockedReadLock() {
+        readLock.lock();
+        return true;
     }
 
 
@@ -1826,35 +1880,50 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                 if (getError() == null) {
                     try {
                         if (read) {
-                            for (int i = 0; i < length; i++) {
-                                ByteBuffer buffer = buffers[offset + i];
-                                if (!buffer.hasRemaining()) {
-                                    // A zero-length destination returns 0 without
-                                    // touching the stream; that is not a
-                                    // would-block signal. Skip it and continue
-                                    // with the later buffers.
-                                    continue;
-                                }
-                                int bytes = read(false, buffer);
-                                if (bytes < 0) {
-                                    // EOF: if earlier buffers already contributed
-                                    // bytes, complete the operation with that
-                                    // partial count (matching NioOperationState)
-                                    // and let the next read report EOF. Only a
-                                    // zero-byte operation fails with EOF here.
-                                    if (nBytes == 0) {
-                                        completion.failed(new EOFException(), this);
-                                        return;
+                            // Like the write branch below, the poll thread must
+                            // not block on readLock: a worker can hold it
+                            // across a blocking poll-thread hop
+                            // (fillReadBuffer/fillReadBufferDirectCopy), and
+                            // blocking here would invert the lock order and
+                            // stall the poll loop until that hop times out.
+                            if (!readLock.tryLock()) {
+                                inline = false;
+                                registerReadInterest();
+                                return;
+                            }
+                            try {
+                                for (int i = 0; i < length; i++) {
+                                    ByteBuffer buffer = buffers[offset + i];
+                                    if (!buffer.hasRemaining()) {
+                                        // A zero-length destination returns 0 without
+                                        // touching the stream; that is not a
+                                        // would-block signal. Skip it and continue
+                                        // with the later buffers.
+                                        continue;
                                     }
-                                    break;
+                                    int bytes = read(false, buffer);
+                                    if (bytes < 0) {
+                                        // EOF: if earlier buffers already contributed
+                                        // bytes, complete the operation with that
+                                        // partial count (matching NioOperationState)
+                                        // and let the next read report EOF. Only a
+                                        // zero-byte operation fails with EOF here.
+                                        if (nBytes == 0) {
+                                            completion.failed(new EOFException(), this);
+                                            return;
+                                        }
+                                        break;
+                                    }
+                                    if (bytes > 0) {
+                                        nBytes += bytes;
+                                    } else {
+                                        // Only a non-empty buffer that returns 0 is
+                                        // would-block.
+                                        break;
+                                    }
                                 }
-                                if (bytes > 0) {
-                                    nBytes += bytes;
-                                } else {
-                                    // Only a non-empty buffer that returns 0 is
-                                    // would-block.
-                                    break;
-                                }
+                            } finally {
+                                readLock.unlock();
                             }
                         } else {
                             // The vectored loop mutates the same staging buffers
@@ -1985,13 +2054,29 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
             });
         }
 
+        /**
+         * Defensive allocation bound for one peer certificate DER copied from
+         * the native connection. OpenSSL's certificate-list handshake limit
+         * ({@code SSL_MAX_CERT_LIST_DEFAULT}, 100 KiB) binds first in
+         * practice, so a larger value can only come from a broken binding;
+         * exceeding it is logged and the certificate is omitted from the
+         * returned chain.
+         */
+        private static final int MAX_PEER_CERT_BYTES = 102400;
+
         @Override
         public java.security.cert.X509Certificate[] getPeerCertificateChain()
                 throws IOException {
-            // The peer certificate chain belongs to the connection's SSL, not
-            // the per-stream SSL, and all native SSL access must run on the
-            // poll thread (see getCipherSuite()).
-            return wrapper.onPollThread(() -> {
+            Ngtcp2ConnectionWrapper conn = wrapper.getConnection();
+            if (conn != null && conn.isPeerCertsResolved()) {
+                return conn.getCachedPeerCerts();
+            }
+            // The poll thread only validates liveness, calls OpenSSL and
+            // copies the borrowed DER: X.509 parsing is JCA-provider CPU work
+            // and must not run on the shared poll loop (same split as the
+            // OpenSSL and quiche transports). The DER copies are bounded by
+            // MAX_PEER_CERT_BYTES.
+            java.util.List<byte[]> derChain = wrapper.onPollThread(() -> {
                 MemorySegment ssl = ssl();
                 if (ssl.equals(MemorySegment.NULL)) {
                     return null;
@@ -1999,67 +2084,105 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                 MemorySegment chain = openssl_h.SSL_get_peer_cert_chain(ssl);
                 int count = chain.equals(MemorySegment.NULL)
                         ? 0 : openssl_h.OPENSSL_sk_num(chain);
-                java.security.cert.CertificateFactory cf =
-                        java.security.cert.CertificateFactory.getInstance("X.509");
-                java.util.List<java.security.cert.X509Certificate> certs =
-                        new java.util.ArrayList<>(count + 1);
+                java.util.List<byte[]> der = new java.util.ArrayList<>(count + 1);
                 try (Arena localArena = Arena.ofConfined()) {
                     if (!chain.equals(MemorySegment.NULL)) {
                         for (int i = 0; i < count; i++) {
                             MemorySegment x509 = openssl_h.OPENSSL_sk_value(chain, i);
                             if (x509.equals(MemorySegment.NULL)) {
+                                log.warn(sm.getString(
+                                        "socketWrapper.quicPeerCertSkipped", "NULL"));
                                 continue;
                             }
-                            appendCertificate(cf, localArena, x509, certs);
+                            byte[] derBytes = certificateDer(localArena, x509);
+                            if (derBytes == null) {
+                                log.warn(sm.getString(
+                                        "socketWrapper.quicPeerCertSkipped", "i2d_X509"));
+                                continue;
+                            }
+                            if (derBytes.length > MAX_PEER_CERT_BYTES) {
+                                log.warn(sm.getString(
+                                        "socketWrapper.quicPeerCertTooLarge",
+                                        Integer.valueOf(MAX_PEER_CERT_BYTES)));
+                                continue;
+                            }
+                            der.add(derBytes);
                         }
                     }
                     // As for the OpenSSL wrapper: on the server side
                     // SSL_get_peer_cert_chain() may not carry the peer's
                     // leaf, so add SSL_get0_peer_certificate() when it is
-                    // not already present.
+                    // not already present. The leaf is borrowed (no free)
+                    // and is de-duplicated against the chain by its raw
+                    // DER encoding, which is already available here.
                     MemorySegment leaf = openssl_h.SSL_get0_peer_certificate(ssl);
                     if (!leaf.equals(MemorySegment.NULL)) {
-                        java.security.cert.X509Certificate leafCert =
-                                certificate(cf, localArena, leaf);
-                        if (leafCert != null) {
-                            byte[] leafEncoding = leafCert.getEncoded();
+                        byte[] leafDer = certificateDer(localArena, leaf);
+                        if (leafDer != null && leafDer.length > MAX_PEER_CERT_BYTES) {
+                            log.warn(sm.getString(
+                                    "socketWrapper.quicPeerCertTooLarge",
+                                    Integer.valueOf(MAX_PEER_CERT_BYTES)));
+                            leafDer = null;
+                        }
+                        if (leafDer != null) {
                             boolean present = false;
-                            for (java.security.cert.X509Certificate cert : certs) {
-                                if (java.util.Arrays.equals(leafEncoding,
-                                        cert.getEncoded())) {
+                            for (byte[] derBytes : der) {
+                                if (java.util.Arrays.equals(leafDer, derBytes)) {
                                     present = true;
                                     break;
                                 }
                             }
                             if (!present) {
-                                certs.add(0, leafCert);
+                                der.add(0, leafDer);
                             }
                         }
                     }
                 }
-                return certs.toArray(
-                        new java.security.cert.X509Certificate[0]);
+                return der;
             });
-        }
-
-
-        private static void appendCertificate(
-                java.security.cert.CertificateFactory cf, Arena localArena,
-                MemorySegment x509,
-                java.util.List<java.security.cert.X509Certificate> certs)
-                throws java.security.cert.CertificateException {
-            java.security.cert.X509Certificate certificate =
-                    certificate(cf, localArena, x509);
-            if (certificate != null) {
-                certs.add(certificate);
+            java.security.cert.X509Certificate[] result;
+            if (derChain == null) {
+                result = null;
+            } else {
+                // Parse on the calling thread: X.509 parsing is JCA-provider
+                // CPU work and must not run on the shared poll loop.
+                try {
+                    java.security.cert.CertificateFactory cf =
+                            java.security.cert.CertificateFactory.getInstance("X.509");
+                    result = new java.security.cert.X509Certificate[derChain.size()];
+                    for (int i = 0; i < derChain.size(); i++) {
+                        result[i] = (java.security.cert.X509Certificate) cf
+                                .generateCertificate(
+                                        new java.io.ByteArrayInputStream(derChain.get(i)));
+                    }
+                } catch (Throwable t) {
+                    if (log.isDebugEnabled()) {
+                        log.debug("Failed to parse the QUIC peer certificate chain", t);
+                    }
+                    result = null;
+                }
             }
+            if (conn != null) {
+                // Publish the resolved value before the resolved marker (both
+                // fields are volatile) so a concurrent stream on the same
+                // connection cannot observe "resolved" with a stale null.
+                conn.setCachedPeerCerts(result);
+                conn.setPeerCertsResolved(true);
+            }
+            return result;
         }
 
 
-        private static java.security.cert.X509Certificate certificate(
-                java.security.cert.CertificateFactory cf, Arena localArena,
-                MemorySegment x509)
-                throws java.security.cert.CertificateException {
+        /**
+         * Serializes one native X.509 certificate to DER into a Java byte
+         * array. The buffer allocated by {@code i2d_X509} is freed here.
+         *
+         * @param localArena The confined arena for the out-pointer
+         * @param x509       The native certificate
+         *
+         * @return The DER bytes, or {@code null} when {@code i2d_X509} failed
+         */
+        private static byte[] certificateDer(Arena localArena, MemorySegment x509) {
             MemorySegment outPointer = localArena.allocate(ValueLayout.ADDRESS);
             outPointer.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
             int length = openssl_h.i2d_X509(x509, outPointer);
@@ -2080,11 +2203,8 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
             }
             MemorySegment buffer = outPointer.get(ValueLayout.ADDRESS, 0);
             try {
-                byte[] der = buffer.reinterpret(length, localArena, null)
+                return buffer.reinterpret(length, localArena, null)
                         .toArray(ValueLayout.JAVA_BYTE);
-                return (java.security.cert.X509Certificate) cf
-                        .generateCertificate(
-                                new java.io.ByteArrayInputStream(der));
             } finally {
                 openssl_h.CRYPTO_free(buffer, MemorySegment.NULL, 0);
             }

@@ -62,8 +62,72 @@ public class QpackValueTooLargeException extends QpackException {
     @Serial
     private static final long serialVersionUID = 1L;
 
+    /**
+     * The decoded value at the point of rejection, or -1 when the throw site
+     * did not supply it. For a value-domain iRP overflow (Qpack.decodeIrp)
+     * this is the running prefix sum before the offending group and is a
+     * lower bound on the offending value (always below the limit); for the
+     * other throw sites it is the fully decoded offending value (always above
+     * the limit). Observability only; consumers classify by exception type.
+     */
+    private final long value;
 
+    /**
+     * The limit that was exceeded, or -1 when the throw site did not supply
+     * it (observability only; consumers classify by exception type).
+     */
+    private final long limit;
+
+
+    /**
+     * Creates the exception with the given diagnostic message and no captured
+     * offending value or limit (both reported as -1).
+     *
+     * @param msg the diagnostic message
+     */
     public QpackValueTooLargeException(String msg) {
         super(msg);
+        this.value = -1;
+        this.limit = -1;
+    }
+
+
+    /**
+     * Creates the exception with the given diagnostic message and the captured
+     * offending value and limit.
+     *
+     * @param msg   the diagnostic message
+     * @param value the decoded value at the point of rejection (see
+     *              {@link #getValue()} for the iRP-overflow lower-bound caveat)
+     * @param limit the limit that was exceeded
+     */
+    public QpackValueTooLargeException(String msg, long value, long limit) {
+        super(msg);
+        this.value = value;
+        this.limit = limit;
+    }
+
+
+    /**
+     * Returns the decoded value at the point of rejection, or -1 when it was
+     * not captured. For a value-domain iRP overflow (Qpack.decodeIrp) this is
+     * the running prefix sum before the offending group and is a lower bound
+     * on the offending value (always below the limit); for the other throw
+     * sites it is the fully decoded offending value (always above the limit).
+     *
+     * @return the value, or -1 when it was not captured
+     */
+    public long getValue() {
+        return value;
+    }
+
+
+    /**
+     * Returns the limit that was exceeded.
+     *
+     * @return the limit, or -1 when it was not captured
+     */
+    public long getLimit() {
+        return limit;
     }
 }

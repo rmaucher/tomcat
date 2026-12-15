@@ -196,12 +196,16 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
     /**
      * Maximum datagrams delivered per poll-loop iteration, including the
      * segments expanded from a GRO read (fairness bound). A coalesced GRO read
-     * delivers all of its segments even when they cross the budget. A single
-     * read can contain up to {@code UDP_MAX_SEGMENTS} segments (128 in
-     * current Linux kernels, {@code include/linux/udp.h}), and the batched
-     * {@code recvmmsg} path can process up to {@link #RECV_BATCH} such reads
-     * per call, so the overshoot is bounded by {@code RECV_BATCH} times the
-     * per-message segment count rather than by a single GRO read.
+     * is split into segments, but the segment count is bounded by the
+     * receive-side kernel coalescing limit ({@code gro_max_size / gso_size},
+     * capped by {@link #MAX_GRO_RECV_SIZE}) rather than by the send-side
+     * {@code UDP_MAX_SEGMENTS} constant. To keep a small {@code gso_size} from
+     * turning one read into an unbounded number of header parses, a single
+     * read expands at most to the hard cap enforced in the receive loops
+     * ({@code RECV_BUDGET * 4}). The read has already copied the whole
+     * coalesced batch out of the kernel, so the segments beyond the cap cannot
+     * be re-queued: their bytes are dropped (logged at debug) and recovered by
+     * QUIC loss recovery.
      */
     private static final int RECV_BUDGET = 64;
 
@@ -496,6 +500,13 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
     private final AtomicInteger fatalBindingFailureCount = new AtomicInteger();
 
     /**
+     * Set once per generation when {@link #markPollLoopFailed()} fails the poll
+     * loop, so a deep queue of failing mailbox tasks does not repeat the
+     * O(fleet) waiter walk and the ERROR log once per task.
+     */
+    private final AtomicBoolean pollLoopMarkedFailed = new AtomicBoolean();
+
+    /**
      * Single owner of the queue that crosses the poll-thread confinement
      * boundary. The confinement check it applies is the endpoint's own
      * {@link #assertNativeAccess(String)}.
@@ -558,7 +569,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
             Comparator.comparingLong(e -> e.deadlineMs));
 
     /**
-     * Absolute {@code System.currentTimeMillis()} of the last pass that
+     * Absolute {@link #monotonicMillis()} of the last pass that
      * walked every connection (a full sweep, or a full teardown scan).
      * Bounds the reclaim latency of the JVM-side-closed safety scan to roughly
      * one {@link #CLOSED_SCAN_INTERVAL_MS} interval plus one poll-loop wake
@@ -1001,7 +1012,14 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
         // port instead of rejecting the misconfiguration. The previous code
         // had no range guard at all and truncated the port to 16 bits in
         // fillSockaddr().
-        long portWithOffset = (long) getPort() + getPortOffset();
+        //
+        // The offset applies only to a positive port: a non-positive port is
+        // Tomcat's ephemeral convention (base class
+        // AbstractEndpoint.getPortWithOffset() applies the offset only when
+        // port > 0), so the default port=-1 with a non-zero offset must still
+        // bind an OS-assigned ephemeral port.
+        long portWithOffset = getPort() > 0 ?
+                (long) getPort() + getPortOffset() : getPort();
         if (portWithOffset > 65535) {
             throw new IOException(sm.getString("quicEndpoint.portOutOfRange",
                     Long.valueOf(portWithOffset)));
@@ -1522,6 +1540,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
         }
         // A start clears any prior pause, as the other endpoints do.
         paused = false;
+        pollLoopMarkedFailed.set(false);
         running = true;
         // One poll thread, deliberately (same reasoning as the OpenSSL
         // endpoint: quiche connections are not thread-safe and all
@@ -1580,10 +1599,10 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
             // join() throws, so keep joining until the deadline and restore the
             // flag afterwards. Proceeding to native cleanup while the poll
             // thread is still alive would be a use-after-free.
-            long joinDeadline = System.currentTimeMillis() + 5000L;
+            long joinDeadline = monotonicMillis() + 5000L;
             boolean interrupted = false;
             while (pollThread.isAlive()) {
-                long remaining = joinDeadline - System.currentTimeMillis();
+                long remaining = joinDeadline - monotonicMillis();
                 if (remaining <= 0L) {
                     break;
                 }
@@ -1613,7 +1632,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
         try {
             // Run tasks that worker threads submitted but the poll thread did not
             // drain before stopping, so workers waiting on a hop complete.
-            drainWhile(System.currentTimeMillis() + 5000, mailbox::hasPollTasks);
+            drainWhile(monotonicMillis() + 5000, mailbox::hasPollTasks);
 
             // Graceful shutdown (RFC 9114 Section 5.2): GOAWAY first and a bounded
             // drain so in-flight responses and GOAWAY frames reach the peers. The
@@ -1634,7 +1653,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
             // their in-flight responses and surfacing the interrupt as a close
             // failure inside the transport. Handlers that outlive this budget
             // are interrupted by the executor shutdown below.
-            drainWhile(System.currentTimeMillis() + ACTIVE_HANDLER_SHUTDOWN_WAIT_MS,
+            drainWhile(monotonicMillis() + ACTIVE_HANDLER_SHUTDOWN_WAIT_MS,
                     this::hasActiveRequestHandlers);
 
             try {
@@ -1654,7 +1673,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
             // window to unwind while their hop tasks keep being serviced, so
             // their close paths run against live native state rather than
             // stranding in-flight poll tasks.
-            drainWhile(System.currentTimeMillis() + ACTIVE_HANDLER_SHUTDOWN_WAIT_MS,
+            drainWhile(monotonicMillis() + ACTIVE_HANDLER_SHUTDOWN_WAIT_MS,
                     this::hasActiveRequestHandlers);
 
             // Handlers may have left staged bytes in the wrapper buffers. Push
@@ -1716,6 +1735,10 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
                     // Claim the free and retain the wrapper on
                     // stoppedBusyConnections; the worker that drops the handler
                     // count to zero will complete the free if still possible.
+                    // Drop it from the established map first so the retained
+                    // sets stay disjoint and getConnectionCount()/the demux
+                    // capacity check do not double-count a retained connection.
+                    connections.remove(conn.getConnAddress(), conn);
                     freeConnectionOrDefer(conn);
                     if (!conn.isFreed()) {
                         if (log.isDebugEnabled()) {
@@ -1749,6 +1772,9 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
                     // still open, the same retain-don't-free rule as the
                     // established loop above applies instead of freeing the
                     // native connection under a running handler.
+                    // Drop it from the pending map first so the retained sets
+                    // stay disjoint (see the established loop above).
+                    pendingConns.remove(conn.getConnAddress(), conn);
                     freeConnectionOrDefer(conn);
                     if (!conn.isFreed()) {
                         if (log.isDebugEnabled()) {
@@ -1871,7 +1897,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
      * wrapper/protocol state may still be observed concurrently.
      */
     private void notifyConnectionsGoingAway() {
-        long deadline = System.currentTimeMillis() + GRACEFUL_SHUTDOWN_DRAIN_MS;
+        long deadline = monotonicMillis() + GRACEFUL_SHUTDOWN_DRAIN_MS;
         for (QuicheConnectionWrapper conn : connections.values()) {
             if (conn.isFreed() || conn.isClosed()) {
                 continue;
@@ -1914,9 +1940,9 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
      * finished, or the budget is used up.
      */
     private void drainConnectionsForShutdown() {
-        long deadline = System.currentTimeMillis() + GRACEFUL_SHUTDOWN_DRAIN_MS;
-        while (hasActiveRequestHandlers() && System.currentTimeMillis() < deadline) {
-            drainWhile(System.currentTimeMillis() + 50, mailbox::hasPollTasks);
+        long deadline = monotonicMillis() + GRACEFUL_SHUTDOWN_DRAIN_MS;
+        while (hasActiveRequestHandlers() && monotonicMillis() < deadline) {
+            drainWhile(monotonicMillis() + 50, mailbox::hasPollTasks);
             // The poll thread has stopped, so this is the only thread that can
             // feed datagrams to quiche. Without this receive pass an in-flight
             // request body that arrives during the graceful drain never
@@ -1957,7 +1983,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
                 break;
             }
         }
-        drainWhile(System.currentTimeMillis() + 500, mailbox::hasPollTasks);
+        drainWhile(monotonicMillis() + 500, mailbox::hasPollTasks);
     }
 
 
@@ -1968,7 +1994,6 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
      * logged at debug level: the connection is about to be closed anyway.
      */
     private void flushStagedStreamWritesForShutdown() {
-        long deadline = System.currentTimeMillis() + GRACEFUL_SHUTDOWN_DRAIN_MS;
         for (QuicheConnectionWrapper conn : connections.values()) {
             if (conn.isClosed() || conn.isFreed()) {
                 continue;
@@ -1986,7 +2011,11 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
                         wrapper.flushForShutdown();
                     }
                 }
-                flushSendDrain(conn, deadline);
+                // Per-connection bounded window: a single EAGAIN-stalled peer
+                // must not consume a shared deadline and starve the remaining
+                // connections' staged-write flush.
+                flushSendDrain(conn,
+                        monotonicMillis() + GRACEFUL_SHUTDOWN_DRAIN_MS);
             } catch (Throwable t) {
                 ExceptionUtils.handleThrowable(t);
                 if (recordFatalBindingFailure("shutdown staged write flush", t) == null &&
@@ -2004,7 +2033,6 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
      */
     private void queueConnectionClosesForShutdown() {
         long code = getGracefulShutdownErrorCode();
-        long deadline = System.currentTimeMillis() + GRACEFUL_SHUTDOWN_DRAIN_MS;
         for (QuicheConnectionWrapper conn : connections.values()) {
             try {
                 if (!conn.isClosed() && !conn.isFreed()) {
@@ -2015,9 +2043,13 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
                 // stop path frees the connection. Keep flushing (each pass
                 // drains the parked queue first and then continues after the
                 // per-call packet budget) until quiche reports Done and the
-                // parked queue is empty, or the drain budget is used up.
+                // parked queue is empty, or the drain budget is used up. Each
+                // connection gets its own bounded window: one EAGAIN-stalled
+                // peer must not consume a shared deadline and starve the
+                // remaining connections' CONNECTION_CLOSE flush.
                 if (!conn.isFreed()) {
-                    flushSendDrain(conn, deadline);
+                    flushSendDrain(conn,
+                            monotonicMillis() + GRACEFUL_SHUTDOWN_DRAIN_MS);
                 }
             } catch (Throwable t) {
                 ExceptionUtils.handleThrowable(t);
@@ -2031,7 +2063,6 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
         // refusal first so the peer does not have to wait for its handshake
         // timeout. queueConnectionClose() chooses the transport close while the
         // connection is not established.
-        long pendingDeadline = System.currentTimeMillis() + GRACEFUL_SHUTDOWN_DRAIN_MS;
         for (QuicheConnectionWrapper conn : pendingConns.values()) {
             try {
                 if (!conn.isClosed() && !conn.isFreed()) {
@@ -2039,7 +2070,9 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
                             "endpoint shutdown (pending handshake)");
                 }
                 if (!conn.isFreed()) {
-                    flushSendDrain(conn, pendingDeadline);
+                    // Per-connection window (see above).
+                    flushSendDrain(conn,
+                            monotonicMillis() + GRACEFUL_SHUTDOWN_DRAIN_MS);
                 }
             } catch (Throwable t) {
                 ExceptionUtils.handleThrowable(t);
@@ -2226,7 +2259,10 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
     @Override
     protected void createSSLContext(SSLHostConfig sslHostConfig) throws IllegalArgumentException {
         sslHostConfig.setEnabledProtocols(new String[] { "TLSv1.3" });
-        sslHostConfig.setEnabledCiphers(DEFAULT_CIPHER_SUITES);
+        // Clone so an SSLHostConfig/JMX consumer cannot mutate the shared
+        // process-wide default in place (setEnabledCiphers stores the
+        // reference without copying).
+        sslHostConfig.setEnabledCiphers(DEFAULT_CIPHER_SUITES.clone());
         for (SSLHostConfigCertificate certificate : sslHostConfig.getCertificates()) {
             org.apache.tomcat.util.net.SSLContext sslContext = certificate.getSslContext();
             if (sslContext == null || sslContext instanceof QuicSSLContext) {
@@ -2748,11 +2784,11 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
      * complete while the poll loop is stopped. A final unconditional drain
      * runs on exit. Used by the stop path.
      *
-     * @param deadline absolute deadline in {@link System#currentTimeMillis()}
+     * @param deadline absolute deadline in {@link #monotonicMillis()}
      * @param hasWork  reports whether another drain is worthwhile
      */
     private void drainWhile(long deadline, BooleanSupplier hasWork) {
-        while (hasWork.getAsBoolean() && System.currentTimeMillis() < deadline) {
+        while (hasWork.getAsBoolean() && monotonicMillis() < deadline) {
             drainPollTasks();
             try {
                 Thread.sleep(1);
@@ -2850,6 +2886,12 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
                     }
                 }
                 drainPollTasks();
+                if (!running) {
+                    // A fatal binding failure recorded during the drain
+                    // (markPollLoopFailed clears running). Do not run another
+                    // recv/sweep pass against a broken binding.
+                    break;
+                }
                 if (events < 0) {
                     // Persistent wait failure: back off instead of spinning.
                     try {
@@ -2884,9 +2926,14 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
                     }
                 }
                 drainPollTasks();
+                if (!running) {
+                    // A fatal binding failure recorded during the drain: stop
+                    // before the sweep/timer phase.
+                    break;
+                }
                 sweepTouchedConns.addAll(sweepHopConns);
 
-                long nowMs = System.currentTimeMillis();
+                long nowMs = monotonicMillis();
                 collectDueTimers(nowMs);
                 // Unattributed hops, queued protocol data (any connection
                 // may hold the flush) and wait failures can touch any
@@ -2968,7 +3015,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
                 if (recordFatalBindingFailure("poll loop", t) != null) {
                     break;
                 }
-                long now = System.currentTimeMillis();
+                long now = monotonicMillis();
                 if (now - lastPollLoopErrorLogMs >= MAX_CONNECTIONS_LOG_INTERVAL_MS) {
                     lastPollLoopErrorLogMs = now;
                     log.error(sm.getString("quicheEndpoint.pollLoopError"), t);
@@ -3099,6 +3146,12 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
      * the loop observes the cleared running flag promptly.
      */
     private void markPollLoopFailed() {
+        if (!pollLoopMarkedFailed.compareAndSet(false, true)) {
+            // Already failed for this generation: a deep queue of failing
+            // mailbox tasks must not repeat the O(fleet) waiter walk and the
+            // ERROR log once per task.
+            return;
+        }
         running = false;
         // The generation must be recovered before a later bind/start reuses
         // its native state, and workers parked on stream readiness must not
@@ -3189,6 +3242,22 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
 
 
     /**
+     * Monotonic millisecond clock used for every QUIC deadline, timer-heap
+     * stamp, shutdown drain budget and rate-limit window on this endpoint.
+     * Wall-clock {@code System.currentTimeMillis()} must not be used for them:
+     * a backward clock step (NTP correction, VM migration, manual change)
+     * would stall all timer-driven reclamation (idle/PTO/draining/handshake
+     * timers), suppress the rejection responder and closed-connection scan,
+     * and distort the stop budgets until the clock caught up again. The
+     * sibling ngtcp2 and OpenSSL backends use a monotonic source for the same
+     * reason.
+     */
+    private static long monotonicMillis() {
+        return System.nanoTime() / 1_000_000L;
+    }
+
+
+    /**
      * Re-reads a swept connection's quiche timer and pushes its new deadline
      * entry onto the heap, stamping it (which invalidates every entry pushed
      * for the previous read). Callers run it after every poll-thread action
@@ -3208,7 +3277,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
         // poll wait is millisecond-granular anyway, so give them a 1 ms
         // floor.
         conn.setTimerDeadline(t < 0 ? Long.MAX_VALUE :
-                System.currentTimeMillis() + Math.max(1, t));
+                monotonicMillis() + Math.max(1, t));
         timerHeap.add(new TimerEntry(conn.getTimerDeadlineMs(),
                 conn.getTimerSeq(), conn));
         if (timerHeap.size() > ((connections.size() + pendingConns.size()) << 2) +
@@ -3311,7 +3380,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
         }
         TimerEntry head = heapPeekFresh();
         if (head != null) {
-            wait = Math.min(wait, head.deadlineMs - System.currentTimeMillis());
+            wait = Math.min(wait, head.deadlineMs - monotonicMillis());
         }
         // Deferred dispatch replays keep the service cadence regardless of the
         // fleet timer state. Protocol data pending does not: it is flushed on
@@ -3345,6 +3414,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
         }
         boolean any = false;
         int delivered = 0;
+        int eintrRetries = 0;
         while (delivered < RECV_BUDGET) {
             long n = QuicheBindings.recvDatagram(socketFd, recvBuf, MAX_GRO_RECV_SIZE,
                     scratchRecv, saFrom, saTo, toLenOut, groSeg);
@@ -3353,15 +3423,21 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
                 if (err == QuicheBindings.EINTR) {
                     // A signal interrupted the receive without delivering a
                     // datagram: retry without consuming a budget slot
-                    // (charging it would cost one receive per signal). The
-                    // arrival rate of signals bounds these retries, not the
-                    // socket, so no datagram flow can livelock the loop.
+                    // (charging it would cost one receive per signal). Cap
+                    // consecutive retries so a sustained signal storm (e.g.
+                    // a high-frequency profiling timer) cannot keep the poll
+                    // thread inside the receive pass and starve the
+                    // timer/send/sweep phase.
+                    if (++eintrRetries >= 64) {
+                        return any;
+                    }
                     continue;
                 }
                 // EAGAIN/EWOULDBLOCK (and any hard error) end the pass.
                 return any;
             }
             any = true;
+            eintrRetries = 0;
             if (n > MAX_GRO_RECV_SIZE) {
                 // Defensive: a truncated or oversized read must never make
                 // quiche_header_info() parse past the slot buffer. The kernel
@@ -3376,6 +3452,21 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
             // bypass the RECV_BUDGET datagram bound entirely.
             int segments = (seg > 0 && n > seg) ?
                     (int) ((n + seg - 1) / seg) : 1;
+            // Hard cap on one read's GRO expansion so a small gso_size cannot
+            // turn a single read into an unbounded number of header parses in
+            // one iteration. The whole coalesced batch was already copied out
+            // of the kernel, so the tail segments cannot be re-queued: they
+            // are dropped and recovered by QUIC loss recovery.
+            int maxSegments = Math.max(1, RECV_BUDGET * 4);
+            if (segments > maxSegments) {
+                if (log.isDebugEnabled()) {
+                    log.debug("GRO expansion capped: dropping " +
+                            (segments - maxSegments) + " of " + segments +
+                            " segments from one coalesced read");
+                }
+                n = (long) maxSegments * seg;
+                segments = maxSegments;
+            }
             delivered += segments;
             try {
                 if (seg > 0 && n > seg) {
@@ -3423,6 +3514,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
     private boolean recvPassBatched(boolean[] exhaustedOut) {
         boolean any = false;
         int delivered = 0;
+        int eintrRetries = 0;
         while (delivered < RECV_BUDGET) {
             int room = Math.min(RECV_BATCH, RECV_BUDGET - delivered);
             for (int i = 0; i < room; i++) {
@@ -3443,7 +3535,11 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
                 if (err == QuicheBindings.EINTR) {
                     // A signal interrupted without delivering messages;
                     // retry without consuming budget (same reasoning as
-                    // recvPass).
+                    // recvPass). Cap consecutive retries so a sustained
+                    // signal storm cannot starve the service phase.
+                    if (++eintrRetries >= 64) {
+                        return any;
+                    }
                     continue;
                 }
                 // EAGAIN/EWOULDBLOCK (and any hard error) end the pass.
@@ -3455,6 +3551,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
                 return any;
             }
             any = true;
+            eintrRetries = 0;
             MemorySegment savedFrom = saFrom;
             MemorySegment savedTo = saTo;
             MemorySegment savedToLen = toLenOut;
@@ -3492,6 +3589,21 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
                     int seg = groReceive ? groSeg[0] : 0;
                     int segments = (seg > 0 && n > seg) ?
                             (int) ((n + seg - 1) / seg) : 1;
+                    // Hard cap on one read's GRO expansion (see recvPass). The
+                    // whole coalesced batch is already in userspace, so the
+                    // tail segments are dropped and recovered by QUIC loss
+                    // recovery rather than re-queued in the kernel.
+                    int maxSegments = Math.max(1, RECV_BUDGET * 4);
+                    if (segments > maxSegments) {
+                        if (log.isDebugEnabled()) {
+                            log.debug("GRO expansion capped: dropping " +
+                                    (segments - maxSegments) + " of " +
+                                    segments +
+                                    " segments from one coalesced read");
+                        }
+                        n = (long) maxSegments * seg;
+                        segments = maxSegments;
+                    }
                     delivered += segments;
                     MemorySegment slotBuf = recvBatchBuf[i];
                     try {
@@ -3587,6 +3699,27 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
         CidKey dcidKey = new CidKey(hdrDcid, (int) dcidLen);
 
         QuicheConnectionWrapper conn = cidMap.get(dcidKey);
+        if (conn != null && typeByte == QuicheBindings.QUICHE_PACKET_TYPE_INITIAL &&
+                dcidKey.equals(conn.getOriginalDcidKey())) {
+            // The client-chosen ODCID is registered by an existing connection.
+            // A first Initial from a different peer that reuses the same ODCID
+            // is a different connection attempt (the ODCID is attacker
+            // choosable); feeding it into the hit connection would black-hole
+            // the new attempt. A retransmission of the hit connection's own
+            // Initial comes from the same peer address, so only differing
+            // peers are dropped. Migration cannot reach this path: a migrated
+            // peer addresses the server-issued CID, not the ODCID.
+            InetSocketAddress peer = QuicheBindings.readSockaddr(saFrom,
+                    QuicheBindings.sockaddrLength(saFrom));
+            InetSocketAddress known = conn.getRemoteAddress();
+            if (peer != null && known != null && !known.equals(peer)) {
+                if (log.isDebugEnabled()) {
+                    log.debug("Dropping Initial with colliding ODCID from " +
+                            peer + " (registered to " + known + ")");
+                }
+                return;
+            }
+        }
         if (conn == null) {
             boolean longHeader = typeByte != QuicheBindings.QUICHE_PACKET_TYPE_SHORT;
             if (!longHeader) {
@@ -3748,7 +3881,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
      * MAX_REJECTS_PER_SECOND. Poll thread only.
      */
     private boolean allowRejectIncoming() {
-        long now = System.currentTimeMillis();
+        long now = monotonicMillis();
         if (now - rejectWindowStartMs >= 1000) {
             rejectWindowStartMs = now;
             rejectWindowCount = 0;
@@ -3834,6 +3967,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
         conn.addCid(scidKey);
         if (cidMap.putIfAbsent(odcidKey, conn) == null) {
             conn.addCid(odcidKey);
+            conn.setOriginalDcidKey(odcidKey);
         }
         pendingConns.put(conn.getConnAddress(), conn);
         // Run the initial handshake/send pass immediately after the datagram
@@ -3923,7 +4057,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
      * internal fallback.
      */
     private void rejectIncoming(int len) {
-        long now = System.currentTimeMillis();
+        long now = monotonicMillis();
         if (paused) {
             if (now - lastPausedLogMs > MAX_CONNECTIONS_LOG_INTERVAL_MS) {
                 lastPausedLogMs = now;
@@ -4003,7 +4137,13 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
             // is draining, so re-send the cached CONNECTION_CLOSE in response
             // (rate-limited). The connection is reclaimed when quiche's
             // draining timer expires (quiche_conn_is_closed()).
-            retransmitClose(conn, len, toSeg, toLen);
+            // The close must go to the peer (saFrom, the source of the
+            // received datagram), not to the local address recorded in the
+            // PKTINFO "to" entry; pin the source to the local address the
+            // datagram arrived on so a multihomed peer sees the close from the
+            // expected address (mirrors the ngtcp2 backend).
+            retransmitClose(conn, len, saFrom,
+                    QuicheBindings.sockaddrLength(saFrom), toSeg, toLen);
         }
     }
 
@@ -4388,7 +4528,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
      * connection is rejected either way; only the log rate is bounded.
      */
     private void logAlpnNotServed(QuicheConnectionWrapper conn, String alpn) {
-        long now = System.currentTimeMillis();
+        long now = monotonicMillis();
         if (now - lastAlpnNotServedLogMs >= MAX_CONNECTIONS_LOG_INTERVAL_MS) {
             lastAlpnNotServedLogMs = now;
             log.warn(sm.getString("quicheEndpoint.alpnNotServed",
@@ -5398,15 +5538,11 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
         if (connManager == null) {
             return;
         }
-        long streamId = stream.getStreamId();
-        if (streamId < 3 || (streamId & 3) != 3) {
+        int index = QuicheConnectionWrapper.serverUniStreamIndex(stream.getStreamId());
+        if (index < 0) {
             return;
         }
-        long index = (streamId - 3) / 4;
-        if (index > Integer.MAX_VALUE) {
-            return;
-        }
-        connManager.serverUniStreamCreated(conn, (int) index, stream);
+        connManager.serverUniStreamCreated(conn, index, stream);
         stream.setServerUniCreationNotified();
         if (!conn.getPendingRequestStreamIds().isEmpty()) {
             // The protocol may now report readiness for request streams
@@ -5417,7 +5553,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
         }
         if (log.isDebugEnabled()) {
             log.debug("Server unidirectional stream created: index=" + index +
-                    " id=" + streamId);
+                    " id=" + stream.getStreamId());
         }
     }
 
@@ -5562,15 +5698,11 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
         if (connManager == null) {
             return;
         }
-        long streamId = stream.getStreamId();
-        if (streamId < 3 || (streamId & 3) != 3) {
+        int index = QuicheConnectionWrapper.serverUniStreamIndex(stream.getStreamId());
+        if (index < 0) {
             return;
         }
-        long index = (streamId - 3) / 4;
-        if (index > Integer.MAX_VALUE) {
-            return;
-        }
-        connManager.serverUniStreamClosed(conn, (int) index);
+        connManager.serverUniStreamClosed(conn, index);
     }
 
 
@@ -5690,7 +5822,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
             if (recordFatalBindingFailure("protocol data flush", t) != null) {
                 return;
             }
-            long now = System.currentTimeMillis();
+            long now = monotonicMillis();
             if (now - lastProtocolDataFlushWarnMs >= MAX_CONNECTIONS_LOG_INTERVAL_MS) {
                 lastProtocolDataFlushWarnMs = now;
                 log.warn(sm.getString("quicheEndpoint.protocolDataFlushError",
@@ -5762,18 +5894,26 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
      * @param receivedLen The size of the received datagram
      * @param to          The peer address of the received datagram
      * @param toLen       The peer address length
+     * @param from        The local address the datagram was received on, used
+     *                    to pin the send source (may be {@code null})
+     * @param fromLen     The local address length, or 0 when unknown
      */
     private void retransmitClose(QuicheConnectionWrapper conn, int receivedLen,
-            MemorySegment to, int toLen) {
+            MemorySegment to, int toLen, MemorySegment from, int fromLen) {
         byte[] closePacket = conn.retransmitClose(receivedLen);
         if (closePacket == null) {
             return;
         }
         byte[] toBytes = new byte[toLen];
         MemorySegment.copy(to, ValueLayout.JAVA_BYTE, 0, toBytes, 0, toLen);
+        byte[] fromBytes = null;
+        if (from != null && fromLen > 0) {
+            fromBytes = new byte[fromLen];
+            MemorySegment.copy(from, ValueLayout.JAVA_BYTE, 0, fromBytes, 0, fromLen);
+        }
         ArrayDeque<QuicheConnectionWrapper.PendingSend> pending = conn.pendingSends();
         pending.addLast(new QuicheConnectionWrapper.PendingSend(closePacket,
-                toBytes, toLen, null));
+                toBytes, toLen, fromBytes));
         while (pending.size() > QuicheConnectionWrapper.MAX_PENDING_SENDS) {
             pending.pollFirst();
         }
@@ -5790,7 +5930,9 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
      * Runs on the stop thread after the poll loop has stopped.
      *
      * @param conn     The connection to flush
-     * @param deadline Absolute deadline in {@link System#currentTimeMillis()}
+     * @param deadline Absolute deadline in {@link #monotonicMillis()}
+     *                 (wall-clock time must not be used: a backward clock step
+     *                 would distort the stop budget)
      *
      * @return {@code true} when no output remains; {@code false} when the
      *         deadline passed, the connection was freed, or the caller was
@@ -5799,7 +5941,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
      */
     private boolean flushSendDrain(QuicheConnectionWrapper conn, long deadline) {
         boolean retry = flushSend(conn);
-        while (retry && !conn.isFreed() && System.currentTimeMillis() < deadline) {
+        while (retry && !conn.isFreed() && monotonicMillis() < deadline) {
             try {
                 Thread.sleep(1);
             } catch (InterruptedException e) {
@@ -5963,7 +6105,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
                 to = fallbackTo;
                 useLen = fallbackToLen;
             } else {
-                long now = System.currentTimeMillis();
+                long now = monotonicMillis();
                 if (now - lastNoDestinationLogMs >= MAX_CONNECTIONS_LOG_INTERVAL_MS) {
                     lastNoDestinationLogMs = now;
                     log.warn(sm.getString("quicheEndpoint.sendNoDestination",
@@ -6153,7 +6295,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
         if (conn.isClosing()) {
             conn.setCloseDeliveryFailed();
         }
-        long now = System.currentTimeMillis();
+        long now = monotonicMillis();
         if (now - lastSendFailureLogMs >= MAX_CONNECTIONS_LOG_INTERVAL_MS) {
             lastSendFailureLogMs = now;
             log.warn(sm.getString("quicheEndpoint.sendFailed",
@@ -6314,7 +6456,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
             code = codeSeg.get(ValueLayout.JAVA_LONG, 0);
             reasonText = readReason(reasonSeg, reasonLenSeg);
         }
-        long now = System.currentTimeMillis();
+        long now = monotonicMillis();
         if (now - lastLocalConnectionErrorLogMs >= MAX_CONNECTIONS_LOG_INTERVAL_MS) {
             lastLocalConnectionErrorLogMs = now;
             log.warn(sm.getString("quicheEndpoint.localConnectionError",
@@ -6388,7 +6530,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
      * DEBUG for a minute.
      */
     private void logDeliverError(Throwable t) {
-        long now = System.currentTimeMillis();
+        long now = monotonicMillis();
         if (now - lastDeliverErrorLogMs >= MAX_CONNECTIONS_LOG_INTERVAL_MS) {
             lastDeliverErrorLogMs = now;
             log.error(sm.getString("quicheEndpoint.deliverError"), t);
@@ -7264,7 +7406,7 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
         } catch (IOException x) {
             event = SocketEvent.ERROR;
             wrapper.setError(x);
-            long now = System.currentTimeMillis();
+            long now = monotonicMillis();
             if (now - lastSocketCheckErrorLogMs >= MAX_CONNECTIONS_LOG_INTERVAL_MS) {
                 lastSocketCheckErrorLogMs = now;
                 log.error(sm.getString("quicheEndpoint.socketCheckError"), x);
@@ -7354,7 +7496,11 @@ public class QuicheEndpoint extends QuicEndpoint<Long> {
                 // Do not increment the handler count or invoke the handler on
                 // destroyed stream/protocol state; drop the stale event. The
                 // processor is stateless apart from the reset socket/event
-                // fields, so recycle it rather than dropping it.
+                // fields, so recycle it rather than dropping it. Note that
+                // pushToProcessorCache() is currently a no-op for this
+                // transport: processorCache is only initialised by NioEndpoint,
+                // so the field is null here. The push is kept for parity with
+                // the other QUIC endpoints and for a future cache integration.
                 pushToProcessorCache();
                 return;
             }

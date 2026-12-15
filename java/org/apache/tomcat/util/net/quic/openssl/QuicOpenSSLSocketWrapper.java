@@ -356,8 +356,14 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
             onPollThreadVoid(() -> {
                 // The connection may have been torn down between this check
                 // and the poll-thread hop. Re-check its state on the poll
-                // thread before dereferencing the native SSL pointer.
-                if (conn.isClosed() || conn.isFreed()) {
+                // thread before dereferencing the native SSL pointer. The
+                // sticky free-failure flag must be honoured too: freeSslOnce()
+                // resets freed=false on a failed free, so that flag is the
+                // only record of a connection whose native object may be
+                // partially freed (every other native-liveness gate in the
+                // package checks it).
+                if (conn.isClosed() || conn.isFreed() ||
+                        conn.hasConnectionFreeFailure()) {
                     return;
                 }
                 endpoint.handleEvents(conn.getSsl(), "stream pump");
@@ -1251,8 +1257,17 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
 
     /**
      * Writes the accepted prefix of the owned snapshot to the stream on the
-     * poll thread via SSL_write_ex(2). The caller advances its buffer by the
+     * poll thread via SSL_write_ex2. The caller advances its buffer by the
      * returned count.
+     * <p>
+     * Hop failure does not guarantee that the native write did not run: a
+     * timed-out or interrupted hop may still complete {@code SSL_write_ex2()}
+     * after the caller has rewound its buffer. Callers must therefore not
+     * retry the same bytes after an {@code IOException} from this method (or
+     * from {@link #doWrite(boolean, ByteBuffer, boolean)}); treat the stream
+     * as failed and reset it instead. The snapshot protects the buffer
+     * contents of an abandoned task, but cannot un-write bytes the task
+     * already handed to OpenSSL.
      *
      * @return the number of bytes written, or -1 if the write would block
      * @throws IOException if the native write fails
@@ -1877,8 +1892,9 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
             if (conn != null && conn.isPeerCertsResolved()) {
                 return conn.getCachedPeerCerts();
             }
+            java.util.List<byte[]> derChain;
             try {
-                return wrapper.onPollThread(() -> {
+                derChain = wrapper.onPollThread(() -> {
                     try {
                         // The peer certificate chain belongs to the
                         // connection's SSL, not the per-stream SSL
@@ -1891,16 +1907,17 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
                         MemorySegment chain = openssl_h.SSL_get_peer_cert_chain(ssl);
                         int count = chain.equals(MemorySegment.NULL)
                                 ? 0 : openssl_h.OPENSSL_sk_num(chain);
-                        java.security.cert.CertificateFactory cf =
-                                java.security.cert.CertificateFactory.getInstance("X.509");
                         // OPENSSL_sk_value can return NULL and i2d_X509 can
-                        // fail; collecting the resolved certificates into a
+                        // fail; collecting the resolved DER encodings into a
                         // list (rather than a fixed-count array) keeps the
                         // returned chain free of null holes that would NPE
                         // callers iterating it. A missing or empty chain
                         // (typical when the peer sends only its leaf) still
-                        // falls through to the leaf handling below.
-                        java.util.List<java.security.cert.X509Certificate> certs =
+                        // falls through to the leaf handling below. The DER
+                        // bytes are parsed on the worker thread after the hop:
+                        // X.509 parsing is JCA-provider CPU work and must not
+                        // run on the shared poll loop.
+                        java.util.List<byte[]> der =
                                 new java.util.ArrayList<>(count + 1);
                         try (Arena localArena = Arena.ofConfined()) {
                             if (!chain.equals(MemorySegment.NULL)) {
@@ -1928,11 +1945,9 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
                                     try {
                                         byte[] derBytes = new byte[derLen];
                                         derBuf.reinterpret(derLen).asByteBuffer().get(derBytes);
-                                        certs.add((java.security.cert.X509Certificate) cf.generateCertificate(
-                                                new java.io.ByteArrayInputStream(derBytes)));
+                                        der.add(derBytes);
                                     } finally {
-                                        // Free the DER buffer allocated by i2d_X509 even
-                                        // if the certificate parsing failed
+                                        // Free the DER buffer allocated by i2d_X509
                                         openssl_h.CRYPTO_free(derBuf, MemorySegment.NULL, 0);
                                     }
                                 }
@@ -1956,20 +1971,18 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
                                     try {
                                         byte[] leafDer = new byte[leafLen];
                                         leafBuf.reinterpret(leafLen).asByteBuffer().get(leafDer);
-                                        java.security.cert.X509Certificate leafCert =
-                                                (java.security.cert.X509Certificate) cf.generateCertificate(
-                                                        new java.io.ByteArrayInputStream(leafDer));
-                                        byte[] leafEncoding = leafCert.getEncoded();
+                                        // i2d_X509 produces the DER encoding, so the
+                                        // leaf can be de-duplicated against the chain
+                                        // by comparing the raw encodings here.
                                         boolean present = false;
-                                        for (java.security.cert.X509Certificate cert : certs) {
-                                            if (java.util.Arrays.equals(leafEncoding,
-                                                    cert.getEncoded())) {
+                                        for (byte[] derBytes : der) {
+                                            if (java.util.Arrays.equals(leafDer, derBytes)) {
                                                 present = true;
                                                 break;
                                             }
                                         }
                                         if (!present) {
-                                            certs.add(0, leafCert);
+                                            der.add(0, leafDer);
                                         }
                                     } finally {
                                         openssl_h.CRYPTO_free(leafBuf, MemorySegment.NULL, 0);
@@ -1982,22 +1995,13 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
                                 }
                             }
                         }
-                        java.security.cert.X509Certificate[] result =
-                                certs.toArray(new java.security.cert.X509Certificate[0]);
-                        conn.setCachedPeerCerts(result);
-                        return result;
+                        return der;
                     } catch (Throwable t) {
                         rethrowIfError(t);
-                        // Cache the failure so i2d_X509 is not re-run on
-                        // every request
                         if (log.isDebugEnabled()) {
                             log.debug("Failed to read the QUIC peer certificate chain", t);
                         }
                         return null;
-                    } finally {
-                        if (conn != null) {
-                            conn.setPeerCertsResolved(true);
-                        }
                     }
                 });
             } catch (Throwable t) {
@@ -2007,11 +2011,41 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
                 }
                 // A hop timeout/rejection means the native read never ran. Do
                 // not mark the connection's peer-certificate cache resolved:
-                // a later call must be able to retry. The native-resolution
-                // path inside the task sets peerCertsResolved in its finally
-                // block when it actually attempted the read.
+                // a later call must be able to retry.
                 return null;
             }
+            java.security.cert.X509Certificate[] result;
+            if (derChain == null) {
+                result = null;
+            } else {
+                // Parse on the worker thread: X.509 parsing is JCA-provider CPU
+                // work and must not run on the shared poll loop.
+                try {
+                    java.security.cert.CertificateFactory cf =
+                            java.security.cert.CertificateFactory.getInstance("X.509");
+                    result = new java.security.cert.X509Certificate[derChain.size()];
+                    for (int i = 0; i < derChain.size(); i++) {
+                        result[i] = (java.security.cert.X509Certificate) cf.generateCertificate(
+                                new java.io.ByteArrayInputStream(derChain.get(i)));
+                    }
+                } catch (Throwable t) {
+                    rethrowIfError(t);
+                    if (log.isDebugEnabled()) {
+                        log.debug("Failed to parse the QUIC peer certificate chain", t);
+                    }
+                    result = null;
+                }
+            }
+            if (conn != null) {
+                // Publish the resolved value before the resolved marker (both
+                // fields are volatile) so a concurrent stream on the same
+                // connection cannot observe "resolved" with a stale null (a
+                // second request on the connection would then see no chain).
+                // The resolved marker is the cache's publication fence.
+                conn.setCachedPeerCerts(result);
+                conn.setPeerCertsResolved(true);
+            }
+            return result;
         }
 
 

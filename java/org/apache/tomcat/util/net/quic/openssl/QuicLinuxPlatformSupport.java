@@ -321,7 +321,7 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
         if (socketFd < 0) {
             throw failure("socket", socketError,
                     options.dualStack() && ipv6 &&
-                            isAddressFamilyError(socketError));
+                            isAddressFamilyError(socketError), ipv6);
         }
 
         try (Arena arena = Arena.ofConfined()) {
@@ -362,7 +362,7 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
                 // endpoint's dual-stack fallback policy.
                 throw failure("bind", bindError,
                         options.dualStack() && ipv6 &&
-                                isAddressFamilyError(bindError));
+                                isAddressFamilyError(bindError), ipv6);
             }
 
             int actualPort = port;
@@ -378,7 +378,7 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
                     nameError = nameRc != 0 ? errno() : 0;
                 } while (nameRc != 0 && nameError == EINTR);
                 if (nameRc != 0) {
-                    throw failure("getsockname", nameError, false);
+                    throw failure("getsockname", nameError, false, false);
                 }
                 actualPort = ((nameAddr.get(ValueLayout.JAVA_BYTE, 2) & 0xFF) << 8) |
                         (nameAddr.get(ValueLayout.JAVA_BYTE, 3) & 0xFF);
@@ -400,10 +400,14 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
         sockaddr.set(ValueLayout.JAVA_BYTE, 2, (byte) (port >> 8));
         sockaddr.set(ValueLayout.JAVA_BYTE, 3, (byte) (port & 0xFF));
         byte[] bytes = address.getAddress();
-        if (bytes != null && bytes.length == 16) {
-            for (int i = 0; i < 16; i++) {
-                sockaddr.set(ValueLayout.JAVA_BYTE, 8 + i, bytes[i]);
-            }
+        if (bytes == null || bytes.length != 16) {
+            // Fail instead of silently binding the :: wildcard: an unexpected
+            // address shape must never change the bind target.
+            throw new IllegalArgumentException(
+                    "Not a 16-byte IPv6 address: " + address);
+        }
+        for (int i = 0; i < 16; i++) {
+            sockaddr.set(ValueLayout.JAVA_BYTE, 8 + i, bytes[i]);
         }
         return sockaddr;
     }
@@ -418,10 +422,13 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
         sockaddr.set(ValueLayout.JAVA_BYTE, 2, (byte) (port >> 8));
         sockaddr.set(ValueLayout.JAVA_BYTE, 3, (byte) (port & 0xFF));
         byte[] bytes = address.getAddress();
-        if (bytes != null) {
-            for (int i = 0; i < Math.min(4, bytes.length); i++) {
-                sockaddr.set(ValueLayout.JAVA_BYTE, 4 + i, bytes[i]);
-            }
+        if (bytes == null || bytes.length != 4) {
+            // Fail instead of silently binding the 0.0.0.0 wildcard.
+            throw new IllegalArgumentException(
+                    "Not a 4-byte IPv4 address: " + address);
+        }
+        for (int i = 0; i < 4; i++) {
+            sockaddr.set(ValueLayout.JAVA_BYTE, 4 + i, bytes[i]);
         }
         return sockaddr;
     }
@@ -452,15 +459,24 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
                             (option == IPV6_V6ONLY &&
                                     (error == EINVAL || error == ENOPROTOOPT)));
             throw failure("setsockopt(" + name + ")", error,
-                    addressFamilyFailure);
+                    addressFamilyFailure, false);
         }
     }
 
 
     private QuicPlatformException failure(String operation, int error,
-            boolean addressFamilyUnavailable) {
+            boolean addressFamilyUnavailable,
+            boolean permissionIsFamilyRelated) {
         boolean addressNotAvailable = error == EADDRNOTAVAIL;
-        boolean permissionDenied = error == EPERM;
+        // EPERM is only an address-family signal for family-specific
+        // operations (creating/binding an address family socket, where an LSM
+        // or container policy can deny that family). A setsockopt() policy
+        // failure (for example SO_RCVBUF) or a getsockname() failure has no
+        // address-family semantics: classifying it as permissionDenied would
+        // make the endpoint silently retry the IPv4 wildcard and contradict
+        // the dual-stack fallback contract that a genuine bind failure
+        // propagates as the bind error it is.
+        boolean permissionDenied = permissionIsFamilyRelated && error == EPERM;
         return new QuicPlatformException(operation, error, strerror(error),
                 addressFamilyUnavailable, addressNotAvailable,
                 permissionDenied);
@@ -478,7 +494,16 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
             return;
         }
         if (socket.markClosed()) {
-            invokeInt(close$handle, "close", (int) socket.value());
+            int rc = invokeInt(close$handle, "close", (int) socket.value());
+            if (rc != 0) {
+                // Capture errno immediately (a later native call could
+                // overwrite it). The descriptor is deliberately not retried: a
+                // failed close may already have released it, and a retry could
+                // close an unrelated descriptor number the kernel reused.
+                int error = errno();
+                log.warn(sm.getString("quicEndpoint.socketCloseError",
+                        Integer.valueOf(error)));
+            }
         }
     }
 
@@ -535,6 +560,7 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
             MemorySegment pointer = (MemorySegment) errnoLocation$handle.invokeExact();
             return pointer.reinterpret(Integer.BYTES).get(ValueLayout.JAVA_INT, 0);
         } catch (Throwable t) {
+            ExceptionUtils.handleThrowable(t);
             throw new AssertionError("should not reach here", t);
         }
     }
@@ -570,6 +596,7 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
         try {
             return (int) handle.invokeWithArguments(args);
         } catch (Throwable t) {
+            ExceptionUtils.handleThrowable(t);
             throw new AssertionError("should not reach here", t);
         }
     }
@@ -584,11 +611,11 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
         private final int wakeFd;
         private boolean closed;
         /**
-         * Whether close(2) actually released {@link #wakeFd}. A failed close
-         * must not be recorded as released, otherwise the eventfd would leak
-         * for the lifetime of the JVM (the previous code marked the wakeup
-         * closed before attempting the release, making it non-retryable).
-         * Guarded by this instance's monitor together with {@link #closed}.
+         * Whether close(2) released {@link #wakeFd} (or was attempted and
+         * deemed unrecoverable). A failed close is deliberately not retried
+         * (see close()): retrying could close a descriptor number the kernel
+         * already reused. Guarded by this instance's monitor together with
+         * {@link #closed}.
          */
         private boolean fdReleased;
         private final MemorySegment pollfds;
@@ -616,6 +643,7 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
                 // The arena was created before the eventfd acquisition;
                 // release it so a failed acquisition cannot leak it.
                 arena.close();
+                ExceptionUtils.handleThrowable(t);
                 throw new AssertionError("should not reach here", t);
             }
             if (fd < 0) {
@@ -654,6 +682,7 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
                         written = (long) write$handle.invokeExact(wakeFd,
                                 counter, 8L);
                     } catch (Throwable t) {
+                        ExceptionUtils.handleThrowable(t);
                         throw new AssertionError("should not reach here", t);
                     }
                     if (written >= 0L) {
@@ -721,6 +750,7 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
                     rc = (int) poll$handle.invokeExact(pollfds, 2L,
                             finite ? (int) remainingMs : -1);
                 } catch (Throwable t) {
+                    ExceptionUtils.handleThrowable(t);
                     throw new AssertionError("should not reach here", t);
                 }
                 if (rc < 0) {
@@ -784,6 +814,7 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
                 long ignored = (long) read$handle.invokeExact(wakeFd,
                         scratch, 8L);
             } catch (Throwable t) {
+                ExceptionUtils.handleThrowable(t);
                 throw new AssertionError("should not reach here", t);
             }
         }
@@ -794,18 +825,19 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
                 if (closed && fdReleased) {
                     return;
                 }
-                // Stop kicks first; the descriptor release below is retried on
-                // later calls until close(2) actually succeeds.
+                // Stop kicks first. A failed close(2) is deliberately not
+                // retried: Linux may already have released the descriptor
+                // when close reports failure (EINTR), and a retry could then
+                // close an unrelated descriptor number the kernel reused.
+                // Mark the descriptor released and log; the bounded
+                // one-descriptor leak in this effectively impossible case is
+                // preferable to closing a reused descriptor.
                 closed = true;
                 if (!fdReleased) {
-                    // Do not mark the descriptor released unless close(2)
-                    // actually succeeded: a failed close would otherwise leak
-                    // the eventfd for the lifetime of the JVM (the old code
-                    // set closed before the close and made the method
-                    // non-retryable).
                     if (closeFd(wakeFd) == 0) {
                         fdReleased = true;
                     } else {
+                        fdReleased = true;
                         log.warn(sm.getString(
                                 "quicEndpoint.wakeupCloseError"));
                     }
@@ -832,8 +864,10 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
     /**
      * Invokes close(2) and returns its result ({@code 0} on success,
      * {@code -1} on a syscall or binding failure). Callers that own a
-     * long-lived descriptor must check the result and retry on failure;
-     * constructor-failure cleanup may ignore it.
+     * long-lived descriptor must check the result and log failures; close(2)
+     * failures are not retried because the descriptor may already have been
+     * released, and a retry could close an unrelated reused descriptor.
+     * Constructor-failure cleanup may ignore it.
      */
     private static int closeFd(int fd) {
         try {

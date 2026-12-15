@@ -29,20 +29,22 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
 import org.junit.Assert;
-import org.junit.Assume;
 import org.junit.Test;
 
 import org.apache.catalina.startup.Tomcat;
 import org.apache.tomcat.util.net.SSLSupport;
 
 /**
- * End-to-end coverage of the QUIC TLS request attributes served by
- * {@code QuicOpenSSLSocketWrapper.QuicSSLSupport}: reading any TLS request
+ * End-to-end coverage of the QUIC TLS request attributes served by the
+ * bundled transports (OpenSSL, ngtcp2 and quiche): reading any TLS request
  * attribute in a servlet triggers the population of all of them from the
  * SSLSupport of the stream's socket wrapper (cipher suite, TLS version,
  * session id, peer certificate chain and the negotiated ALPN protocol). A
  * second request on the same connection exercises the per-connection
- * caches shared by the streams of a connection.
+ * caches shared by the streams of a connection. Transport differences are
+ * asserted explicitly: quiche 0.30.1 exposes no negotiated cipher suite or
+ * legacy TLS 1.3 session id, and resolves the peer chain to a leaf-only
+ * array (an empty array when the client presented no certificate).
  */
 public class TestQuicSslAttributes extends Http3TestBase {
 
@@ -96,10 +98,9 @@ public class TestQuicSslAttributes extends Http3TestBase {
 
     @Test
     public void testSslRequestAttributes() throws Exception {
-        // The quiche phase-1 transport does not expose the negotiated TLS
-        // cipher suite, so the cipher-sensitive attribute assertions below
-        // are OpenSSL-endpoint only.
-        Assume.assumeTrue(endpointSupportsSni());
+        // Every bundled transport serves the TLS attributes; the transport
+        // differences (quiche exposes no cipher suite or legacy session id)
+        // are asserted explicitly below.
         startHttp3Server(ctxt -> {
             Tomcat.addServlet(ctxt, "sslinfo", new SslAttributeServlet());
             ctxt.addServletMapping("/sslinfo", "sslinfo");
@@ -109,20 +110,29 @@ public class TestQuicSslAttributes extends Http3TestBase {
         validateStatus(response, 200);
         Map<String,String> attributes = parseDump(response.getBodyAsString());
 
-        // QUIC runs on TLS 1.3; version and cipher suite are resolved via
-        // the poll-thread hop into OpenSSL.
+        // QUIC runs on TLS 1.3 on every transport.
         Assert.assertEquals("unexpected secure_protocol: " + attributes,
                 "TLSv1.3", attributes.get("secure_protocol"));
-        String cipher = attributes.get("cipher_suite");
-        Assert.assertNotNull("cipher_suite must be resolved: " + attributes,
-                cipher);
-        Assert.assertTrue("unexpected cipher suite " + cipher,
-                cipher.startsWith("TLS_"));
-        // TLS 1.3 / QUIC sessions carry no legacy session identifier: an
-        // empty string is a valid resolution (null would mean the
-        // attribute was never populated).
-        Assert.assertNotNull("ssl_session_id must be populated: " + attributes,
-                attributes.get("ssl_session_id"));
+        if (endpointIsQuiche()) {
+            // quiche 0.30.1 exposes neither the negotiated cipher suite nor
+            // a legacy TLS 1.3 session id; both attributes stay absent.
+            Assert.assertEquals("quiche has no cipher suite: " + attributes,
+                    "null", attributes.get("cipher_suite"));
+            Assert.assertEquals("quiche has no session id: " + attributes,
+                    "null", attributes.get("ssl_session_id"));
+        } else {
+            String cipher = attributes.get("cipher_suite");
+            Assert.assertNotNull("cipher_suite must be resolved: " + attributes,
+                    cipher);
+            Assert.assertTrue("unexpected cipher suite " + cipher,
+                    cipher.startsWith("TLS_"));
+            // TLS 1.3 / QUIC sessions carry no legacy session identifier: an
+            // empty string is a valid resolution (null would mean the
+            // attribute was never populated).
+            Assert.assertNotNull(
+                    "ssl_session_id must be populated: " + attributes,
+                    attributes.get("ssl_session_id"));
+        }
 
         // ALPN: the negotiated protocol of the QUIC connection.
         Assert.assertEquals("unexpected negotiated protocol: " + attributes,
@@ -133,11 +143,13 @@ public class TestQuicSslAttributes extends Http3TestBase {
                 "null", attributes.get("session_mgr"));
 
         // No client authentication is requested: the peer chain is
-        // resolved (empty) rather than left unparsed.
+        // resolved (empty) rather than left unparsed. All transports use an
+        // empty array for "no certificate", so the request attribute is
+        // present with length 0.
         Assert.assertEquals("unexpected peer chain: " + attributes,
                 "0", attributes.get("cert_chain_len"));
 
-        // Known gap: the OpenSSL QUIC bindings do not expose the key size.
+        // Known gap: none of the QUIC bindings expose the key size.
         Assert.assertEquals("key_size is expected to be unavailable: " +
                         attributes,
                 "null", attributes.get("key_size"));
@@ -147,18 +159,15 @@ public class TestQuicSslAttributes extends Http3TestBase {
     @Test
     public void testSslRequestAttributesCachedPerConnection()
             throws Exception {
-        // As above: the per-connection cipher/session caching assertions
-        // require the endpoint to expose the negotiated cipher suite, which
-        // the quiche phase-1 transport does not.
-        Assume.assumeTrue(endpointSupportsSni());
         startHttp3Server(ctxt -> {
             Tomcat.addServlet(ctxt, "sslinfo", new SslAttributeServlet());
             ctxt.addServletMapping("/sslinfo", "sslinfo");
         });
 
-        // Two requests on one connection: the cipher suite and session id
-        // are cached on the connection once the first stream resolves
-        // them, so the second dump must match without a poll-thread hop.
+        // Two requests on one connection: the transport's connection-level
+        // caches (cipher suite/session id on OpenSSL/ngtcp2, the resolved
+        // peer certificate chain on every transport) must be consistent
+        // across the connection's streams.
         ClientOutput output = runClient(clientCommand("get", "127.0.0.1",
                 Integer.toString(port), "/sslinfo", "--requests", "2"),
                 CLIENT_TIMEOUT_SECONDS);
@@ -187,8 +196,17 @@ public class TestQuicSslAttributes extends Http3TestBase {
         Assert.assertEquals("Expected two servlet dispatches on one " +
                 "connection", 2, bodies);
         Assert.assertNotNull(first);
-        Assert.assertNotEquals("Cipher suite must be resolved, not null",
-                "null", last.get("cipher_suite"));
+        if (endpointIsQuiche()) {
+            // quiche exposes neither value; the attributes must stay absent
+            // on every stream and match across the connection.
+            Assert.assertEquals("quiche has no cipher suite: " + last,
+                    "null", last.get("cipher_suite"));
+            Assert.assertEquals("quiche has no session id: " + last,
+                    "null", last.get("ssl_session_id"));
+        } else {
+            Assert.assertNotEquals("Cipher suite must be resolved, not null",
+                    "null", last.get("cipher_suite"));
+        }
         Assert.assertEquals("Cipher suite must match across the connection's " +
                         "streams",
                 first.get("cipher_suite"), last.get("cipher_suite"));
@@ -198,5 +216,9 @@ public class TestQuicSslAttributes extends Http3TestBase {
         Assert.assertEquals("Negotiated protocol must match across the " +
                         "connection's streams",
                 first.get("negotiated"), last.get("negotiated"));
+        Assert.assertEquals("Peer chain must resolve to an empty array",
+                "0", first.get("cert_chain_len"));
+        Assert.assertEquals("Peer chain must resolve to an empty array",
+                "0", last.get("cert_chain_len"));
     }
 }

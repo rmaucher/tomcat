@@ -47,12 +47,15 @@ import org.apache.tomcat.util.net.AbstractEndpoint;
  *            {@code serverSocketAccept()} and {@code setSocketOptions(U)}/
  *            {@code destroySocket(U)} as throwing/no-op stubs.
  *            {@code doCloseServerSocket()} must never close the multiplexed
- *            listener socket: every transport leaves it a no-op (OpenSSL and
- *            quiche also set {@code paused} there for defense-in-depth).
- *            The graceful-shutdown new-work refusal comes from
- *            {@code AbstractEndpoint.closeServerSocketGraceful()} calling
- *            {@code getHandler().pause()}, so new work is refused while
- *            existing connections drain.
+ *            listener socket: every transport leaves that socket open. The
+ *            graceful-shutdown new-work refusal is implemented by each
+ *            transport setting the endpoint's {@code paused} flag in
+ *            {@code doCloseServerSocket()} (the base
+ *            {@code getHandler().pause()} notification is aimed at
+ *            HTTP/2-style protocol handlers and is not the QUIC gate);
+ *            {@code Http3Processor.service()} and the endpoint demux paths
+ *            then refuse new connections and streams while existing
+ *            connections drain.
  */
 public abstract class QuicEndpoint<U> extends AbstractEndpoint<QuicStream, U> {
 

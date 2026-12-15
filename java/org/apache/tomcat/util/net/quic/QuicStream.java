@@ -151,11 +151,12 @@ public interface QuicStream {
      * absolute {@code get()} and {@code remaining()}. Consuming bytes is done
      * by the transport's write path, not by the caller. The buffer is the
      * transport's live object: its position/limit may change between calls and
-     * callers must not cache the reference across a write. The buffer
-     * reference is published to the worker that dispatches the stream; the
-     * transport guarantees the visibility (ngtcp2 and quiche use a volatile
-     * field, OpenSSL relies on the poll-thread confinement and executor
-     * happens-before).
+     * callers must not cache the reference across a write. The transport must
+     * guarantee visibility for every thread that consumes the reference:
+     * ngtcp2 and quiche use a volatile field; the OpenSSL transport publishes
+     * it on the poll thread, consumes it there, and any stop-thread access is
+     * serialized by the poll-thread join (there is no executor-worker
+     * publication path for it).
      *
      * @return The pending write data in read mode, or {@code null} when no
      *         data is pending

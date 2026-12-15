@@ -117,14 +117,18 @@ else
     echo "libssl.so not found in $openssl_lib (OPENSSL_LIB_DIR); OpenSSL QUIC tests will skip" >&2
   fi
 fi
-rm -f output/build/logs/TEST-org.apache.coyote.http3.*.txt
-ant test -Dtest.name="org/apache/coyote/http3/Test*.java" -Dtest.coverage=false "${ant_args[@]}" > /tmp/opencode/h3-test-run.log 2>&1
+rm -f output/build/logs/TEST-org.apache.coyote.http3.*.txt \
+      output/build/logs/TEST-org.apache.tomcat.util.net.quic.*.txt
+ant test -Dtest.name="org/apache/coyote/http3/Test*.java,org/apache/tomcat/util/net/quic/**/Test*.java" -Dtest.coverage=false "${ant_args[@]}" > /tmp/opencode/h3-test-run.log 2>&1
 rc=$?
 echo "=== exit=$rc ==="
-for f in output/build/logs/TEST-org.apache.coyote.http3.*.NIO.txt; do
+for f in output/build/logs/TEST-org.apache.coyote.http3.*.NIO.txt \
+         output/build/logs/TEST-org.apache.tomcat.util.net.quic.*.NIO.txt; do
   [ -e "$f" ] || continue
   head -2 "$f" | tr '\n' ' '
   echo
 done
-grep -h "Tests run" output/build/logs/TEST-org.apache.coyote.http3.*.NIO.txt 2>/dev/null | awk -F'[:,]' '{r+=$2; f+=$4; e+=$6; s+=$8} END {printf "TOTAL run=%d failures=%d errors=%d skipped=%d\n", r, f, e, s}'
+grep -h "Tests run" output/build/logs/TEST-org.apache.coyote.http3.*.NIO.txt \
+        output/build/logs/TEST-org.apache.tomcat.util.net.quic.*.NIO.txt \
+        2>/dev/null | awk -F'[:,]' '{r+=$2; f+=$4; e+=$6; s+=$8} END {printf "TOTAL run=%d failures=%d errors=%d skipped=%d\n", r, f, e, s}'
 exit $rc

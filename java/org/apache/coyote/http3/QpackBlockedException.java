@@ -57,6 +57,13 @@ public class QpackBlockedException extends QpackException {
     private final long requiredInsertCount;
 
 
+    /**
+     * Creates the exception for a field section blocked on the given number
+     * of dynamic table inserts.
+     *
+     * @param requiredInsertCount the number of dynamic table inserts required
+     *                            before the field section can be decoded
+     */
     public QpackBlockedException(long requiredInsertCount) {
         super(sm.getString("qpack.blocked",
                 Long.valueOf(requiredInsertCount)));

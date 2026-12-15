@@ -39,13 +39,18 @@ import org.apache.tomcat.util.res.StringManager;
  * use the semantic operations exposed here so that a new operating-system
  * implementation can be added without changing the HTTP/3 protocol code.
  * <p>
- * The OpenSSL QUIC endpoint is currently implemented only for Linux LP64. The
- * selector returns a {@link QuicPlatformUnavailable} implementation for every
- * other OS or ABI; the endpoint then reports why it is unavailable instead of
- * binding with a mismatched native ABI. An explicit operator override that is
- * not recognized (or an override class that cannot be loaded) also selects an
- * unavailable implementation: the selector fails closed instead of silently
- * falling back to automatic selection.
+ * The OpenSSL QUIC endpoint is currently implemented only for Linux LP64 on
+ * the architectures whose UAPI flag values match the asm-generic definitions
+ * (amd64, aarch64, riscv64, ppc64le, ppc64; see the allowlist and its rationale
+ * in {@link QuicLinuxPlatformSupport}). The selector returns a
+ * {@link QuicPlatformUnavailable} implementation for every other OS,
+ * architecture or ABI (including architectures that happen to share those
+ * asm-generic values, such as s390x, which are excluded conservatively until
+ * tested); the endpoint then reports why it is unavailable instead of binding
+ * with a mismatched native ABI. An explicit operator override that is not recognized (or an override
+ * class that cannot be loaded) also selects an unavailable implementation:
+ * the selector fails closed instead of silently falling back to automatic
+ * selection.
  * <p>
  * This class is package-private and is not a supported public API. The
  * production instance is selected once and cached in {@link #get()}; the
@@ -61,7 +66,9 @@ abstract class QuicPlatformSupport {
      * Optional platform-selection properties, in priority order:
      *
      * org.apache.tomcat.util.net.quic.openssl.platform
-     *      "linux" forces the Linux implementation; "none" disables QUIC;
+     *      "linux" requires the Linux implementation; on a host where the Linux
+     *      platform support is unavailable the selection fails closed (QUIC
+     *      unavailable) instead of forcing it; "none" disables QUIC;
      *      "macos"/"bsd"/"windows" force the named unavailable placeholder;
      *      "auto" or blank falls through to the class property/automatic
      *      selection. Any other value fails closed (QUIC unavailable).
@@ -107,7 +114,10 @@ abstract class QuicPlatformSupport {
 
     private static QuicPlatformSupport selectExplicit(String value) {
         if ("none".equalsIgnoreCase(value)) {
-            return new QuicPlatformUnavailable(System.getProperty("os.name", ""),
+            // Label the instance with the operator's disable request rather
+            // than the host OS/arch: the cause is a deliberate disable, not an
+            // unsupported platform.
+            return new QuicPlatformUnavailable("disabled",
                     System.getProperty("os.arch", ""),
                     sm.getString("quicPlatform.disabled"));
         }
@@ -133,8 +143,8 @@ abstract class QuicPlatformSupport {
             String osName = System.getProperty("os.name", "");
             return new QuicPlatformUnavailable(osName,
                     System.getProperty("os.arch", ""),
-                    sm.getString("quicPlatform.overrideUnsupportedOs",
-                            value, osName));
+                    sm.getString("quicPlatform.overrideNotImplemented",
+                            value));
         }
         // An invalid explicit override is a configuration error. Falling back
         // to automatic selection could silently enable QUIC when the operator
@@ -368,8 +378,15 @@ abstract class QuicPlatformSupport {
 
     /**
      * Decodes the raw port returned by {@code BIO_ADDR_rawport()}.
+     * <p>
+     * Implementations receive the value exactly as
+     * {@code QuicBindings.BIO_ADDR_rawport()} delivers it: the low 16 bits of
+     * the C {@code unsigned short} result, masked into {@code 0..65535}
+     * (network byte order in memory on little-endian hosts, host order on
+     * big-endian hosts). The input is never sign-extended; implementations
+     * must treat it as an unsigned 16-bit value.
      *
-     * @param rawPort The raw port value
+     * @param rawPort The raw port value, in {@code 0..65535}
      * @return The host-order port
      */
     abstract int decodePeerPort(int rawPort);

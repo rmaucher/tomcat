@@ -1134,7 +1134,7 @@ public class QuicBindings {
      */
     public static final int SSL_CTRL_SET_VERIFY_CERT_STORE = 106;
 
-    /** {@code X509_FILETYPE_PEM} from OpenSSL's {@code x509_vfy.h}. */
+    /** {@code X509_FILETYPE_PEM} from OpenSSL's {@code x509.h}. */
     public static final int X509_FILETYPE_PEM = 1;
 
     /** {@code X509_L_FILE_LOAD} from OpenSSL's {@code x509_vfy.h}. */
@@ -1432,6 +1432,10 @@ public class QuicBindings {
 
     /**
      * {@code int OPENSSL_sk_push(OPENSSL_STACK *sk, const void *ptr)}
+     * <p>
+     * Verified against OpenSSL's {@code crypto/stack/stack.c}:
+     * {@code OPENSSL_sk_insert()} returns {@code st->num} (the post-push
+     * element count) on success and {@code 0} on failure.
      *
      * @param stack The stack
      * @param value The value to push
@@ -1711,14 +1715,15 @@ public class QuicBindings {
      * {@code size_t SSL_get_quic_ready_channels(SSL *listener, SSL **channels,
      *                                           size_t max_channels)}
      * <p>
-     * This is forward-compatibility scaffolding for an API that no released
-     * OpenSSL version (3.5.x, 3.6.x, 4.0.x, 4.1.x or master at the time of
-     * writing) provides; no OpenSSL header declares this symbol. It is bound
-     * through {@link #createOptionalHandle(String, FunctionDescriptor)}
-     * without being included in {@link #QUIC_AVAILABLE}'s required-symbol set,
-     * so every real environment takes the previous all-items poll path and
-     * the ready-channel path in the endpoint is dead code until OpenSSL ships
-     * the API.
+     * This is forward-compatibility scaffolding for an optional listener
+     * extension: upstream OpenSSL does not ship this symbol, but the project
+     * ships {@code openssl-quic-poll-ready-channels.patch}, which adds it as
+     * an OpenSSL 4.0 API (documented in {@code SSL_get_quic_ready_channels.pod}
+     * and {@code SSL_poll.pod}). It is bound through
+     * {@link #createOptionalHandle(String, FunctionDescriptor)} without being
+     * included in {@link #QUIC_AVAILABLE}'s required-symbol set, so a stock
+     * OpenSSL takes the previous all-items poll path while a patched library
+     * enables the endpoint's ready-channel path.
      */
     public static final MethodHandle SSL_get_quic_ready_channels$handle =
             createOptionalHandle("SSL_get_quic_ready_channels",

@@ -105,9 +105,12 @@ public class QuicStreamWrapper implements QuicStream {
     /**
      * Absolute monotonic time (System.nanoTime()) after which the deferred
      * stream SSL free must not be postponed for unacknowledged send bytes.
-     * Zero until the stream is first queued for a deferred drain. Atomic so
-     * concurrent first enqueues cannot extend the deadline: the first CAS
-     * wins and later enqueues leave the original bound in place.
+     * Zero until the deferred drain first claims the stream (see
+     * QuicNativeMailbox.drainPendingStreamDrains): queueing a stream for a
+     * deferred drain does NOT arm it, so a handler's own execution time is
+     * never counted against the bound. Atomic so repeated claims/re-queues
+     * cannot extend the deadline: the first CAS wins and later ones leave the
+     * original bound in place.
      */
     private final AtomicLong streamDrainDeadlineNanos = new AtomicLong();
 
@@ -119,10 +122,11 @@ public class QuicStreamWrapper implements QuicStream {
     /**
      * Stream ownership claim: set for the duration of a dispatch, a teardown
      * free, or a native-release attempt; inline native frees and dispatches
-     * claim it atomically to serialize against each other. Two paths
-     * deliberately do not: the Cleaner's {@link DeferredStreamFree} and the
-     * closed-mailbox inline free in {@code QuicNativeMailbox.queueStreamDrain}
-     * (see their javadocs).
+     * claim it atomically to serialize against each other. The Cleaner's
+     * {@link DeferredStreamFree} deliberately does not claim it (see its
+     * javadoc). The closed-mailbox inline free in
+     * {@code QuicNativeMailbox.queueStreamDrain} DOES claim it atomically,
+     * through {@link #freeSslIfIdle()} (see that method's javadoc).
      */
     private final AtomicBoolean processing = new AtomicBoolean(false);
 
@@ -133,6 +137,25 @@ public class QuicStreamWrapper implements QuicStream {
      * path that clears it) drains and re-submits them. Re-submitting into the
      * mailbox drain from the retry task itself would make that drain loop
      * never terminate and starve the poll thread.
+     * <p>
+     * Not every claim release goes through a dispatcher: {@link #freeSslIfIdle()}
+     * (and the mailbox's deferred drain) clear the claim without draining this
+     * queue. For those paths the safety argument is not "no waiter can be
+     * parked" - the deferred drain runs on a live poll thread, where a waiter
+     * can be parked - but that a released claim is always observable by the
+     * waiter: every stream the deferred drain can claim was deregistered before
+     * it was queued (all QuicOpenSSLEndpoint.queueStreamDrain call sites
+     * deregister first), and a waiter that loses the CAS re-checks
+     * isFreed()/isDeregistered()/wrapper.isClosed() before deciding to stay
+     * parked, so it releases its active-handler reference instead of waiting
+     * for a wake that never comes. For the freeSslIfIdle() shutdown and
+     * never-dispatched paths the poll thread is gone or was never involved, so
+     * no waiter can be re-run at all. A caller on a running endpoint that
+     * releases a claim on a stream that is still live and tracked MUST drain
+     * and wake the waiters itself (as
+     * {@code QuicConnectionWrapper.closeAllStreams()} and the endpoint's
+     * claim-release paths do); otherwise each parked waiter holds a connection
+     * active-handler reference that is never released.
      */
     private final ConcurrentLinkedQueue<Runnable> claimWaiters =
             new ConcurrentLinkedQueue<>();
@@ -172,15 +195,31 @@ public class QuicStreamWrapper implements QuicStream {
 
 
     /**
-     * Atomically sets the processing flag if currently not processing.
+     * Atomically compares and sets the processing flag: updates it from
+     * {@code expect} to {@code update} when the current value is
+     * {@code expect}. Callers conventionally claim the flag with
+     * {@code (false, true)}; a {@code (true, false)} release must be paired
+     * with a claim-waiter wake (see {@link #claimWaiters}), because neither
+     * this method nor {@link #clearProcessing()} wakes parked waiters.
      *
      * @param expect The value expected for the flag
      * @param update The new value for the flag
      *
-     * @return {@code true} if successfully set to processing
+     * @return {@code true} if the flag was successfully updated
      */
     public boolean compareAndSetProcessing(boolean expect, boolean update) {
         return processing.compareAndSet(expect, update);
+    }
+
+
+    /**
+     * Whether a handler (or a teardown/drain path) currently owns the
+     * stream's processing claim.
+     *
+     * @return {@code true} if the processing flag is set
+     */
+    public boolean isProcessing() {
+        return processing.get();
     }
 
 
@@ -321,8 +360,8 @@ public class QuicStreamWrapper implements QuicStream {
     /**
      * Returns the absolute deadline after which a deferred stream-SSL free
      * must no longer wait for the peer to acknowledge the stream's send
-     * buffer, or {@code 0} while the stream has not been queued for a
-     * deferred drain.
+     * buffer, or {@code 0} while the deferred drain has not yet claimed this
+     * stream.
      *
      * @return The drain deadline in {@link System#nanoTime()} terms
      */
@@ -332,11 +371,12 @@ public class QuicStreamWrapper implements QuicStream {
 
 
     /**
-     * Sets the deferred-drain deadline if none has been set yet. Called when
-     * the stream is first queued for a deferred drain, so the bound starts at
-     * first enqueue and cannot be extended by later re-queues. The atomic
-     * compare-and-set makes concurrent first enqueues keep the earliest
-     * deadline rather than overwriting it.
+     * Sets the deferred-drain deadline if none has been set yet. Called by the
+     * deferred drain when it first claims the stream (which may be long after
+     * the enqueue, and always after the owning handler has released the
+     * claim), so the bound starts at claim release and cannot be extended by
+     * later re-queues. The atomic compare-and-set makes concurrent/repeated
+     * claims keep the earliest deadline rather than overwriting it.
      *
      * @param deadline The absolute {@link System#nanoTime()} deadline
      */
@@ -427,7 +467,9 @@ public class QuicStreamWrapper implements QuicStream {
      * buffer holds no unconsumed bytes.
      *
      * @param capacity The requested capacity; ignored when not smaller than
-     *                 the current capacity or when data is buffered
+     *                 the current capacity. Throws {@link IllegalStateException}
+     *                 when the buffer holds unconsumed bytes (see the method
+     *                 summary).
      */
     public void shrinkReadBuffer(int capacity) {
         ByteBuffer current = readBuffer;
@@ -692,6 +734,14 @@ public class QuicStreamWrapper implements QuicStream {
      * released, so a teardown loop may choose to skip freeing the owning
      * connection (per {@code SSL_new_stream(3)} the connection must not be
      * freed while a stream SSL may still be alive).
+     * <p>
+     * This method clears the claim without draining {@link #claimWaiters}.
+     * It is only valid where no claim-retry waiter can be parked: a shutdown
+     * after the poll thread has stopped, a never-dispatched wrapper, or the
+     * mailbox-closed fallback. A caller on a running endpoint must drain and
+     * wake the waiters itself first; otherwise a parked waiter's
+     * active-handler reference is never released and the owning connection is
+     * retained.
      *
      * @return {@code true} if this call acquired the processing claim and the
      *         stream is freed on return (by this call or by an earlier free

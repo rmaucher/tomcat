@@ -30,6 +30,7 @@ import java.security.KeyStore;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -95,6 +96,10 @@ public class TestQuicClientAuth extends Http3TestBase {
             CERT_DIR + "quic-client-crldp-cert.pem";
     private static final String CLIENT_CRLDP_KEY =
             CERT_DIR + "quic-client-crldp-key.pem";
+    private static final String CLIENT_LARGE_CERT =
+            CERT_DIR + "quic-client-large-cert.pem";
+    private static final String CLIENT_LARGE_KEY =
+            CERT_DIR + "quic-client-large-key.pem";
     private static final String TRUST_STORE_PASSWORD = "changeit";
     private static final String CA_DIR = CERT_DIR + "quic-ca-dir";
     private static final String CRL_DIR = CERT_DIR + "quic-crl-dir";
@@ -151,6 +156,62 @@ public class TestQuicClientAuth extends Http3TestBase {
         ClientOutput output = clientRequest("/clientcert", null, CLIENT_CERT,
                 CLIENT_KEY, 0);
         assertClientCert(output, "CN=quic-client");
+    }
+
+
+    @Test
+    public void testClientCertChainResolvedOncePerConnection() throws Exception {
+        // Two requests on one connection: the peer certificate chain is
+        // resolved (native read on the poll thread, JCA parse on the worker
+        // thread) once and cached on the connection, so every dispatch exposes
+        // the same certificate without re-running the native read/parse.
+        startHttp3Server(clientAuthHost(null, "OPTIONAL", CLIENT_CA, null));
+        ClientOutput output = clientRequest("/clientcert", null, CLIENT_CERT,
+                CLIENT_KEY, 0, "--requests", "2");
+        int bodies = 0;
+        String first = null;
+        String last = null;
+        for (String line : output.getLines()) {
+            if (!line.startsWith("BODY=")) {
+                continue;
+            }
+            String body = new String(Base64.getDecoder().decode(
+                    line.substring("BODY=".length())), StandardCharsets.UTF_8);
+            bodies++;
+            if (first == null) {
+                first = body;
+            }
+            last = body;
+        }
+        Assert.assertEquals(
+                "Expected two servlet dispatches on one connection: " +
+                        output.getLines(),
+                2, bodies);
+        Assert.assertEquals("CN=quic-client", first);
+        Assert.assertEquals("CN=quic-client", last);
+    }
+
+
+    @Test
+    public void testOptionalLargeClientCert() throws Exception {
+        // A client certificate larger than 64 KiB. The OpenSSL/ngtcp2
+        // transports accept it (their TLS certificate-message limits are
+        // larger), while quiche 0.30.1 refuses QUIC CRYPTO stream data at
+        // offsets >= 64 KiB (MAX_CRYPTO_STREAM_OFFSET) with FINAL_SIZE, so the
+        // handshake cannot carry it. The certificate carries a 70,000-byte
+        // custom extension and is signed by the test CA so OPTIONAL
+        // verification would otherwise accept it.
+        startHttp3Server(clientAuthHost(null, "OPTIONAL", CLIENT_CA, null));
+        ClientOutput output = clientRequest("/clientcert", null,
+                CLIENT_LARGE_CERT, CLIENT_LARGE_KEY, 0,
+                "--crypto-buffer-size", "131072");
+        if (endpointIsQuiche()) {
+            // Documented quiche limitation: the handshake fails before the
+            // certificate reaches the application.
+            assertHandshakeFailure(output);
+        } else {
+            assertClientCert(output, "CN=quic-large");
+        }
     }
 
 
@@ -731,7 +792,8 @@ public class TestQuicClientAuth extends Http3TestBase {
      * on the absence of an HTTP response instead.
      */
     private ClientOutput clientRequest(String path, String sni, String cert,
-            String key, int ignoredExpectedExitCode) throws Exception {
+            String key, int ignoredExpectedExitCode,
+            String... extraClientArgs) throws Exception {
         List<String> command = clientCommand("get", "127.0.0.1",
                 Integer.toString(port), path);
         command.add("--timeout");
@@ -749,6 +811,9 @@ public class TestQuicClientAuth extends Http3TestBase {
             command.add(absolute(cert));
             command.add("--key");
             command.add(absolute(key));
+        }
+        for (String extraClientArg : extraClientArgs) {
+            command.add(extraClientArg);
         }
         Process process = new ProcessBuilder(command).start();
         List<String> lines = new ArrayList<>();

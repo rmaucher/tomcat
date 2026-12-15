@@ -1126,9 +1126,23 @@ public abstract class Http3TestBase extends TomcatBaseTest {
 
 
     protected static int findFreeUdpPort() throws IOException {
-        try (DatagramSocket socket = new DatagramSocket(0)) {
-            return socket.getLocalPort();
+        // The probe closes its socket before the endpoint binds, so another
+        // socket can claim the port in between (a TOCTOU race that
+        // occasionally fails a test with "Address already in use"). Probe,
+        // close, then immediately re-bind to verify the port is still free,
+        // retrying a few times before giving up.
+        for (int attempt = 0; attempt < 20; attempt++) {
+            int candidate;
+            try (DatagramSocket socket = new DatagramSocket(0)) {
+                candidate = socket.getLocalPort();
+            }
+            try (DatagramSocket verify = new DatagramSocket(candidate)) {
+                return candidate;
+            } catch (IOException e) {
+                // Taken between the probe and the verification; try again.
+            }
         }
+        throw new IOException("Could not find a free UDP port");
     }
 
 

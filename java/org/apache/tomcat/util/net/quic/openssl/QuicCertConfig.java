@@ -74,6 +74,15 @@ import org.apache.tomcat.util.res.StringManager;
  * validated when the snapshot is built. OCSP is rejected for QUIC and is not
  * part of the snapshot; CRL-only revocation is supported. See
  * {@link QuicCertificateManager} for the supported TLS surface.
+ * <p>
+ * Private keys are loaded through
+ * {@link CertificateLoader#loadCertEntry(SSLHostConfigCertificate,
+ * java.lang.foreign.Arena)}, i.e. from PEM material or a key store. Unlike the
+ * TCP OpenSSL (Panama) engine, there is no OpenSSL {@code ENGINE} fallback:
+ * an ENGINE-loaded private key that cannot be parsed from PEM/keystore
+ * material is not supported for QUIC and is rejected at bind/reload time
+ * (fail-closed). Convert such keys to plain PEM or keystore material for the
+ * QUIC connector.
  */
 public class QuicCertConfig {
 
@@ -369,6 +378,11 @@ public class QuicCertConfig {
                 // whole build instead of being silently ignored.
                 QuicClientAuthConfig clientAuth =
                         QuicClientAuthConfig.build(hostConfig);
+                // Register ownership first: a VirtualMachineError landing in
+                // the displacement/free below would otherwise strand the
+                // snapshot's native trust material (the outer catch frees only
+                // what is in loadedClientAuth).
+                loadedClientAuth.add(clientAuth);
                 QuicClientAuthConfig displacedClientAuth =
                         clientAuthByHost.put(hostName, clientAuth);
                 if (displacedClientAuth != null &&
@@ -380,24 +394,33 @@ public class QuicCertConfig {
                     loadedClientAuth.remove(displacedClientAuth);
                     displacedClientAuth.free();
                 }
-                loadedClientAuth.add(clientAuth);
 
                 List<CertificateEntry> entries = new ArrayList<>();
                 for (SSLHostConfigCertificate certificate : hostConfig.getCertificates()) {
                     CertificateEntry entry = CertificateLoader.loadCertEntry(certificate, arena);
                     if (entry != null) {
+                        // Register ownership before the validating check: a
+                        // VirtualMachineError escaping validateCertKeyPair()
+                        // (or the logging helpers below) would otherwise strand
+                        // the entry's native X509/EVP_PKEY objects outside the
+                        // failure-path list.
+                        loaded.add(entry);
                         if (!validateCertKeyPair(entry)) {
-                            // A readable but mismatched certificate/private
-                            // key pair passes SSL_use_certificate() and
-                            // SSL_use_PrivateKey() (they do not check the
-                            // pair) but fails later during the handshake for
-                            // every client that selects this host. Reject it
-                            // as a configuration error, like the TCP OpenSSL
-                            // engine's SSL_CTX_check_private_key() does in
+                            // SSL_use_PrivateKey() rejects a mismatched pair
+                            // once the certificate is installed ("key values
+                            // mismatch", via ssl_set_pkey() ->
+                            // X509_check_private_key()), so the temporary
+                            // context check turns that into an early, named
+                            // configuration error instead of a per-handshake
+                            // failure for every client that selects this host.
+                            // Equivalent to the TCP OpenSSL engine's
+                            // SSL_CTX_check_private_key() in
                             // OpenSSLContext.applyCertEntry().
                             String certFileForLog =
-                                    certificateFileForLog(certificate);
-                            CertificateLoader.freeCertEntry(entry);
+                                    keyFileForLog(certificate);
+                            // The entry is in `loaded`, so failBuild/
+                            // freeLoadedEntries releases it exactly once; do
+                            // not free it inline here.
                             return failBuild(sm.getString(
                                     "certificateLoader.certKeyMismatch",
                                     hostConfig.getHostName(), certFileForLog),
@@ -405,7 +428,6 @@ public class QuicCertConfig {
                                     arena);
                         }
                         entries.add(entry);
-                        loaded.add(entry);
                         if (log.isInfoEnabled()) {
                             log.info(sm.getString("certificateLoader.certificateLoaded",
                                     hostConfig.getHostName(),
@@ -697,6 +719,29 @@ public class QuicCertConfig {
 
 
     /**
+     * Returns a short, log-safe description of where the private key for a
+     * certificate is loaded from. For PEM configurations with a separate key
+     * file, that is the key file the operator set; otherwise (key embedded in
+     * the certificate file, or a keystore/bundle) it is the certificate
+     * locator returned by {@link #certificateFileForLog}.
+     *
+     * @param certificate The certificate configuration to describe
+     *
+     * @return The key file locator, or the certificate locator / in-memory
+     *         marker when no separate key file is configured
+     */
+    private static String keyFileForLog(SSLHostConfigCertificate certificate) {
+        String file = certificate.getCertificateKeyFile();
+        if (file == null) {
+            return certificateFileForLog(certificate);
+        }
+        // Absolute locators may be URIs whose userinfo carries credentials
+        // (user:secret@host); never log them in the clear.
+        return redactUriUserInfo(file);
+    }
+
+
+    /**
      * Returns a short, log-safe description of where a certificate is
      * loaded from.
      *
@@ -708,6 +753,12 @@ public class QuicCertConfig {
     private static String certificateFileForLog(SSLHostConfigCertificate certificate) {
         String file = certificate.getCertificateFile();
         if (file == null) {
+            if (certificate.hasInMemoryKeystore()) {
+                // The public getCertificateKeystore() performs keystore file
+                // I/O and can throw for file-based configurations; the flag is
+                // I/O-free.
+                return sm.getString("certificateLoader.inMemoryKeyManager");
+            }
             file = certificate.getCertificateKeystoreFile();
         }
         if (file == null) {
@@ -800,12 +851,16 @@ public class QuicCertConfig {
      * Failing to create the temporary context does not fail the build (the
      * real certificate application path reports its own errors); if the pair
      * cannot be installed into the temporary context, or the installed key
-     * does not match the certificate, the entry is rejected.
+     * does not match the certificate, the entry is rejected. An exception
+     * escaping the check itself (for example a broken native binding) also
+     * rejects the entry, fail-closed, after logging the cause.
      *
      * @param entry The loaded certificate/private-key entry
      *
-     * @return {@code true} if the key matches the certificate (or the check
-     *         could not be run), {@code false} if the pair does not match
+     * @return {@code true} if the key matches the certificate (or the
+     *         temporary context could not be allocated, so the check could not
+     *         be run), {@code false} if the pair does not match or the check
+     *         failed
      */
     private static boolean validateCertKeyPair(CertificateEntry entry) {
         MemorySegment ctx = MemorySegment.NULL;
@@ -824,7 +879,13 @@ public class QuicCertConfig {
             return openssl_h.SSL_CTX_check_private_key(ctx) == 1;
         } catch (Throwable t) {
             ExceptionUtils.handleThrowable(t);
-            return true;
+            // A failure of the check itself (for example a broken generated
+            // binding) must not silently accept an unvalidated entry. Reject
+            // it fail-closed and log the cause, matching the class's
+            // fail-closed posture; a genuinely mismatched pair would otherwise
+            // only be caught per connection at SNI time.
+            log.warn(sm.getString("quicCertConfig.certKeyPairCheckFailed"), t);
+            return false;
         } finally {
             if (ctx != null && !ctx.equals(MemorySegment.NULL)) {
                 openssl_h.SSL_CTX_free(ctx);
@@ -858,6 +919,6 @@ public class QuicCertConfig {
         String trimmed = groups.trim();
         String dflt = jvmDefaultGroups.trim();
         return !trimmed.isEmpty() && !dflt.isEmpty() &&
-                trimmed.equals(dflt);
+                trimmed.equalsIgnoreCase(dflt);
     }
 }

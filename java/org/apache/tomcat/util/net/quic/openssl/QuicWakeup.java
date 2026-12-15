@@ -36,8 +36,11 @@ import org.apache.tomcat.util.res.StringManager;
  * <p>
  * {@link #kick()} may be called from any thread. {@link #await(long)},
  * {@link #consumeWake()} and {@link #close()} are called only from the poll
- * thread (close also from the stop path, unbind, or a failed bind, after the
- * poll loop has stopped).
+ * thread. {@link #close()} itself runs from unbind/re-bind (via
+ * {@code releaseBindResources()}) and bind-failure cleanup, after the poll
+ * loop has stopped or was never started for the generation; {@code stopInternal()}
+ * does not close the wake primitive (it kicks and joins the poll thread, then
+ * defers native release to unbind).
  */
 final class QuicWakeup {
 
@@ -156,9 +159,9 @@ final class QuicWakeup {
      * called only once the poll loop has stopped.
      * <p>
      * Stops kicks immediately and forwards to the delegate. The delegate is
-     * idempotent once the eventfd has been released and retries the descriptor
-     * release on later calls if {@code close(2)} failed, so a failed close is
-     * not leaked with the {@code closed} flag acting as a release marker.
+     * idempotent once the eventfd has been released. A failed
+     * {@code close(2)} is logged, not retried: the descriptor may already
+     * have been released and a retry could close a reused fd.
      */
     void close() {
         closed = true;

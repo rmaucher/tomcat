@@ -994,9 +994,11 @@ class Http3Processor extends AbstractProcessor
             // path cannot itself send the response - provided the
             // :authority already resolved a server name, since
             // validateHeadersInternal() above rejects a request whose
-            // server name is still missing (a malformed :authority never
-            // sets one, so it takes that stream-error path rather than
-            // reaching this note). Surface the note as a 400 Bad Request,
+            // server name is still missing (an :authority whose host cannot
+            // be parsed at all never sets a server name, so for http/https it
+            // takes that stream-error path rather than reaching this note;
+            // an authority with a parseable host but an invalid port still
+            // records the note). Surface the note as a 400 Bad Request,
             // mirroring HTTP/2's StreamProcessor.validateRequest().
             if (request.getNote(Request.NOTE_BAD_REQUEST) != null) {
                 requestStarted = true;
@@ -1155,7 +1157,21 @@ class Http3Processor extends AbstractProcessor
             // scan also rejects a HEADERS or DATA frame after the trailer
             // section (RFC 9114 Section 4.1); it is serialised with any
             // application body read via inputReadLock.
-            scanRequestStreamAfterResponse(socketWrapper);
+            try {
+                scanRequestStreamAfterResponse(socketWrapper);
+            } catch (IOException ioe) {
+                // The response has already been written completely. A read
+                // failure while consuming the request tail must not discard
+                // it with a RESET_STREAM (RFC 9000 Section 3.5 / RFC 9114
+                // Section 8): record the failure and conclude the response
+                // normally (FIN). dispatchEndRequest() handles the identical
+                // failure without rethrowing; this keeps the two completion
+                // paths consistent.
+                if (log.isDebugEnabled()) {
+                    log.debug(sm.getString("http3Processor.error",
+                            Long.valueOf(streamId)), ioe);
+                }
+            }
 
             // Conclude the response stream after the request-stream scans.
             concludeStream(socketWrapper);
@@ -2655,10 +2671,12 @@ class Http3Processor extends AbstractProcessor
      * declared payload is complete.
      *
      * @param socketWrapper The socket wrapper
-     * @return {@code true} if a trailer section was decoded or the stream was
-     *         found to have ended cleanly at a frame boundary; {@code false}
-     *         if the method made no progress, or if the read was aborted
-     *         because the stream was reset or the request was abandoned
+     * @return {@code true} when the scan reached a terminal condition (a
+     *         trailer section was decoded, the stream ended cleanly at a frame
+     *         boundary, or the stream was abandoned because it was reset or
+     *         the request was abandoned) and the caller must stop scanning;
+     *         {@code false} when the scan made no progress and should be
+     *         retried
      * @throws IOException If an I/O error occurs
      * @throws Http3Exception If a protocol error occurs
      * @throws QpackException If a QPACK error occurs
@@ -2783,18 +2801,12 @@ class Http3Processor extends AbstractProcessor
                         throw dataFrameExceedsContentLengthError(
                                 totalDataReceived + frameLen);
                     }
-                    if (inputBuffer.remaining() < frameLen) {
-                        // Leave the frame (including its header) for the
-                        // streaming body read path once more data arrives.
-                        // A FIN does not prove that the frame is truncated:
-                        // its outstanding payload bytes may already be in
-                        // the QUIC wrapper/native buffer, and this scan has
-                        // no destination for body bytes.
-                        inputBuffer.position(frameStart);
-                        return false;
-                    }
-                    // Leave the complete DATA frame (including its header)
-                    // for the streaming body read path.
+                    // Leave the DATA frame (including its header) for the
+                    // streaming body read path. Both the incomplete and the
+                    // complete case do this: a FIN does not prove that the
+                    // frame is truncated (its outstanding payload bytes may
+                    // already be in the QUIC wrapper/native buffer), and this
+                    // scan has no destination for body bytes.
                     inputBuffer.position(frameStart);
                     return false;
                 }
@@ -4129,7 +4141,12 @@ class Http3Processor extends AbstractProcessor
 
     @Override
     protected void disableSwallowRequest() {
-        // HTTP/3: request swallowing is not applicable
+        // No-op: the after-response scan already bounds request swallowing by
+        // the connector's maxSwallowSize (see swallowedBodyBytes and
+        // exceedsSwallowLimit) and stops it by abandoning the read side with
+        // STOP_SENDING(H3_NO_ERROR) once the budget is exceeded, so a
+        // cancelled-upload signal has nothing further to disable. QUIC stream
+        // flow control is window-based and does not require draining.
     }
 
 
@@ -4258,8 +4275,7 @@ class Http3Processor extends AbstractProcessor
             // bytes actually arrive (ensureFramePayloadCapacity), so a frame
             // header that declares a large length cannot force a large
             // allocation before any payload has arrived.
-            pendingFramePayload = ByteBuffer.allocate(
-                    (int) Math.min(frameLength, INITIAL_FRAME_PAYLOAD_SIZE));
+            pendingFramePayload = allocateFramePayload((int) frameLength);
         }
         // Unknown or reserved-family frame: the null payload discards the
         // bytes as they are read; processFrame's default branch ignores the
@@ -4831,6 +4847,12 @@ class Http3Processor extends AbstractProcessor
         } finally {
             trailerMode = false;
             priorityHeader = null;
+            // Clear the cookie accumulators on the failure path too, for
+            // symmetry with priorityHeader; the success path already nulls
+            // them. A failed field section terminates the request, so this is
+            // only hygiene (recycleLocked() nulls them before reuse).
+            cookieHeader = null;
+            trailerCookieHeader = null;
         }
     }
 
@@ -4965,9 +4987,11 @@ class Http3Processor extends AbstractProcessor
     private void decodeFieldSection(ByteBuffer payload)
             throws Http3Exception, QpackException {
         Http3ConnectionManager manager = getConnectionManager();
+        // Both sources already clamp to [0, Integer.MAX_VALUE]:
+        // Http3ConnectionManager.getMaxFieldSectionSize() and
+        // AbstractHttp3Protocol.getMaxFieldSectionSizeInt().
         int maxHeaderSize = manager != null ?
-                Constants.clampToNonNegativeInt(
-                        manager.getMaxFieldSectionSize()) :
+                (int) manager.getMaxFieldSectionSize() :
                 protocol.getMaxFieldSectionSizeInt();
         decodeFieldSection(payload, protocol.getMaxHeaderCount(), maxHeaderSize);
     }
@@ -5959,9 +5983,18 @@ class Http3Processor extends AbstractProcessor
         // DATA frames (RFC 9114 Section 4.4), not an HTTP representation, so
         // Content-Length/Transfer-Encoding must not be sent, representation
         // metadata is meaningless, and the bytes must not be content-coded.
-        // The connector does not yet keep the request stream open for tunnel
-        // DATA: the stream is concluded and the read side abandoned after the
-        // response (see the future-work note on
+        // NOTE: this branch is currently unreachable. CoyoteAdapter's
+        // postParseRequest() rejects every CONNECT with 501 before the
+        // container pipeline runs (CoyoteAdapter.java "Filter CONNECT method"),
+        // so no application can produce the 2xx that reaches this code; the
+        // connectProtocols gate in isUnsupportedExtendedConnect() only changes
+        // which component emits the 501 (both are indistinguishable to the
+        // client). The branch is deliberately kept because it is the correct
+        // RFC 9110 Section 9.3.6 shaping and will be needed when the
+        // adapter-side CONNECT exemption and tunnel DATA framing are added.
+        // The connector also does not yet keep the request stream open for
+        // tunnel DATA: the stream is concluded and the read side abandoned
+        // after the response (see the future-work note on
         // Constants.ATTR_EXTENDED_CONNECT_PROTOCOL).
         boolean successfulConnect = statusCode >= 200 && statusCode <= 299 &&
                 isConnectRequest();
@@ -7152,7 +7185,7 @@ class Http3Processor extends AbstractProcessor
                 // CoyoteAdapter to populate from the scheme default.
                 String port = value.substring(i + 1);
                 if (!port.isEmpty()) {
-                    int portNumber = Integer.parseInt(port);
+                    int portNumber = parsePort(port);
                     // RFC 3986 Section 3.2.3: a port is a decimal number in
                     // the range 0-65535. Rejecting an out-of-range value here
                     // also keeps a peer-controlled authority port out of the
@@ -7170,6 +7203,31 @@ class Http3Processor extends AbstractProcessor
             // Bad :authority header
             request.setNote(org.apache.coyote.Request.NOTE_BAD_REQUEST, Boolean.TRUE);
         }
+    }
+
+
+    /**
+     * Parses an RFC 3986 port ({@code port = *DIGIT}). {@link Integer#parseInt}
+     * would also accept a leading {@code +} (and {@code -0}), which RFC 3986
+     * does not allow; the range check stays with the caller. A digit check
+     * before the parse keeps the accepted domain exact.
+     *
+     * @param port The port text (non-empty)
+     *
+     * @return The parsed port number
+     *
+     * @throws IllegalArgumentException If the text is not all digits or does
+     *         not fit an {@code int}
+     */
+    private static int parsePort(String port) {
+        for (int i = 0; i < port.length(); i++) {
+            char c = port.charAt(i);
+            if (c < '0' || c > '9') {
+                throw new IllegalArgumentException(
+                        "Authority port is not a decimal number: " + port);
+            }
+        }
+        return Integer.parseInt(port);
     }
 
 
@@ -7194,7 +7252,7 @@ class Http3Processor extends AbstractProcessor
             if (!host.equalsIgnoreCase(request.serverName().getString()) ||
                     (!portSpecified && request.getServerPort() != -1) ||
                     (portSpecified &&
-                            Integer.parseInt(portText) != request.getServerPort())) {
+                            parsePort(portText) != request.getServerPort())) {
                 // Host value inconsistent with :authority
                 throw new Http3StreamException(
                         sm.getString("http3Processor.host.inconsistent", Long.valueOf(streamId),

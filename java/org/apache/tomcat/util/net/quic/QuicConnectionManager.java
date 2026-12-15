@@ -37,9 +37,17 @@ public interface QuicConnectionManager {
      * Called exactly once per connection (paired with
      * {@link #connectionClose(QuicConnection)}) and before any stream or data
      * for the connection is dispatched. The transports invoke it on their
-     * poll thread during connection bootstrap; implementations must only
-     * touch protocol state here (the native connection is usable, but stream
-     * dispatch has not started).
+     * poll thread during connection bootstrap, after registering this manager
+     * on the connection wrapper (the registration order is load-bearing: the
+     * teardown path reaches {@link #connectionClose(QuicConnection)} through
+     * the wrapper's manager reference) and before any stream is accepted or
+     * dispatched. Implementations may rely on that registration order.
+     * Implementations must only touch protocol state here (the native
+     * connection is usable, but stream dispatch has not started). A throwing
+     * implementation is treated as a connection-bootstrap failure: the
+     * transport aborts the connection setup and tears the connection down
+     * inline (so {@link #connectionClose(QuicConnection)} still runs), and
+     * implementations must leave their state consistent before throwing.
      *
      * @param connection The QUIC connection wrapper
      */
@@ -144,13 +152,15 @@ public interface QuicConnectionManager {
      * The endpoint uses this before mapping a terminal critical stream to the
      * generic "critical stream closed" error: RFC 9114 Section 7.1 requires a
      * truncated final frame on a cleanly terminated stream to be reported as
-     * {@code H3_FRAME_ERROR}, and RFC 9204 requires incomplete QPACK
-     * instructions on a cleanly terminated stream to use the corresponding
-     * QPACK stream error. Section 7.1 also states that streams that terminate
-     * abruptly may be reset at any point in a frame, so an abrupt reset must
-     * not be mapped to a frame/QPACK stream error; the caller must pass
-     * {@code cleanFin=false} in that case and let the critical-stream closure
-     * error apply.
+     * {@code H3_FRAME_ERROR}. For QPACK streams, RFC 9204 Section 4.2
+     * mandates {@code H3_CLOSED_CRITICAL_STREAM} for the closure itself and
+     * does not prescribe a truncation-specific error, so mapping a retained
+     * partial QPACK instruction to the corresponding QPACK stream error is a
+     * Tomcat-specific classification choice. Section 7.1 also states that
+     * streams that terminate abruptly may be reset at any point in a frame,
+     * so an abrupt reset must not be mapped to a frame/QPACK stream error;
+     * the caller must pass {@code cleanFin=false} in that case and let the
+     * critical-stream closure error apply.
      *
      * @param connection The QUIC connection
      * @param streamId   The client unidirectional stream identifier
@@ -364,9 +374,10 @@ public interface QuicConnectionManager {
      * stream carried).
      *
      * Note that the implementation may fail the connection inline as a side
-     * effect (for HTTP/3, an abandoned-stream record that exceeds the QPACK
-     * blocked-stream allowance is a connection error), so callers must not
-     * assume this notification cannot fail the connection.
+     * effect (for HTTP/3, a pending QPACK decoder instruction backlog that has
+     * reached the per-connection cap fails the connection with
+     * H3_EXCESSIVE_LOAD), so callers must not assume this notification cannot
+     * fail the connection.
      *
      * @param connection The QUIC connection
      * @param streamId   The ID of the rejected stream
@@ -385,9 +396,10 @@ public interface QuicConnectionManager {
      * HTTP/3: a QPACK Stream Cancellation, RFC 9204 Section 2.2.2.2).
      *
      * Note that the implementation may fail the connection inline as a side
-     * effect (for HTTP/3, an abandoned-stream record that exceeds the QPACK
-     * blocked-stream allowance is a connection error), so callers must not
-     * assume this notification cannot fail the connection.
+     * effect (for HTTP/3, a pending QPACK decoder instruction backlog that has
+     * reached the per-connection cap fails the connection with
+     * H3_EXCESSIVE_LOAD), so callers must not assume this notification cannot
+     * fail the connection.
      *
      * @param connection The QUIC connection
      * @param streamId   The ID of the reset/abandoned stream

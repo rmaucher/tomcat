@@ -81,9 +81,12 @@ public class Ngtcp2StreamWrapper implements QuicStream {
      * back-pointer so the re-arm sweeps (which already hold the stream) reach
      * it directly instead of paying the endpoint's two-level
      * connection-address / stream-ID map lookup. Written once when the
-     * wrapper is created, cleared when the stream deregisters; every reader
-     * gates on the deregistered/freed flags first, so a window left open by a
-     * concurrent clear can only ever cost a redundant no-op signal.
+     * wrapper is created, cleared when the stream deregisters. Readers in the
+     * re-arm sweeps gate on the deregistered/freed flags first; the
+     * stream-close paths deliberately capture the pointer before clearing it;
+     * the remaining readers null-check and only perform idempotent signals -
+     * so a window left open by a concurrent clear can only ever cost a
+     * redundant no-op signal.
      */
     private volatile Ngtcp2SocketWrapper socketWrapper;
 
@@ -128,8 +131,15 @@ public class Ngtcp2StreamWrapper implements QuicStream {
     /**
      * Whether this stream is currently being processed by an executor
      * thread. Used to prevent concurrent R/W dispatches in the same poll
-     * iteration; no ngtcp2 teardown path claims the stream through this flag
-     * (teardown drains the claim-waiter queue instead).
+     * iteration. The stop path's {@code discardQueuedDispatches()} clears it
+     * for dispatch tasks that were discarded unrun (their {@code QueuedDispatch}
+     * claim is exclusive against the task's own claim, so no live holder is
+     * clobbered), and teardown drains the claim-waiter queue. Teardown's
+     * terminal dispatches do acquire the flag, through
+     * {@code scheduleStreamDispatch()}'s CAS; the exclusive
+     * {@code QueuedDispatch} claim keeps that acquisition safe against a live
+     * handler (the claim serialises task start against the stop path, not the
+     * per-stream flag alone).
      */
     private final AtomicBoolean processing = new AtomicBoolean(false);
 
@@ -268,8 +278,10 @@ public class Ngtcp2StreamWrapper implements QuicStream {
      * Returns the socket wrapper the endpoint publishes for this stream.
      *
      * @return the socket wrapper, or {@code null} if none was ever created
-     *         (the stream was rejected before it got a wrapper) or the stream
-     *         has deregistered
+     *         (client-initiated and server-initiated unidirectional streams
+     *         never get a socket wrapper by design) or the stream has
+     *         deregistered (the back-pointer is cleared by
+     *         {@code setDeregistered})
      */
     public Ngtcp2SocketWrapper getSocketWrapper() {
         return socketWrapper;
@@ -303,8 +315,12 @@ public class Ngtcp2StreamWrapper implements QuicStream {
      * poll thread via {@code onPollThread} hops); the read lock guards the
      * wrapper's separate socket buffer, not this pre-read buffer. The probe is
      * called from the poll-thread re-arm sweeps and from worker-thread read
-     * waits (a benign atomic read of the buffer position; a stale observation
-     * is covered by the re-check after waiter registration).
+     * waits. The position read is a racy but indivisible hint with no
+     * happens-before guarantee; correctness does not depend on it: parked
+     * waiters are covered by the poll thread's level-trigger re-arm sweeps and
+     * signalling, and cross-thread probes that gate on {@code ReadState.FINISHED}
+     * inherit visibility of all prior buffer writes through the volatile state
+     * read.
      *
      * @return {@code true} if buffered bytes are waiting for a reader
      */

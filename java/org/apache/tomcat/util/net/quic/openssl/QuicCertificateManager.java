@@ -201,9 +201,11 @@ public class QuicCertificateManager {
     /**
      * Set once the PSK-only SSL option could not be aligned with the current
      * configuration snapshot, so the (unlikely) failure does not repeat on
-     * every reload.
+     * every reload. Volatile: the SNI/PSK callbacks may run on the poll thread
+     * during normal operation and on the stop thread during the shutdown
+     * drain.
      */
-    private boolean pskOptionWarned;
+    private volatile boolean pskOptionWarned;
 
     /**
      * Set when the native context's {@code SSL_OP_ALLOW_NO_DHE_KEX} option
@@ -216,16 +218,17 @@ public class QuicCertificateManager {
     /**
      * Set once the pre-shared-key-only key-exchange limitation or its
      * forward-secrecy tradeoff was reported, so a certificate reload or
-     * context re-initialisation does not repeat it.
+     * context re-initialisation does not repeat it. Volatile for the same
+     * poll-thread/stop-thread hand-off as {@link #pskOptionWarned}.
      */
-    private boolean pskOnlyNoDheWarned;
+    private volatile boolean pskOnlyNoDheWarned;
 
     /**
      * Last time the missing-certificate warning was emitted for an SNI host,
      * so a client repeatedly requesting a configured-but-unloadable host
      * cannot flood the log at handshake rate.
      */
-    private long lastSniMissingLogMs;
+    private volatile long lastSniMissingLogMs;
     private static final long SNI_MISSING_LOG_INTERVAL_MS = 60_000;
 
     /**
@@ -235,23 +238,23 @@ public class QuicCertificateManager {
      * reported at most once per interval with a cumulative count instead of
      * once per entry per handshake.
      */
-    private long lastCertApplyFailureLogMs;
-    private long certApplyFailureCount;
+    private volatile long lastCertApplyFailureLogMs;
+    private volatile long certApplyFailureCount;
 
     /**
      * Last time the SNI-callback certificate-application rejection was logged
      * and the number of rejections seen so far (same rate limit as the
      * per-entry failure above).
      */
-    private long lastSniCertApplyFailureLogMs;
-    private long sniCertApplyFailureCount;
+    private volatile long lastSniCertApplyFailureLogMs;
+    private volatile long sniCertApplyFailureCount;
 
     /**
      * Last time an invalid SNI host name was rejected and the number seen so
      * far; client-triggered and rate-limited like the other handshake warnings.
      */
-    private long lastInvalidSniNameLogMs;
-    private long invalidSniNameCount;
+    private volatile long lastInvalidSniNameLogMs;
+    private volatile long invalidSniNameCount;
 
     private static final long CERT_APPLY_FAILURE_LOG_INTERVAL_MS = 60_000;
 
@@ -355,6 +358,9 @@ public class QuicCertificateManager {
      */
     public synchronized void initialize(QuicCertConfig initialConfig)
             throws Exception {
+        if (initialConfig == null) {
+            throw new IllegalArgumentException("initialConfig must not be null");
+        }
         if (sslCtx != null && !sslCtx.equals(MemorySegment.NULL)) {
             // Re-initializing would overwrite (and leak) the live SSL_CTX and
             // its callback arenas while the listener/connections still use the
@@ -395,6 +401,23 @@ public class QuicCertificateManager {
      */
     public synchronized MemorySegment getSslCtx() {
         return sslCtx;
+    }
+
+
+    /**
+     * Reports whether the given snapshot is the manager's current (live)
+     * certificate configuration. Used by reload callers to distinguish "the
+     * manager took ownership and installed the snapshot" from "the caller
+     * still owns it" when an asynchronous VM error races the ownership-flag
+     * publication in {@link #swapConfig(QuicCertConfig, String, AtomicBoolean)}:
+     * a caller that sees the snapshot installed must not free it even when the
+     * ownership flag reads {@code false}.
+     *
+     * @param config the snapshot to test (may be {@code null})
+     * @return {@code true} if {@code config} is the installed configuration
+     */
+    public boolean isInstalledConfig(QuicCertConfig config) {
+        return config != null && certConfig == config;
     }
 
 
@@ -667,11 +690,16 @@ public class QuicCertificateManager {
     /**
      * Swaps in the new certificate configuration and frees the native objects
      * of the previous one, recording whether ownership of {@code newConfig}
-     * was transferred to the manager. The ownership flag is set atomically
-     * with the {@code certConfig} assignment, before any cleanup that can
+     * was transferred to the manager. The ownership flag is set immediately
+     * after the {@code certConfig} assignment and before any cleanup that can
      * throw, so a failing caller can distinguish "still owns the snapshot and
      * must discard it" from "the snapshot is installed and must not be
-     * double-freed".
+     * double-freed". The two statements are not atomic against asynchronous VM
+     * errors: an {@code OutOfMemoryError}/{@code StackOverflowError} landing
+     * between them leaves the flag {@code false} while the snapshot is already
+     * live. Callers must therefore treat a {@code false} flag conservatively
+     * and check {@link #isInstalledConfig(QuicCertConfig)} (or leak, never
+     * double-free) before releasing a failed snapshot.
      *
      * @param newConfig           The configuration to install
      * @param reason              A short description of what triggered the
@@ -689,6 +717,9 @@ public class QuicCertificateManager {
      */
     public synchronized void swapConfig(QuicCertConfig newConfig, String reason,
             AtomicBoolean ownershipTransferred) {
+        if (newConfig == null) {
+            throw new IllegalArgumentException("newConfig must not be null");
+        }
         if (sslCtx == null || sslCtx.equals(MemorySegment.NULL)) {
             // A swap after release() would replace certConfig with a snapshot
             // that nothing will ever free (the context and arena owner is
@@ -1759,6 +1790,11 @@ public class QuicCertificateManager {
             MemorySegment buffer = outPointer.get(ValueLayout.ADDRESS, 0);
             if (length <= 0) {
                 if (!buffer.equals(MemorySegment.NULL)) {
+                    // CRYPTO_free(ptr, NULL, 0) is equivalent to
+                    // OPENSSL_free(ptr) (which passes __FILE__/__LINE__):
+                    // the file/line arguments are memory-debug metadata only.
+                    // NULL is safe with the OpenSSL 4.0 default allocator,
+                    // which is the supported target for this endpoint.
                     openssl_h.CRYPTO_free(buffer, MemorySegment.NULL, 0);
                 }
                 return false;
@@ -1789,8 +1825,11 @@ public class QuicCertificateManager {
 
     private static java.security.cert.X509Certificate[] certificates(
             byte[][] encodedChain) throws java.security.cert.CertificateException {
-        // All call sites run on the poll thread, so one shared, immutable
-        // factory instance is safe and avoids per-call instantiation.
+        // The X.509 CertificateFactory generate path is stateless per call,
+        // so one shared instance is safe even when several endpoints' poll
+        // threads (and the TCP engine's own TLS code) use it concurrently;
+        // sharing it also avoids per-call instantiation (same pattern as the
+        // TCP engine's OpenSSLContext.X509_CERT_FACTORY).
         java.security.cert.CertificateFactory factory = X509_CERTIFICATE_FACTORY;
         java.security.cert.X509Certificate[] result =
                 new java.security.cert.X509Certificate[encodedChain.length];

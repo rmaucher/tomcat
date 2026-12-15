@@ -96,6 +96,14 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
      * buffer ({@code socketBufferHandler} and
      * {@code nonBlockingWriteBuffer}). This is the QUIC equivalent of the
      * write lock in HTTP/2's {@code Stream.StreamOutputBuffer}.
+     * <p>
+     * The lock is held across blocking poll-thread hops. During a shutdown,
+     * a poll-thread inline dispatch (executor == null) can call close() and
+     * block on this lock while the owning worker waits for such a hop,
+     * stalling the endpoint's poll loop for up to the hop timeout. This is
+     * bounded (shutdown-only) and the same pattern exists in the OpenSSL and
+     * ngtcp2 siblings; changing it is deferred rather than risking the
+     * write-buffer discipline.
      */
     private final ReentrantLock writeLock = new ReentrantLock();
 
@@ -535,7 +543,10 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                     int limit = socketBufferHandler.getReadBufferSize();
                     if (to.remaining() >= limit) {
                         // Direct path: read straight from the QUIC stream into
-                        // the caller's buffer, up to its full remaining space.
+                        // the caller's buffer, capped per call by
+                        // DIRECT_READ_STAGING_LIMIT (16 KiB); the caller loops
+                        // for the remainder. See the staging-limit comment at
+                        // the constant for why the staging is bounded.
                         nRead = fillReadBufferDirectCopy(to);
                     } else {
                         nRead = fillReadBuffer();
@@ -571,12 +582,21 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
      */
     private int fillReadBuffer() throws IOException {
         socketBufferHandler.configureReadBufferForWrite();
-        return fillReadBufferDirect(socketBufferHandler.getReadBuffer());
-    }
-
-
-    private int fillReadBufferDirect(ByteBuffer buffer) throws IOException {
-        return onPollThread(() -> fillReadBufferDirect0(buffer));
+        ByteBuffer handlerBuf = socketBufferHandler.getReadBuffer();
+        // The hop task must never hold the handler buffer (see
+        // fillReadBufferDirectCopy): fill a fresh staging buffer in the task
+        // and copy into the handler buffer on this thread after the hop
+        // returns, so an abandoned hop can only discard bytes into the
+        // staging buffer rather than mutating a buffer whose owner has given
+        // up without holding readLock.
+        ByteBuffer staging = ByteBuffer.allocate(
+                Math.min(handlerBuf.remaining(), DIRECT_READ_STAGING_LIMIT));
+        int nRead = onPollThread(() -> fillReadBufferDirect0(staging));
+        if (nRead > 0) {
+            staging.flip();
+            handlerBuf.put(staging);
+        }
+        return nRead;
     }
 
 
@@ -807,9 +827,10 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
             return false;
         }
         // The tail is written under the write lock, so take it here too:
-        // the mutation must not race a concurrent write, and a reset
-        // triggered from within a write (concludeStream's give-up) just
-        // re-enters the lock.
+        // the mutation must not race a concurrent write; a reset triggered
+        // from within a write merely re-enters the lock. (The quiche
+        // concludeStream() has no give-up/reset path; that behaviour belongs
+        // to the ngtcp2 transport.)
         writeLock.lock();
         try {
             Boolean done = onPollThread(() -> endpoint.resetStream(stream, errorCode));
@@ -1186,30 +1207,67 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
      * need to ride on the final data bytes.
      */
     private void concludeStream(QuicheStreamWrapper stream) throws IOException {
-        onPollThreadVoid(() -> {
+        onPollThread(() -> {
             QuicheConnectionWrapper conn = stream.getConnection();
             // Defense-in-depth: a task queued during a late endpoint stop
             // can run after the connection was freed (or after this stream's
             // connection was replaced). Never hand a freed pointer to quiche.
             if (conn == null || conn.isFreed()) {
-                return;
+                return null;
             }
+            long rc;
+            long errCode;
             try (Arena localArena = Arena.ofConfined()) {
                 // Zero-length send with fin=true. Pass a one-byte allocation
                 // so the buffer pointer is never NULL.
                 MemorySegment buf = localArena.allocate(1);
                 MemorySegment errPtr = localArena.allocate(ValueLayout.JAVA_LONG);
                 errPtr.set(ValueLayout.JAVA_LONG, 0, 0L);
-                long rc = QuicheBindings.quiche_conn_stream_send(conn.getConn(),
+                rc = QuicheBindings.quiche_conn_stream_send(conn.getConn(),
                         stream.getStreamId(), buf, 0, true, errPtr);
-                if (rc < 0 && log.isDebugEnabled()) {
+                errCode = errPtr.get(ValueLayout.JAVA_LONG, 0);
+            }
+            if (rc < 0 && !isTerminalConcludeError((int) rc)) {
+                // A negative return means the FIN was not enqueued (for
+                // example QUICHE_ERR_DONE when the connection cannot make
+                // progress). Marking the stream concluded anyway would
+                // suppress the RESET_STREAM fallback in closeStreamByHandler,
+                // so surface the failure as an IOException: this is the
+                // OpenSSL contract Http3Processor relies on (a failed
+                // conclusion resets the stream). Known-terminal errors (the
+                // stream is already final/reset/stopped) keep the previous
+                // best-effort behaviour: the FIN is irrelevant there and
+                // marking the stream concluded is semantically correct.
+                if (log.isDebugEnabled()) {
                     log.debug("concludeStream: stream_send(fin) rc=" + rc +
-                            " err=" + errPtr.get(ValueLayout.JAVA_LONG, 0) +
-                            " on stream " + stream.getStreamId());
+                            " err=" + errCode + " on stream " +
+                            stream.getStreamId());
                 }
+                throw new IOException(sm.getString(
+                        "socketWrapper.quicConcludeFailed",
+                        Long.valueOf(stream.getStreamId()),
+                        Long.valueOf(rc), Long.valueOf(errCode)));
             }
             endpoint.flushConnectionOnce(conn);
+            return null;
         });
+    }
+
+
+    /**
+     * Whether a negative {@code quiche_conn_stream_send(fin)} return code means
+     * the stream is already terminal (final size known, reset or stopped), so
+     * the FIN cannot be delivered but the stream state makes marking it
+     * concluded correct.
+     *
+     * @param rc the negative quiche return code
+     * @return {@code true} for a known-terminal code
+     */
+    private static boolean isTerminalConcludeError(int rc) {
+        return rc == QuicheBindings.QUICHE_ERR_FINAL_SIZE ||
+                rc == QuicheBindings.QUICHE_ERR_INVALID_STREAM_STATE ||
+                rc == QuicheBindings.QUICHE_ERR_STREAM_RESET ||
+                rc == QuicheBindings.QUICHE_ERR_STREAM_STOPPED;
     }
 
 
@@ -1536,9 +1594,34 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
      * Java-style peer chain), so those report "unavailable" ({@code null}),
      * matching what {@code QuicOpenSSLSocketWrapper}'s support does for its
      * unknowns. QUIC always runs over TLS 1.3 (RFC 9001 Section 4.2).
+     * <p>
+     * The peer certificate chain is resolved once per connection and cached on
+     * the connection wrapper: the poll thread only calls quiche and copies the
+     * borrowed DER (leaf only in quiche 0.30.1), the X.509 parse runs on the
+     * calling request thread, and later requests reuse the cache. An empty
+     * array means "the peer sent no certificate" (matching the OpenSSL/ngtcp2
+     * transports); {@code null} means the chain is unavailable (read/parse
+     * failure, or a certificate larger than the 65,535-byte ceiling, which is
+     * logged once per connection). The ceiling matches quiche's QUIC CRYPTO
+     * stream limit (64 KiB), so an over-limit certificate cannot complete the
+     * handshake anyway; the check is a defensive allocation bound.
      */
     private static class QuicheSSLSupport implements SSLSupport {
         private final QuicheSocketWrapper wrapper;
+
+        /**
+         * Upper bound on the peer certificate DER copied from the native
+         * connection. This matches quiche 0.30.1's QUIC CRYPTO stream limit
+         * ({@code MAX_CRYPTO_STREAM_OFFSET = 1 << 16}): quiche refuses
+         * handshake data at offsets &gt;= 64 KiB with {@code FINAL_SIZE}, so a
+         * peer certificate larger than this can never complete the handshake
+         * through this transport (BoringSSL's own
+         * {@code SSL_MAX_CERT_LIST_DEFAULT} is 100 KiB, but the crypto-stream
+         * limit binds first). The ceiling is therefore both the transport's
+         * effective limit and a defensive allocation bound; exceeding it can
+         * only come from a broken binding and is logged once per connection.
+         */
+        private static final long MAX_PEER_CERT_BYTES = 65535;
 
         private QuicheSSLSupport(QuicheSocketWrapper wrapper) {
             this.wrapper = wrapper;
@@ -1552,45 +1635,91 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
         @Override
         public java.security.cert.X509Certificate[] getPeerCertificateChain()
                 throws IOException {
-            return wrapper.onPollThread(() -> {
-                QuicheConnectionWrapper conn = wrapper.getConnection();
-                if (conn == null || conn.isClosed() || conn.isFreed()) {
-                    return null;
+            QuicheConnectionWrapper conn = wrapper.getConnection();
+            if (conn != null && conn.isPeerCertsResolved()) {
+                return conn.getCachedPeerCerts();
+            }
+            // The poll thread only validates liveness, calls quiche and copies
+            // the borrowed DER: X.509 parsing is CPU work and must not stall
+            // the poll loop. The copy is bounded by MAX_PEER_CERT_BYTES.
+            PeerCertResult result = wrapper.onPollThread(() -> {
+                QuicheConnectionWrapper c = wrapper.getConnection();
+                if (c == null || c.isClosed() || c.isFreed()) {
+                    return PeerCertResult.NONE;
                 }
                 try (Arena localArena = Arena.ofConfined()) {
                     MemorySegment out = localArena.allocate(ValueLayout.ADDRESS);
                     MemorySegment outLen = localArena.allocate(ValueLayout.JAVA_LONG);
                     out.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
                     outLen.set(ValueLayout.JAVA_LONG, 0, 0L);
-                    QuicheBindings.quiche_conn_peer_cert(conn.getConn(), out,
+                    QuicheBindings.quiche_conn_peer_cert(c.getConn(), out,
                             outLen);
                     MemorySegment der = out.get(ValueLayout.ADDRESS, 0);
                     long length = outLen.get(ValueLayout.JAVA_LONG, 0);
                     if (der.equals(MemorySegment.NULL) || length <= 0) {
-                        return null;
+                        return PeerCertResult.NONE;
                     }
-                    // A malformed/huge native length must not drive an
-                    // oversized allocation: cap it like the sibling
-                    // readAlpnProtocol()/readReason() native-output readers.
-                    if (length > 65535) {
-                        return null;
+                    if (length > MAX_PEER_CERT_BYTES) {
+                        return PeerCertResult.TOO_LARGE;
                     }
                     byte[] bytes = der.reinterpret(length, localArena, null)
                             .toArray(ValueLayout.JAVA_BYTE);
-                    // quiche 0.30.1 exposes only the peer leaf certificate,
-                    // not the full chain.
+                    return new PeerCertResult(bytes, false);
+                }
+            });
+            java.security.cert.X509Certificate[] chain;
+            if (result.tooLarge) {
+                // Once per connection: the result is cached after this call.
+                log.warn(sm.getString("quicheEndpoint.peerCertTooLarge",
+                        Long.valueOf(MAX_PEER_CERT_BYTES)));
+                chain = null;
+            } else if (result.der == null) {
+                // Match the OpenSSL/ngtcp2 transports: an empty array means
+                // "the peer sent no certificate" (the request attribute is
+                // populated with it), while null means "unavailable".
+                chain = new java.security.cert.X509Certificate[0];
+            } else {
+                try {
                     java.security.cert.CertificateFactory cf =
                             java.security.cert.CertificateFactory
                                     .getInstance("X.509");
-                    java.security.cert.X509Certificate certificate =
+                    chain = new java.security.cert.X509Certificate[] {
                             (java.security.cert.X509Certificate) cf
                                     .generateCertificate(
                                             new java.io.ByteArrayInputStream(
-                                                    bytes));
-                    return new java.security.cert.X509Certificate[] {
-                            certificate };
+                                                    result.der)) };
+                } catch (java.security.cert.CertificateException
+                        | RuntimeException e) {
+                    log.warn(sm.getString(
+                            "quicheEndpoint.peerCertParseError"), e);
+                    chain = null;
                 }
-            });
+            }
+            if (conn != null) {
+                conn.setCachedPeerCerts(chain);
+                conn.setPeerCertsResolved(true);
+            }
+            return chain;
+        }
+
+        /**
+         * Result of the poll-thread peer-certificate read: the copied DER
+         * bytes, or a marker for "no certificate" / "over the ceiling". The
+         * X.509 parse runs outside the poll thread.
+         */
+        private static final class PeerCertResult {
+            private static final PeerCertResult NONE =
+                    new PeerCertResult(null, false);
+            private static final PeerCertResult TOO_LARGE =
+                    new PeerCertResult(null, true);
+
+            private final byte[] der;
+            private final boolean tooLarge;
+
+            private PeerCertResult(byte[] der, boolean tooLarge) {
+                this.der = der;
+                this.tooLarge = tooLarge;
+            }
         }
 
         @Override

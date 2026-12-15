@@ -117,6 +117,15 @@ public class QuicPollSet {
     private int count;
 
     /**
+     * Set by {@link #close()}. Every entry point that touches the native array
+     * fails fast after this point instead of relying on the caller contract:
+     * an arena access after close would throw an unspecified
+     * {@code IllegalStateException}, or worse, use freed native memory if the
+     * arena memory were reused.
+     */
+    private volatile boolean closed;
+
+    /**
      * Set when the membership or order of the poll set changed since the last
      * {@link #consumeChanged()} call. The poll loop uses this one-shot flag to
      * force an engine tick and an {@code SSL_poll()} pass, because a slot
@@ -308,6 +317,7 @@ public class QuicPollSet {
      */
     public boolean add(QuicPollItem item) {
         confinementCheck.accept("QuicPollSet.add");
+        checkOpen();
         if (item == null || item.isDisposed()) {
             return false;
         }
@@ -406,6 +416,7 @@ public class QuicPollSet {
      */
     public QuicPollItem remove(long sslAddr) {
         confinementCheck.accept("QuicPollSet.remove");
+        checkOpen();
         QuicPollItem removed = items.remove(sslAddr);
         if (removed == null) {
             return null;
@@ -483,6 +494,7 @@ public class QuicPollSet {
      * @param item The item to poll
      */
     public void addPollItem(QuicPollItem item) {
+        checkOpen();
         if (item == null || item.isDisposed() || item.isPollActive()) {
             return;
         }
@@ -542,6 +554,7 @@ public class QuicPollSet {
      * native array no longer matches its membership slot.
      */
     public void writePollItems() {
+        checkOpen();
         for (int i = 0; i < pollCount; i++) {
             QuicPollItem item = pollItems[i];
             item.resetRevents();
@@ -555,6 +568,7 @@ public class QuicPollSet {
      * native array after {@code SSL_poll()} returns.
      */
     public void syncPollRevents() {
+        checkOpen();
         long reventsOffset = QuicPoll.getReventsOffset();
         for (int i = 0; i < pollCount; i++) {
             long revents = nativeArray.get(ValueLayout.JAVA_LONG,
@@ -594,6 +608,7 @@ public class QuicPollSet {
      * @return The native array
      */
     public MemorySegment getNativeArray() {
+        checkOpen();
         return nativeArray;
     }
 
@@ -604,6 +619,7 @@ public class QuicPollSet {
      * @return The result count segment
      */
     public MemorySegment getResultCountSegment() {
+        checkOpen();
         return resultCountSegment;
     }
 
@@ -614,6 +630,7 @@ public class QuicPollSet {
      * @return The result count
      */
     public long getResultCount() {
+        checkOpen();
         return ABI.getSizeT(resultCountSegment, 0);
     }
 
@@ -622,6 +639,7 @@ public class QuicPollSet {
      * Resets the result count before the next poll.
      */
     public void resetResultCount() {
+        checkOpen();
         ABI.setSizeT(resultCountSegment, 0, 0L);
     }
 
@@ -632,6 +650,7 @@ public class QuicPollSet {
      */
     public void clear() {
         confinementCheck.accept("QuicPollSet.clear");
+        checkOpen();
         for (int i = 0; i < pollCount; i++) {
             pollItems[i].setPollActive(false);
             // Release the references so a stopped endpoint does not retain
@@ -652,9 +671,19 @@ public class QuicPollSet {
     /**
      * Releases the native resources held by this poll set (the native array
      * and the result_count segment). Call after the last SSL_poll() and
-     * after {@link #clear()}.
+     * after {@link #clear()}. Idempotent. Every entry point that touches the
+     * native array or mutates membership fails fast after close; the
+     * read-only accessors ({@link #get(long)}, {@link #size()},
+     * {@link #itemAt(int)}, {@link #getPollCount()}, {@link #pollItemAt(int)})
+     * and {@link #beginPoll()} operate on the (already cleared) Java-side
+     * state and do not check {@code closed}.
      */
     public void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        nativeArray = null;
         try {
             arrayArena.close();
         } catch (Throwable t) {
@@ -670,6 +699,16 @@ public class QuicPollSet {
             if (log.isDebugEnabled()) {
                 log.debug(sm.getString("quicPollSet.closeArenaError", "result_count"), t);
             }
+        }
+    }
+
+
+    /**
+     * Rejects access after {@link #close()}.
+     */
+    private void checkOpen() {
+        if (closed) {
+            throw new IllegalStateException(sm.getString("quicPollSet.closed"));
         }
     }
 

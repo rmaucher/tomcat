@@ -115,8 +115,12 @@ import pylsqpack
 # The full test suite runs many classes in parallel on the same machine, so a
 # single request can be delayed well beyond the QUIC exchange time. Keep the
 # default observation window generous; tests that need to force a short-lived
-# client (for example --abandon) pass an explicit smaller --timeout.
-DEFAULT_TIMEOUT = 20.0
+# client (for example --abandon) pass an explicit smaller --timeout. The Java
+# harness's process-level timeout is 60 s (Http3TestBase.CLIENT_TIMEOUT_SECONDS),
+# so 30 s of observation still leaves ample room for the client's shutdown
+# grace period. (A 20 s window was observed to time out occasionally on a
+# heavily loaded host transferring a 256 KiB response.)
+DEFAULT_TIMEOUT = 30.0
 
 # Grace period after the client considers the request streams settled, used to
 # collect a trailing CONNECTION_CLOSE/GOAWAY or final stream data that is still
@@ -1035,6 +1039,11 @@ def main():
                        help="client private key file (default: --cert)")
         p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
                        metavar="SECS", help="operation timeout in seconds")
+        p.add_argument("--crypto-buffer-size", type=int, default=None,
+                       metavar="BYTES",
+                       help="override aioquic's per-epoch handshake crypto "
+                            "buffer (default 16384); needed for client "
+                            "certificate chains larger than 16 KiB")
 
     p_get = sub.add_parser("get", help="perform HTTP/3 request(s)")
     p_get.add_argument("host")
@@ -1194,6 +1203,15 @@ def main():
                    help="in-process aioquic H3 server + client round trip")
 
     args = parser.parse_args()
+    if getattr(args, "crypto_buffer_size", None):
+        # aioquic sizes each TLS epoch's handshake buffer from this module
+        # constant at connection construction. A client certificate chain
+        # larger than the 16 KiB default overflows that fixed buffer; tests
+        # with large certificates opt into a larger buffer here. Patch before
+        # the connection is created (cmd_get/cmd_raw construct it below).
+        import aioquic.quic.connection as aioquic_connection
+        if args.crypto_buffer_size > aioquic_connection.CRYPTO_BUFFER_SIZE:
+            aioquic_connection.CRYPTO_BUFFER_SIZE = args.crypto_buffer_size
     if args.command == "get":
         return cmd_get(args)
     if args.command == "raw":

@@ -21,16 +21,21 @@ import java.io.Serial;
 
 /**
  * Signals that an encoded prefixed integer used more continuation octets
- * than this implementation accepts (RFC 9204 Section 7.4).
+ * than this implementation accepts (implementation limit derived from
+ * RFC 9204 Section 7.4).
  * <p>
- * This is an implementation limit on the encoded length, not on the decoded
- * value: an encoder may represent a perfectly valid value with redundant
- * continuation groups. The decoder aborts on the length before it knows the
- * value, so the condition must not be classified as an invalid reference or
- * an impossible count. RFC 9204 Section 7.4 makes the encoded-length limit a
- * stream error of type {@code QPACK_DECOMPRESSION_FAILED} on a request
- * stream (and a connection error on the encoder or decoder stream, which is
- * where {@code Http3ConnectionManager} maps it).
+ * RFC 9204 Section 7.4 requires an implementation limit on encoded integer
+ * values and encoded lengths; the literal MUST in that section addresses
+ * values larger than an implementation can decode. This implementation scopes
+ * hitting the encoded-length limit on a request stream as a stream error of
+ * type {@code QPACK_DECOMPRESSION_FAILED}, mirroring Section 7.4's treatment of
+ * oversized values. That scoping is an interpretation, not a literal
+ * requirement (and the alternative connection-scoped reading would also be
+ * safe). An encoder can represent a valid value with redundant continuation
+ * groups; the decoder aborts on the length before it knows the value, so the
+ * condition must not be classified as an invalid reference or an impossible
+ * count. On the encoder or decoder stream the limit is still a connection
+ * error (mapped by {@code Http3ConnectionManager}).
  */
 public class QpackIntegerEncodingLimitException extends QpackValueTooLargeException {
 
@@ -38,6 +43,11 @@ public class QpackIntegerEncodingLimitException extends QpackValueTooLargeExcept
     private static final long serialVersionUID = 1L;
 
 
+    /**
+     * Creates the exception with the given diagnostic message.
+     *
+     * @param msg the diagnostic message
+     */
     public QpackIntegerEncodingLimitException(String msg) {
         super(msg);
     }

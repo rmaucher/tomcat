@@ -170,9 +170,11 @@ public interface QuicConnection {
      * <p>
      * Must be called on the transport thread: writes to a native stream are
      * not thread-safe. The stop thread's shutdown-drain may call it after the
-     * poll loop has stopped (the OpenSSL and quiche implementations document
-     * and rely on that extension; ngtcp2's shutdown drain does not flush
-     * protocol data). The bytes to write are taken from {@code data}'s
+     * poll loop has stopped: all three backends can reach this method from
+     * the stop thread's drain (the OpenSSL/quiche wrappers document the
+     * extension directly, and the ngtcp2 stop drain reaches it through its
+     * readable sweep and protocol-data flush). The bytes to write are taken
+     * from {@code data}'s
      * current position to its limit; on return the position has advanced by
      * exactly the number of accepted bytes - the return value - which may
      * be a prefix of the buffer. A caller that retries must re-present the

@@ -32,9 +32,11 @@ import org.apache.tomcat.util.openssl.openssl_h;
  * Both helpers act on the calling thread's error queue (OpenSSL keeps it per
  * thread), so a dump taken on a thread other than the one that hit the failure
  * renders that other thread's queue, usually {@code "<empty>"}.
- * {@link #dumpErrorQueue()} also destroys the queue as a side effect; use
- * {@link #clearErrorQueue()} when the caller still needs to inspect the queue
- * (e.g. before {@code ERR_peek_error()}).
+ * {@link #dumpErrorQueue()} pops and clears the queue as a side effect, so
+ * capture or inspect any code that is still needed (for example with
+ * {@code ERR_peek_error()}) BEFORE calling it. {@link #clearErrorQueue()} is
+ * for failure paths that only want to discard a handled error; it also empties
+ * the queue and is not a way to preserve it.
  */
 final class QuicDiagnostics {
 
@@ -93,7 +95,8 @@ final class QuicDiagnostics {
         } catch (Throwable t) {
             // Ignore
         }
-        return sb.length() == 0 ? "<empty>" : sb.toString().trim();
+        String out = sb.toString().trim();
+        return out.isEmpty() ? "<empty>" : out;
     }
 
 

@@ -28,13 +28,11 @@ import org.apache.tomcat.util.res.StringManager;
  * Single owner of the work queue that crosses an endpoint's poll-thread
  * confinement boundary. QUIC connections are not thread-safe for concurrent
  * access, so every native operation runs on the poll thread; other threads
- * hand work to it through this queue:
- * <ul>
- * <li>{@code pollTasks}: generic tasks (worker native hops and claim-waiter
- * retry submissions, which are re-submitted by release paths and never by a
- * running task itself - see the per-endpoint starvation notes) drained on
- * every poll iteration and during shutdown.</li>
- * </ul>
+ * hand work to it through this queue: {@code pollTasks} holds generic tasks
+ * (worker native hops and claim-waiter retry submissions, which are
+ * re-submitted by release paths and never by a running task itself - see the
+ * per-endpoint starvation notes), drained on every poll iteration and during
+ * shutdown.
  * <p>
  * The OpenSSL endpoint extends this class with its transport-specific
  * deferred stream-drain and Cleaner stream/connection-free queues
@@ -74,6 +72,27 @@ public class QuicNativeMailbox {
      * next {@link #open()}. With the lock, a submission either completes
      * before the close (its task is then covered by the close's discard) or
      * observes {@code closed} and is rejected - nothing is ever stranded.
+     * <p>
+     * A closed mailbox is additionally rejected by a volatile fast-path check
+     * before this lock is taken (see {@link #submitPollTask(Runnable)} and
+     * {@link #addDeferredWhileOpen(Runnable)}): close()/open() hold this lock
+     * across {@link #discardPollTasks()}, so a post-stop submission that
+     * blocked here could invert the documented submitLock -&gt; native-access
+     * lock order (discard listeners re-enter the endpoint's native-access
+     * drains, which queue deferred work while holding that lock) and deadlock
+     * the endpoint stop/start. The in-lock check remains as the atomicity
+     * guarantee for submissions racing an open mailbox.
+     * <p>
+     * The fast path is a mitigation, not an atomic guarantee: a submission
+     * that reads a stale {@code closed == false} immediately before close()'s
+     * store and then blocks on submitLock can still invert the order. Safety
+     * therefore relies on the endpoint invariants that (a) the stop/unbind
+     * and start threads call close()/open() before taking their native-access
+     * lock, (b) a late worker reaches a native-access-lock-held submission
+     * only after its own submit already observed {@code closed == true}, and
+     * (c) discard listeners run on the close/open thread, where submitLock is
+     * reentrant. A new native-access-lock-held submission path must preserve
+     * that invariant.
      */
     private final Object submitLock = new Object();
 
@@ -89,11 +108,16 @@ public class QuicNativeMailbox {
 
         /**
          * Releases whatever the discarded task owns. Called at most once per
-         * discarded queue entry, on the thread performing the discard. The
-         * same task object may be queued more than once (claim-waiter
-         * retries), so an implementation that owns a reference must make this
-         * method idempotent: a discarded entry may belong to a task object
-         * whose earlier copy already ran.
+         * discarded queue entry, on the thread performing the discard, while
+         * the mailbox holds {@code submitLock} (as {@code close()}/{@code open()}
+         * do). Implementations must therefore not block on a lock that can be
+         * held by a thread which itself needs {@code submitLock}: the
+         * documented lock order is {@code submitLock} -> native-access lock,
+         * and a listener that blocks in the opposite direction would deadlock
+         * endpoint stop/start. The same task object may be queued more than
+         * once (claim-waiter retries), so an implementation that owns a
+         * reference must make this method idempotent: a discarded entry may
+         * belong to a task object whose earlier copy already ran.
          */
         void onDiscard();
     }
@@ -175,6 +199,20 @@ public class QuicNativeMailbox {
      *         {@code false} if it was dropped because the mailbox is closed
      */
     protected boolean addDeferredWhileOpen(Runnable insertion) {
+        // Fast-path rejection without taking submitLock: a closed mailbox can
+        // never accept the insertion, and taking the lock here while a
+        // concurrent close()/open() is running discard listeners (which may
+        // re-enter native-access drains that in turn queue deferred work)
+        // would invert the submitLock -> native-access lock order and could
+        // deadlock the endpoint stop/start. The fast path is a mitigation, not
+        // an atomic guarantee (a stale closed == false read immediately before
+        // close()'s store can still block on submitLock; see the submitLock
+        // field doc for the caller invariant that keeps this safe). The
+        // in-lock check below keeps the close-vs-insert atomicity for the open
+        // case.
+        if (closed) {
+            return false;
+        }
         synchronized (submitLock) {
             if (closed) {
                 return false;
@@ -199,8 +237,6 @@ public class QuicNativeMailbox {
      * this queue, so a submission racing the drain cannot be lost: either the
      * drain takes the task or the kick still wakes the wait.
      *
-     * @param task The task to run on the poll thread
-     *
      * <p>
      * The waker may run after a concurrent {@link #close()} has released the
      * native wake primitive (the closed check and the queue add are atomic,
@@ -208,18 +244,38 @@ public class QuicNativeMailbox {
      * must therefore tolerate a kick after close (the bundled wakeups
      * double-check their own closed flag under the close monitor).
      *
+     * @param task The task to run on the poll thread
+     *
      * @return {@code true} if the task was queued (even if the optional wake
      *         failed with a non-fatal error; the poll loop's next timed
      *         iteration still runs it), {@code false} if it was dropped
      *         because the mailbox is closed (endpoint stopped). A
      *         {@code VirtualMachineError} raised by the waker is rethrown
-     *         after the task has been queued.
+     *         after the task has been queued, except {@code StackOverflowError}
+     *         (which {@code ExceptionUtils.handleThrowable()} swallows; the
+     *         task is already queued and runs on the next bounded iteration).
      *
      * @throws NullPointerException if the task is {@code null}
      */
     public boolean submitPollTask(Runnable task) {
         if (task == null) {
             throw new NullPointerException("task");
+        }
+        // Fast-path rejection of a closed mailbox without taking submitLock.
+        // close()/open() hold that lock across discardPollTasks(), whose
+        // discard listeners may re-enter the endpoint's native-access drains;
+        // those drains can queue deferred work (e.g. the stalled-drain cascade
+        // deferral) while holding the native-access lock. A post-stop
+        // submission that instead blocked on submitLock here would invert the
+        // documented submitLock -> native-access lock order and could
+        // deadlock the endpoint stop/start. The fast path is a mitigation, not
+        // an atomic guarantee: a submission that reads a stale closed == false
+        // immediately before close()'s store can still block on submitLock;
+        // the submitLock field doc records the caller invariants that keep
+        // that safe. The in-lock check below still provides the
+        // submit-vs-close atomicity for the open case.
+        if (closed) {
+            return false;
         }
         // The closed check and the add are atomic against close() (see
         // submitLock): the waker callback runs outside the lock so a slow
@@ -380,7 +436,15 @@ public class QuicNativeMailbox {
      * Runs all queued poll tasks. Called at the top of every poll loop
      * iteration, BEFORE the socket read and per-connection processing, so
      * tasks that queue frames or free native objects take effect before the
-     * next send/recv pass sees them. If the task-failure handler rethrows (a
+     * next send/recv pass sees them. The ngtcp2 and quiche poll loops also run
+     * a second drain after the receive pass (to pick up tasks workers queued
+     * while reacting to delivered data, with the hop-mark consume-before-drain
+     * ordering); the two drains are intentional, not redundant: the first
+     * covers work queued before the wait, the second covers work queued by
+     * handlers during the receive pass. The OpenSSL endpoint drains once per
+     * iteration and relies on the wake kick plus the pending-task wait
+     * shortening to run mid-iteration submissions on the next iteration. If
+     * the task-failure handler rethrows (a
      * fatal binding failure), the drain aborts and the remaining tasks stay
      * queued until {@link #close()} or {@link #open()} discards them.
      *

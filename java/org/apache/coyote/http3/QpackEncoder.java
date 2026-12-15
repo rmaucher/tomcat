@@ -168,7 +168,9 @@ public class QpackEncoder {
         // Write QPACK header block prefix (RFC 9204 Section 4.5.1) before field representations.
         // Required Insert Count (iRP m=8) = 0: decoder doesn't need to wait for any
         // dynamic table entries before decoding this header block.
-        // Sign/Delta Base (iRP m=7): Sign=0, Delta Base=0 -> 0x00
+        // Sign/Delta Base: the Sign bit (0) is separate from the Delta Base
+        // integer (iRP m=7, value 0) -> 0x00. The Sign bit is not part of
+        // the iRP integer (RFC 9204 Section 4.5.1.2).
         // Base = Required Insert Count + Delta Base = 0 + 0 = 0 (RFC 9204 Section 4.5.1.2)
         if (prefixPending) {
             if (target.remaining() < 2) {

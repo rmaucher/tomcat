@@ -22,6 +22,7 @@ import java.lang.foreign.ValueLayout;
 import java.lang.ref.Cleaner;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
+import java.security.cert.X509Certificate;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -107,6 +108,21 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
     private volatile String sniHostName;
 
     /**
+     * Cached peer certificate chain for the TLS request attributes, resolved
+     * by {@code Ngtcp2SSLSupport.getPeerCertificateChain()}.
+     * {@link #peerCertsResolved} distinguishes "not resolved yet" from a
+     * cached {@code null} ("resolved as unavailable"), so the native read and
+     * the JCA parse run once per connection instead of once per request.
+     */
+    private volatile X509Certificate[] cachedPeerCerts;
+
+    /**
+     * Whether {@link #cachedPeerCerts} has been resolved. Kept separately
+     * because a cached {@code null} is authoritative.
+     */
+    private volatile boolean peerCertsResolved;
+
+    /**
      * Remote address (client).
      */
     private volatile InetSocketAddress remoteAddress;
@@ -186,12 +202,12 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
     private final AtomicBoolean connectionFreeFailed = new AtomicBoolean(false);
 
     /**
-     * Invoked with the native {@code SSL*} address of this connection after
-     * the connection is actually freed. The endpoint uses it to remove the
-     * client-auth policy captured by the shared certificate manager at SNI
-     * time. Centralizing the callback in the once-only free covers every
-     * teardown/stop/retention/Cleaner path, including those that do not run
-     * {@code Ngtcp2Endpoint.teardownConnection()}.
+     * Invoked with the native {@code SSL*} address of this connection
+     * immediately before the native connection is freed. The endpoint uses it
+     * to remove the client-auth policy captured by the shared certificate
+     * manager at SNI time. Centralizing the callback in the once-only free
+     * covers every teardown/stop/retention/Cleaner path, including those that
+     * do not run {@code Ngtcp2Endpoint.teardownConnection()}.
      */
     private final LongConsumer connectionFreedHandler;
 
@@ -223,9 +239,10 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
     private final AtomicBoolean pendingFree = new AtomicBoolean(false);
 
     /**
-     * Reused staging array for {@link #writeToStream} (poll-thread confined;
-     * grown on demand) so a QPACK decoder-instruction flush does not allocate
-     * a fresh byte[] on every call.
+     * Reused staging array for {@link #writeToStream} (confined to the single
+     * native caller - the poll thread, or the stop thread during the shutdown
+     * drain - and grown on demand) so a QPACK decoder-instruction flush does
+     * not allocate a fresh byte[] on every call.
      */
     private byte[] writeScratch;
 
@@ -354,8 +371,11 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
      * Creates a new connection wrapper.
      *
      * @param conn The ngtcp2_conn* pointer for the connection
-     * @param connectionFreedHandler invoked with the native SSL address after
-     *            the connection is freed; may be {@code null}
+     * @param connectionFreedHandler invoked with the native SSL address
+     *            immediately before the native connection is freed; the
+     *            address may be reused by a new connection once the free
+     *            returns, so callers must not dereference it later;
+     *            may be {@code null}
      */
     public Ngtcp2ConnectionWrapper(MemorySegment conn,
             LongConsumer connectionFreedHandler) {
@@ -382,6 +402,49 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
 
     MemorySegment getSsl() {
         return Ngtcp2Bindings.ngtcp2_conn_get_ssl(conn);
+    }
+
+
+    /**
+     * Returns the cached peer certificate chain (defensive clone).
+     *
+     * @return the cached chain (possibly empty), or {@code null} when the
+     *         chain was resolved as unavailable
+     */
+    X509Certificate[] getCachedPeerCerts() {
+        X509Certificate[] certs = cachedPeerCerts;
+        return certs == null ? null : certs.clone();
+    }
+
+
+    /**
+     * Caches the resolved peer certificate chain (defensive copy).
+     *
+     * @param peerCerts the chain, or {@code null} when unavailable
+     */
+    void setCachedPeerCerts(X509Certificate[] peerCerts) {
+        this.cachedPeerCerts = peerCerts == null ? null : peerCerts.clone();
+    }
+
+
+    /**
+     * Whether the peer certificate chain has been resolved (including a
+     * cached null result).
+     *
+     * @return {@code true} once a read has completed
+     */
+    boolean isPeerCertsResolved() {
+        return peerCertsResolved;
+    }
+
+
+    /**
+     * Marks the peer certificate chain resolved.
+     *
+     * @param resolved whether the cache is authoritative
+     */
+    void setPeerCertsResolved(boolean resolved) {
+        this.peerCertsResolved = resolved;
     }
 
 
@@ -570,6 +633,12 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
                 return null;
             });
         } catch (Throwable t) {
+            Throwable fatal = endpoint.recordFatalBindingFailure("failConnection", t);
+            if (fatal != null) {
+                // A broken binding must fail the generation closed rather than
+                // silently degrade the close path.
+                throw (Error) fatal;
+            }
             ExceptionUtils.handleThrowable(t);
             // The hop did not run (or did not complete in time). Mark the
             // close JVM-side and wake the loop: its teardown sweep picks up
@@ -797,6 +866,12 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
                 freed.set(false);
                 throw t;
             }
+            // Forget the SSL address before the native free: once
+            // ngtcp2_conn_free() has returned, the address may be reused by a
+            // new connection whose SNI/verify callback captures a fresh
+            // client-auth policy, and a late notify would delete that policy
+            // (the explicit endpoint teardown already forgets before freeing).
+            notifyConnectionFreed(ssl);
             try {
                 Ngtcp2Bindings.ngtcp2_conn_free(conn);
             } catch (Throwable t) {
@@ -806,8 +881,6 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
                 connectionFreeFailed.set(true);
                 freed.set(false);
                 throw t;
-            } finally {
-                notifyConnectionFreed(ssl);
             }
         }
     }
@@ -1304,7 +1377,9 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
     /**
      * Writes the remaining bytes of the given buffer to the provided stream
      * in one native {@code ngtcp2_conn_stream_send()} call. Must be called
-     * on the QUIC poll thread (ngtcp2 connections are not thread-safe).
+     * on the QUIC poll thread (ngtcp2 connections are not thread-safe); the
+     * only additional native caller is the stop thread during the shutdown
+     * drain, after the poll loop has been joined.
      * <p>
      * As required by the {@link QuicConnection#writeToStream} contract, the
      * buffer's position is advanced by exactly the number of accepted bytes.
@@ -1327,88 +1402,104 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
     public int writeToStream(QuicStream stream, ByteBuffer data) {
         int startPos = data.position();
         int length = data.remaining();
+        if (length == 0) {
+            return 0;
+        }
+        // Resolve and cast the stream before advancing the caller's buffer
+        // (quiche parity): a contract violation must not leave the position
+        // advanced, because the position-restoring try below only covers
+        // native write failures.
+        Ngtcp2StreamWrapper s = (Ngtcp2StreamWrapper) stream;
         byte[] bytes = writeScratch;
         if (bytes == null || bytes.length < length) {
             bytes = new byte[Math.max(length, 1024)];
             writeScratch = bytes;
         }
         data.get(bytes, 0, length);
-        if (length == 0) {
-            return 0;
-        }
-        Ngtcp2StreamWrapper s = (Ngtcp2StreamWrapper) stream;
-        if (isClosed() || isFreed() || s.isFreed() || s.isDeregistered()) {
-            // Terminal state: consume the buffer so the caller drops its
-            // pending state instead of retrying a dead stream/connection
-            // (mirrors the quiche/OpenSSL wrappers; callers must not rely
-            // solely on the endpoint's caller-side guard).
-            data.position(data.limit());
-            return length;
-        }
-        long capacity = Ngtcp2Bindings.ngtcp2_conn_stream_capacity(conn, s.getStreamId());
-        if (Ngtcp2Bindings.isTerminalWriteCapacity(capacity)) {
-            // Any negative ngtcp2_conn_stream_capacity - StreamStopped
-            // (peer STOP_SENDING), InvalidStreamState (stream collected)
-            // or any error a future ngtcp2 adds to the negative range -
-            // means the stream can never accept these bytes: terminal
-            // write state. The whole-negative-range rule is deliberately
-            // the same one Ngtcp2SocketWrapper.writeBytes() applies; when
-            // a ngtcp2 update adds a capacity error, revisit both sites
-            // together. Report the bytes as consumed so the caller drops
-            // its pending state instead of re-attempting the write on
-            // every poll iteration for the remaining lifetime of the
-            // connection.
-            data.position(startPos + length);
-            return length;
-        }
-        if (capacity <= 0) {
-            // Nothing accepted: leave the buffer for a retry with the
-            // same bytes (per the interface contract).
-            data.position(startPos);
-            return 0;
-        }
-        int toSend = length;
-        if (capacity < length) {
-            // Send the prefix admitted by the current stream/connection
-            // credit so the peer can acknowledge it and release more credit
-            // instead of stalling until the whole window grows.
-            toSend = (int) capacity;
-        }
-        long written = Ngtcp2Bindings.ngtcp2_conn_stream_send(conn, s.getStreamId(),
-                bytes, 0, toSend, false);
-        if (written == Ngtcp2Bindings.NGTCP2_ERR_CALLBACK_FAILURE) {
-            Ngtcp2Endpoint ep = endpoint;
-            if (ep != null) {
-                ep.recordFatalBindingFailure("stream write",
-                        new AssertionError("ngtcp2_conn_stream_send binding failure"));
+        try {
+            if (isClosed() || isFreed() || s.isFreed() || s.isDeregistered()) {
+                // Terminal state: consume the buffer so the caller drops its
+                // pending state instead of retrying a dead stream/connection
+                // (mirrors the quiche/OpenSSL wrappers; callers must not rely
+                // solely on the endpoint's caller-side guard).
+                data.position(data.limit());
+                return length;
             }
-            // Restore the contract-visible position: the bytes were copied
-            // out but none were accepted, and the interface promises the
-            // position advances only by accepted bytes (a caller may catch
-            // and retry the flush).
-            data.position(startPos);
-            throw new IllegalStateException(
-                    "Native QUIC binding failure while writing to a stream");
-        }
-        if (Ngtcp2Bindings.isTerminalStreamWriteError(written)) {
-            // Terminal send error: same drop-and-report semantics as the
-            // terminal capacity path above.
-            data.position(startPos + length);
-            return length;
-        }
-        int accepted = written > 0 ? (int) Math.min(written, toSend) : 0;
-        if (written < 0) {
-            // Unclassified negative result (neither the callback failure nor a
-            // terminal error): treated as a retryable no-progress write, but
-            // log it so a permanently failing send does not depend silently on
-            // a caller-side backlog cap (mirrors the quiche wrapper).
-            if (log.isDebugEnabled()) {
-                log.debug("ngtcp2_conn_stream_send returned unclassified code " +
-                        written + " for stream " + s.getStreamId());
+            long capacity = Ngtcp2Bindings.ngtcp2_conn_stream_capacity(conn, s.getStreamId());
+            if (Ngtcp2Bindings.isTerminalWriteCapacity(capacity)) {
+                // Any negative ngtcp2_conn_stream_capacity - StreamStopped
+                // (peer STOP_SENDING), InvalidStreamState (stream collected)
+                // or any error a future ngtcp2 adds to the negative range -
+                // means the stream can never accept these bytes: terminal
+                // write state. The whole-negative-range rule is deliberately
+                // the same one Ngtcp2SocketWrapper.writeBytes() applies; when
+                // a ngtcp2 update adds a capacity error, revisit both sites
+                // together. Report the bytes as consumed so the caller drops
+                // its pending state instead of re-attempting the write on
+                // every poll iteration for the remaining lifetime of the
+                // connection.
+                data.position(startPos + length);
+                return length;
             }
+            if (capacity <= 0) {
+                // Nothing accepted: leave the buffer for a retry with the
+                // same bytes (per the interface contract).
+                data.position(startPos);
+                return 0;
+            }
+            int toSend = length;
+            if (capacity < length) {
+                // Send the prefix admitted by the current stream/connection
+                // credit so the peer can acknowledge it and release more
+                // credit instead of stalling until the whole window grows.
+                toSend = (int) capacity;
+            }
+            long written = Ngtcp2Bindings.ngtcp2_conn_stream_send(conn, s.getStreamId(),
+                    bytes, 0, toSend, false);
+            if (written == Ngtcp2Bindings.NGTCP2_ERR_CALLBACK_FAILURE) {
+                Ngtcp2Endpoint ep = endpoint;
+                if (ep != null) {
+                    ep.recordFatalBindingFailure("stream write",
+                            new AssertionError("ngtcp2_conn_stream_send binding failure"));
+                }
+                // Restore the contract-visible position: the bytes were copied
+                // out but none were accepted, and the interface promises the
+                // position advances only by accepted bytes (a caller may catch
+                // and retry the flush).
+                data.position(startPos);
+                throw new IllegalStateException(
+                        "Native QUIC binding failure while writing to a stream");
+            }
+            if (Ngtcp2Bindings.isTerminalStreamWriteError(written)) {
+                // Terminal send error: same drop-and-report semantics as the
+                // terminal capacity path above.
+                data.position(startPos + length);
+                return length;
+            }
+            int accepted = written > 0 ? (int) Math.min(written, toSend) : 0;
+            if (written < 0) {
+                // Unclassified negative result (neither the callback failure nor a
+                // terminal error): treated as a retryable no-progress write, but
+                // log it so a permanently failing send does not depend silently on
+                // a caller-side backlog cap (mirrors the quiche wrapper).
+                if (log.isDebugEnabled()) {
+                    log.debug("ngtcp2_conn_stream_send returned unclassified code " +
+                            written + " for stream " + s.getStreamId());
+                }
+            }
+            data.position(startPos + accepted);
+            return accepted;
+        } catch (RuntimeException | Error t) {
+            // Restore the contract-visible position on any unexpected checked-
+            // or unchecked-path failure (for example an AssertionError from a
+            // binding downcall, or a virtual-machine error): the interface
+            // promises the position advances only by accepted bytes, so the
+            // queued data must survive for a higher-level retry or teardown
+            // (quiche parity; the OpenSSL wrapper advances only after the
+            // native call returns).
+            data.position(startPos);
+            throw t;
         }
-        data.position(startPos + accepted);
-        return accepted;
     }
 
 
@@ -1633,13 +1724,25 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
             }
             if (!freed.getAndSet(true)) {
                 // The CAS winner owns the native object; get_ssl() must not be
-                // called after an explicit free won the race. Keep the call
-                // inside the try so a binding failure is handled like the
-                // explicit path (freeConnOnce()) instead of leaving freed=true
-                // and silently leaking the native object.
+                // called after an explicit free won the race. Unlike
+                // freeConnOnce() (which treats a get_ssl failure as retryable
+                // and does not set the sticky flag so a later attempt can still
+                // free the connection), the Cleaner is the last-resort
+                // reclamation: a get_ssl failure here sets connectionFreeFailed,
+                // which blocks every later attempt, so the native connection is
+                // leaked. That is deliberate: the Cleaner has no caller to retry
+                // on its behalf.
                 MemorySegment ssl = MemorySegment.NULL;
                 try {
                     ssl = Ngtcp2Bindings.ngtcp2_conn_get_ssl(conn);
+                    // Forget the SSL address before the native free: after
+                    // ngtcp2_conn_free() the address may be reused by a new
+                    // connection, and a late notify would delete the new
+                    // connection's client-auth policy.
+                    if (connectionFreedHandler != null && ssl != null &&
+                            !ssl.equals(MemorySegment.NULL)) {
+                        connectionFreedHandler.accept(ssl.address());
+                    }
                     Ngtcp2Bindings.ngtcp2_conn_free(conn);
                 } catch (Throwable t) {
                     // A partial free (or a get_ssl failure) makes a retry
@@ -1647,11 +1750,13 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
                     // path: sticky failure, not freed.
                     connectionFreeFailed.set(true);
                     freed.set(false);
-                } finally {
-                    if (connectionFreedHandler != null && ssl != null &&
-                            !ssl.equals(MemorySegment.NULL)) {
-                        connectionFreedHandler.accept(ssl.address());
-                    }
+                    // The explicit path logs through its callers; the Cleaner
+                    // is the last-resort reclamation, so logging here is the
+                    // only way a failure is not an invisible permanent native
+                    // leak.
+                    log.warn("Cleaner failed to free the native ngtcp2 connection; " +
+                            "the native object is leaked", t);
+                    ExceptionUtils.handleThrowable(t);
                 }
             }
         }

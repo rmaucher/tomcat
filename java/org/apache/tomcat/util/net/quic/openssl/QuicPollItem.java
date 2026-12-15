@@ -31,7 +31,7 @@ import java.lang.foreign.ValueLayout;
  * {@code SSL_poll()} driver are the binding-level building blocks and live in
  * {@link QuicPoll}; this class holds only per-item state.
  */
-public class QuicPollItem {
+class QuicPollItem {
 
     // SSL_as_poll_descriptor is an inline function; we construct the BIO_POLL_DESCRIPTOR directly
     // rather than calling the C inline.
@@ -133,7 +133,7 @@ public class QuicPollItem {
      */
     QuicPollItem(MemorySegment ssl, long events, Object data,
             Runnable interestChangeNotifier) {
-        this.ssl = ssl;
+        this.ssl = java.util.Objects.requireNonNull(ssl, "ssl");
         this.wantEvents = events;
         this.revents = 0;
         this.appData = data;
@@ -348,7 +348,11 @@ public class QuicPollItem {
      * write error. Connection-closed ({@code SSL_POLL_EVENT_ECD}) is reported
      * separately by {@link #hasConnectionClose()} and poll failure
      * ({@code SSL_POLL_EVENT_F}) by {@link #hasPollFailure()}; the mask here
-     * intentionally mirrors OpenSSL's macro. Used only for trace formatting.
+     * intentionally mirrors OpenSSL's {@code SSL_POLL_EVENT_E} macro
+     * ({@code EL | EC | ER | EW}, verified against openssl-master
+     * {@code doc/man3/SSL_poll.pod:57}) and excludes ECD, which is reported
+     * separately through {@link #hasConnectionClose()}. Used only for trace
+     * formatting.
      *
      * @return {@code true} if an {@code SSL_POLL_EVENT_E} error event is set
      */

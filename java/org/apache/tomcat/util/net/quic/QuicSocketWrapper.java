@@ -80,9 +80,12 @@ public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
      * permit and the wake check re-validates it against the sequence
      * counter). Only one waiter per direction is supported in practice (the
      * stream's processing flag serialises handlers); a second registration
-     * overwrites the waiter slot, but the replaced waiter is still woken by
-     * any signal because the wake check is gated on the shared sequence
-     * counter, not on the slot, so it does not wait out the whole timeout.
+     * overwrites the waiter slot. The displaced waiter is not unparked by
+     * later signals (unpark targets the slot thread only), so it sleeps out
+     * the remaining deadline even though the shared sequence counter changed;
+     * it still observes the wake-up when it eventually returns. Callers must
+     * therefore not register a second waiter while one is parked; the stream
+     * processing claim prevents this in the bundled transports.
      */
     private final AtomicReference<Thread> readWaiter = new AtomicReference<>();
     private final AtomicReference<Thread> writeWaiter = new AtomicReference<>();
@@ -199,6 +202,12 @@ public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
      * stream reset with an error code when the FIN tail cannot be sent within
      * its write timeout (the ngtcp2 implementation does this), so the peer is
      * not guaranteed to see a graceful end of stream.
+     * <p>
+     * The caller must flush any staged output before concluding:
+     * {@code concludeStream()} releases only the transport's held-back FIN
+     * tail (or sends an empty FIN) and does not drain the socket write buffers
+     * first. Concluding with staged bytes still pending would send FIN before
+     * (or without) those bytes; all bundled transports share this behaviour.
      *
      * @throws IOException If an I/O error occurs
      */

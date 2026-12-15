@@ -398,7 +398,8 @@ final class Qpack {
                 // RFC 9204 Section 7.4: scope depends on the stream class,
                 // decided by the consumer - see QpackValueTooLargeException.
                 throw new QpackValueTooLargeException(
-                        sm.getString("qpack.integerOverflow"));
+                        sm.getString("qpack.integerOverflow"), value,
+                        MAX_IRP_VALUE);
             }
             value += (long) (b & 0x7F) << shift;
             shift += 7;
@@ -627,7 +628,8 @@ final class Qpack {
         if (lengthValue > Integer.MAX_VALUE) {
             // RFC 9204 Section 7.4 - see QpackValueTooLargeException.
             throw new QpackValueTooLargeException(
-                    sm.getString("qpack.integerOverflow"));
+                    sm.getString("qpack.integerOverflow"), lengthValue,
+                    Integer.MAX_VALUE);
         }
         int length = (int) lengthValue;
         if (length > maxEncodedLength) {

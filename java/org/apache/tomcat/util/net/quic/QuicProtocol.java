@@ -122,9 +122,9 @@ public interface QuicProtocol {
      * <p>
      * This method may be called on the per-connection/stream hot path (the
      * endpoint's ALPN gate runs on every poll event and every handshake), so
-     * implementations should return a shared immutable array rather than
-     * allocating a fresh one per call. Callers must not modify the returned
-     * array; it is owned by the implementor.
+     * implementations should return a shared array that callers must treat as
+     * immutable rather than allocating a fresh one per call. Callers must not
+     * modify the returned array; it is owned by the implementor.
      *
      * @return The accepted ALPN protocol identifiers, in preference order
      */

@@ -61,6 +61,16 @@ import org.apache.tomcat.util.res.StringManager;
  * overlap a late worker's retained-connection reclaim, which performs native
  * work on the same engine.
  * <p>
+ * The closed-mailbox fallback in {@link #queueStreamDrain} is the exception to
+ * the "native drains run on the poll thread or the stop thread" rule: when the
+ * mailbox is closed it may free a stream SSL inline from a worker. It takes the
+ * stream's processing claim (via {@link QuicStreamWrapper#freeSslIfIdle()}) so
+ * it cannot race another claim holder or teardown path using the stream (the
+ * once-CAS freed flag still serializes it with the Cleaner and the other free
+ * paths), and it takes the endpoint's native-access lock so the free cannot
+ * overlap a post-stop native section (the lifecycle drains or a late handler's
+ * retained-connection reclaim) driving the same OpenSSL QUIC engine.
+ * <p>
  * This class owns all three queues. {@code QuicOpenSSLEndpoint} exposes
  * one-line delegating wrappers for the drains so call sites document the
  * required ordering (streams before connections); those wrappers add no state
@@ -218,7 +228,10 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      * destroy/unbind or until the next start. The poll thread is stopped when
      * the endpoint closes the mailbox, and the drain runs under the endpoint's
      * retained-cleanup lock, so it is serialized with a late handler's
-     * retained-connection reclaim and is the permitted single native caller.
+     * retained-connection reclaim. A late worker that finishes after the close
+     * frees its stream inline under the same lock (see
+     * {@link #queueStreamDrain(QuicStreamWrapper)}), so it cannot overlap this
+     * drain either.
      */
     @Override
     public void close() {
@@ -235,7 +248,12 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
                 // reclaiming a retained connection, bind cleanup). super.close()
                 // has already released submitLock, so taking nativeAccessLock
                 // here preserves the submitLock -> nativeAccessLock order used
-                // by the discard listeners.
+                // by the discard listeners. That order cannot be inverted by a
+                // post-stop submission from inside a nativeAccessLock section
+                // (for example the stalled-drain cascade deferral queued by a
+                // reclaim drain): the mailbox's volatile closed fast path
+                // rejects submitPollTask()/addDeferredWhileOpen() without
+                // taking submitLock once the mailbox is closed.
                 synchronized (nativeAccessLock) {
                     drainDeferredQueues();
                 }
@@ -347,30 +365,35 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      * invisible to the rejected-free fallback's reclaim, and freeing it
      * inline keeps it ahead of the connection SSL per
      * {@code SSL_new_stream(3)}. The once-CAS freed flag makes this safe
-     * against any other free path. Callers of this method must own the
-     * stream's teardown and hold its active-handler reference: the
-     * mailbox-closed inline free deliberately does not take the processing
-     * claim, so a caller that does not own the teardown would reintroduce the
-     * claim-less-free use-after-free the claim discipline exists to prevent.
+     * against any other free path, and the mailbox-closed free takes the
+     * processing claim (via {@link QuicStreamWrapper#freeSslIfIdle()}) so it
+     * cannot race a worker or another teardown path using the stream; if the
+     * claim is held, the owning path queues the free again when it releases
+     * the claim. Callers must still own the stream's teardown and hold its
+     * active-handler reference to keep the connection SSL ordering intact.
      *
      * @param stream The stream whose free is deferred until its write buffer
      *               drains
      * @return {@code true} if the stream was queued for a deferred drain;
-     *         {@code false} if the mailbox is closed and the stream SSL was
-     *         freed inline instead
+     *         {@code false} if it was not queued: either the mailbox is closed
+     *         and the stream SSL was freed inline, or the mailbox is closed and
+     *         the processing claim is held, in which case the free is deferred
+     *         to the claim owner (the owning path queues the free again when it
+     *         releases the claim). In neither case is the stream queued.
      */
     boolean queueStreamDrain(QuicStreamWrapper stream) {
-        long timeoutNanos =
-                TimeUnit.MILLISECONDS.toNanos(STREAM_DRAIN_TIMEOUT_MS);
-        long deadline;
-        try {
-            deadline = Math.addExact(System.nanoTime(), timeoutNanos);
-        } catch (ArithmeticException e) {
-            deadline = Long.MAX_VALUE;
-        }
-        long drainDeadline = deadline;
         if (!addDeferredWhileOpen(() -> {
-            stream.setStreamDrainDeadlineIfUnsetNanos(drainDeadline);
+            // Do not arm the bounded drain clock here: a plain
+            // isProcessing() read followed by a set-if-unset CAS is a
+            // check-then-act race (a worker can claim the stream between the
+            // two, arming the deadline while a handler still owns the stream;
+            // the first-wins deadline then persists when the handler
+            // finishes). The drain arms the deadline itself, atomically, at
+            // its first unclaimed claim (drainPendingStreamDrains), so the
+            // bounded wait starts at claim release and never includes the
+            // handler's own execution time. Enqueueing while the claim is
+            // held is harmless: the drain parks the stream and arms the
+            // deadline when it can act on it.
             pendingStreamDrains.add(stream);
         })) {
             if (log.isDebugEnabled()) {
@@ -381,8 +404,24 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
             // The poll thread is gone (that is why the mailbox is closed) and
             // the rejected-free fallback cannot reclaim a stream that was
             // deregistered before this enqueue, so free it here, before any
-            // connection SSL free, per SSL_new_stream(3).
-            stream.freeSslOnce();
+            // connection SSL free, per SSL_new_stream(3). Take the processing
+            // claim first (freeSslIfIdle): a worker or another teardown path
+            // may still be using the stream, and a claim-less free would be a
+            // use-after-free. If the claim is held, the owning path queues the
+            // free again when it releases the claim; every teardown funnels
+            // through this method. The free also runs under the endpoint's
+            // native-access lock: a post-stop section (the lifecycle drain or
+            // a retained-connection reclaim) can be driving the shared engine
+            // concurrently, and native work on that engine must not overlap.
+            boolean freed;
+            synchronized (nativeAccessLock) {
+                freed = stream.freeSslIfIdle();
+            }
+            if (!freed && log.isDebugEnabled()) {
+                log.debug("Deferring closed-mailbox stream free for stream " +
+                        Long.toHexString(stream.getStreamId()) +
+                        " because its processing claim is held");
+            }
             return false;
         }
         return true;
@@ -434,6 +473,24 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
                 waiting.add(stream);
                 continue;
             }
+            // The stream is now unclaimed: this is the first point at which
+            // the drain can act on it. If the enqueue happened while a
+            // handler still owned the stream, no deadline was armed then; arm
+            // it now so the bounded drain wait starts at claim release and
+            // does not include the handler's own execution time (a handler
+            // can legitimately run longer than STREAM_DRAIN_TIMEOUT_MS and
+            // must not stall-fail a healthy connection when it finishes).
+            long drainDeadline;
+            try {
+                drainDeadline = Math.addExact(System.nanoTime(),
+                        TimeUnit.MILLISECONDS.toNanos(STREAM_DRAIN_TIMEOUT_MS));
+            } catch (ArithmeticException e) {
+                // See queueStreamDrain(): an already-expired deadline keeps the
+                // bounded-wait guarantee unconditional instead of saturating
+                // for ~292 years.
+                drainDeadline = System.nanoTime();
+            }
+            stream.setStreamDrainDeadlineIfUnsetNanos(drainDeadline);
             boolean keep = false;
             try {
                 QuicConnectionWrapper conn = stream.getConnection();
@@ -538,6 +595,12 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
                 waiting.add(stream);
             }
         }
+        // Re-queue the streams that were kept (unacknowledged write buffer or
+        // claim held elsewhere). A stream may be enqueued more than once (for
+        // example closeStreamByHandler() and finishStreamDispatch() both queue
+        // it); that is harmless: each pass skips a freed stream and the
+        // deadline is armed only once (set-if-unset), so duplicates cost one
+        // extra claim/statistic cycle, not an extra timeout.
         pendingStreamDrains.addAll(waiting);
     }
 

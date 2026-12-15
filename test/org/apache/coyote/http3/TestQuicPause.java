@@ -53,4 +53,40 @@ public class TestQuicPause extends Http3TestBase {
                 + output.getLines() + " / " + output.getStderr(),
                 Collections.emptyList(), output.getResponses());
     }
+
+
+    @Test
+    public void testGracefulCloseServerSocketRefusesNewConnections()
+            throws Exception {
+        // The base closeServerSocketGraceful() only acts on an endpoint that
+        // was bound at start (bindOnInit=false). The default binds during init,
+        // leaving the endpoint in BOUND_ON_INIT, and the graceful socket close
+        // is skipped entirely (StandardService documents this limitation).
+        startHttp3Server(null, connector -> Assert.assertTrue(
+                "bindOnInit must be settable",
+                connector.setProperty("bindOnInit", "false")));
+
+        // Sanity check: new connections are served before the graceful stop.
+        validateStatus(get("/simple"), 200);
+
+        // StandardService.stopInternal() initiates the graceful shutdown with
+        // closeServerSocketGraceful() before waiting for in-flight connections
+        // (gracefulStopAwaitMillis) and only then pauses the connector. The
+        // endpoint must refuse new connections during that drain window on
+        // every transport: OpenSSL and quiche set the endpoint paused flag in
+        // doCloseServerSocket(), and ngtcp2 must do the same instead of
+        // continuing to accept fresh connections while the drain runs.
+        connector.getProtocolHandler().closeServerSocketGraceful();
+        Assert.assertTrue("endpoint should be paused for the graceful drain",
+                ((AbstractProtocol<?>) connector.getProtocolHandler())
+                        .isPaused());
+
+        ClientOutput output = runClient(clientCommand("get", "127.0.0.1",
+                Integer.toString(port), "/simple", "--timeout", "3"),
+                CLIENT_TIMEOUT_SECONDS, 1);
+
+        Assert.assertEquals("Expected no response from a gracefully closing "
+                + "endpoint: " + output.getLines() + " / " + output.getStderr(),
+                Collections.emptyList(), output.getResponses());
+    }
 }

@@ -198,12 +198,16 @@ public final class Constants {
      */
     public static final long H3_SETTINGS_ENABLE_CONNECT_PROTOCOL = 0x08;
     /**
-     * Unregistered experimental setting identifier (0x22). No specification
-     * defines this identifier or any semantics for it; it is reserved here as
-     * a local, non-interoperable extension hook, advertised only when
-     * explicitly enabled. Per RFC 9114 Sections 7.2.4 and 9, conformant peers
-     * MUST ignore unknown setting identifiers. Do not present this as a
-     * standards-track HTTP/3 setting.
+     * Unregistered local setting identifier (0x22), outside the reserved
+     * experimental family (0x1f * N + 0x21). No specification defines this
+     * identifier or any semantics for it; it is reserved here as a local,
+     * non-interoperable extension hook, advertised only when explicitly
+     * enabled. Per RFC 9114 Sections 7.2.4 and 9, conformant peers MUST ignore
+     * unknown setting identifiers. Note that a future standards-track
+     * registration at 0x22 would collide with configurations that enable this
+     * hook; the reserved experimental family (for example 0x40) would be the
+     * standards-cleaner choice if the hook is ever kept. Do not present this
+     * as a standards-track HTTP/3 setting.
      */
     public static final long H3_SETTINGS_H2_COMPATIBLE_IDENTITY = 0x22;
     /**
@@ -378,9 +382,10 @@ public final class Constants {
 
     /**
      * Request attribute carrying the {@code :protocol} pseudo-header value of
-     * an extended CONNECT request (RFC 9220 Section 3). The value is kept
-     * separate from the scheme ({@code :scheme} and {@code :protocol} are
-     * distinct pseudo-headers, RFC 9220 Section 3.1). The processor uses the
+     * an extended CONNECT request (RFC 9220 Section 3; the {@code :protocol}
+     * pseudo-header itself is defined by RFC 8441 Section 4). The value is
+     * kept separate from the scheme ({@code :scheme} and {@code :protocol} are
+     * distinct pseudo-headers). The processor uses the
      * attribute to answer an unsupported {@code :protocol} value with 501 and
      * stores it so applications - and a future extended-CONNECT feature (e.g.
      * WebSocket over HTTP/3) - can retrieve it.

@@ -43,6 +43,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import java.util.function.ToLongFunction;
 
@@ -226,13 +227,26 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
      * buffer (full size, because GRO coalescing happens inside the kernel
      * before the read lands in a slot), so the count trades syscalls
      * against buffer memory; eight covers the queue depth a busy poll
-     * iteration typically finds at half a megabyte per endpoint thread.
+     * iteration typically finds at half a megabyte per endpoint thread, or
+     * about 4 MiB when UDP GRO is enabled and every slot must hold a
+     * maximum-size coalesced read ({@link #MAX_GRO_RECV_SIZE}).
      */
     private static final int RECV_BATCH = 8;
     /** Maximum sweep iterator steps per connection per iteration. */
     private static final int SWEEP_BUDGET = 256;
 
     private static final int MAX_DATAGRAM_SIZE = 65536;
+    /**
+     * Receive buffer size when UDP GRO is enabled on the socket: the kernel
+     * coalesces same-size segments up to {@code GRO_MAX_SIZE} ({@code 8 *
+     * 65535}) before the read lands in the buffer. A smaller buffer would be
+     * truncated by {@code recvmsg()} (the truncated length is returned and
+     * MSG_TRUNC is set, which this endpoint does not inspect) and the GRO
+     * splitter would deliver a partial trailing segment to ngtcp2 - silently
+     * losing the rest of the coalesced batch. Sized to the kernel maximum,
+     * like the quiche backend's MAX_GRO_RECV_SIZE.
+     */
+    private static final int MAX_GRO_RECV_SIZE = 8 * 65535;
     private static final int SEND_BUFFER_SIZE = 1500;
 
     /**
@@ -243,11 +257,12 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
     private static final int GSO_MAX_BATCH = Ngtcp2Bindings.GSO_MAX_BATCH;
 
     /**
-     * Smallest datagram a client-initiated connection may specify, per
-     * RFC 9000 Section 5.2.2 ("an Initial packet ... MUST be padded to at
-     * least 1200 bytes"; "a server MUST drop smaller packets that specify
-     * unsupported versions"). Used as the size gate for Version Negotiation
-     * replies so the server never answers an undersized datagram.
+     * Smallest datagram a client-initiated connection may specify. RFC 9000
+     * Section 14.1 requires an Initial packet to be padded to at least 1200
+     * bytes and a server to discard a smaller Initial datagram; Section 5.2.2
+     * additionally requires small datagrams that specify unsupported versions
+     * to be dropped. Used as the size gate for Version Negotiation replies so
+     * the server never answers an undersized datagram.
      */
     private static final int MIN_CLIENT_DATAGRAM_SIZE = 1200;
 
@@ -296,6 +311,14 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
     private static final int STREAM_WRITE_RETRY_ATTEMPTS = 3;
     private static final long STREAM_CLAIM_BUDGET_MS = 500;
     private static final long POLL_TASK_HOP_TIMEOUT_MS = 30000;
+    /** Hop-task execution state: queued, not started yet. */
+    private static final int HOP_PENDING = 0;
+    /** Hop-task execution state: the poll thread has claimed and is running it. */
+    private static final int HOP_RUNNING = 1;
+    /** Hop-task execution state: the task finished (normally or exceptionally). */
+    private static final int HOP_DONE = 2;
+    /** Hop-task execution state: the caller abandoned the hop before it ran. */
+    private static final int HOP_ABANDONED = 3;
     private static final long MAX_CONNECTIONS_LOG_INTERVAL_MS = 60_000;
 
     private static final boolean NGTCP2_AVAILABLE = Ngtcp2Bindings.NGTCP2_AVAILABLE;
@@ -341,6 +364,8 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
      */
     private volatile Arena loopArena;
     private MemorySegment recvBuf;
+    /** Size of {@link #recvBuf} and every {@code recvBatchBuf} slot. */
+    private int recvBufSize = MAX_DATAGRAM_SIZE;
     private MemorySegment sendBuf;
     private MemorySegment saFrom;
     private MemorySegment saTo;
@@ -576,6 +601,8 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
     private long lastLocalConnectionErrorLogMs = 0;
     private long lastPollLoopErrorLogMs = 0;
     private long lastDeliverErrorLogMs = 0;
+    /** Rate limit for hard sendmsg() failures (peer-address/diagnostic). */
+    private long lastSendFailedLogMs = 0;
     private volatile long pollTimeoutMs = DEFAULT_POLL_TIMEOUT_MS;
     private volatile int readBufferSize = DEFAULT_READ_BUFFER_SIZE;
 
@@ -1269,7 +1296,14 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
      */
     private void allocateLoopScratch() {
         Arena a = loopArena;
-        recvBuf = a.allocate(MAX_DATAGRAM_SIZE);
+        // When UDP GRO is enabled the kernel can hand up a coalesced read of
+        // up to GRO_MAX_SIZE bytes; a single-datagram buffer would truncate it
+        // (recvmsg returns the truncated length without MSG_TRUNC, so the
+        // splitter would deliver a corrupt trailing segment). Buffers are only
+        // enlarged when GRO is actually on, so a GRO-less host keeps the small
+        // footprint.
+        recvBufSize = receiveBufferSize(groReceive);
+        recvBuf = a.allocate(recvBufSize);
         sendBuf = a.allocate(SEND_BUFFER_SIZE);
         saFrom = a.allocate(Ngtcp2Bindings.SOCKADDR_STORAGE_SIZE);
         saTo = a.allocate(Ngtcp2Bindings.SOCKADDR_STORAGE_SIZE);
@@ -1306,7 +1340,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             recvBatchCmsg = a.allocate((long) RECV_BATCH * Ngtcp2Bindings.CMSG_SPACE);
             recvBatchBuf = new MemorySegment[RECV_BATCH];
             for (int i = 0; i < RECV_BATCH; i++) {
-                recvBatchBuf[i] = a.allocate(MAX_DATAGRAM_SIZE);
+                recvBatchBuf[i] = a.allocate(recvBufSize);
             }
             // Fill the slot headers once: the kernel writes back name
             // length, control length, flags and msg_len, but reads only
@@ -1314,7 +1348,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             for (int i = 0; i < RECV_BATCH; i++) {
                 MemorySegment iov = a.allocate(Ngtcp2Bindings.IOVEC_LAYOUT.byteSize());
                 iov.set(ValueLayout.ADDRESS, Ngtcp2Bindings.IOVEC_BASE, recvBatchBuf[i]);
-                iov.set(ValueLayout.JAVA_LONG, Ngtcp2Bindings.IOVEC_LEN, MAX_DATAGRAM_SIZE);
+                iov.set(ValueLayout.JAVA_LONG, Ngtcp2Bindings.IOVEC_LEN, recvBufSize);
                 MemorySegment hdr = recvBatchVec.asSlice(
                         (long) i * Ngtcp2Bindings.MMSGHDR_SIZE, Ngtcp2Bindings.MMSGHDR_SIZE);
                 hdr.set(ValueLayout.ADDRESS, Ngtcp2Bindings.MSGHDR_NAME,
@@ -1338,6 +1372,22 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
         // use re-fills it from the current local/bind address immediately
         // before use, and pre-filling at bind time would either run before
         // bindAddress exists or use a stale address on a rebind.
+    }
+
+
+    /**
+     * Receive buffer size for the current UDP GRO state. Package-private so
+     * the unit test can pin the sizing contract: with GRO enabled the buffer
+     * must hold a maximum coalesced read ({@code GRO_MAX_SIZE = 8 * 65535}),
+     * because {@code recvmsg()} truncates an oversized coalesced read to the
+     * buffer and returns the truncated length (the endpoint does not inspect
+     * MSG_TRUNC), which would corrupt the trailing segment of the split.
+     *
+     * @param groEnabled whether UDP_GRO was successfully enabled on the socket
+     * @return the size for the receive data buffers
+     */
+    static int receiveBufferSize(boolean groEnabled) {
+        return groEnabled ? MAX_GRO_RECV_SIZE : MAX_DATAGRAM_SIZE;
     }
 
 
@@ -2134,6 +2184,13 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
         // the shared listener socket here would black-hole the in-flight
         // connections that the graceful shutdown still waits for. The FD is
         // closed in releaseBindResources().
+        // The base closeServerSocketGraceful() stops an acceptor and the
+        // handler pause is not the QUIC gate; QUIC has no acceptor, so pause
+        // the endpoint here instead. The accept path and Http3Processor then
+        // refuse new connections/streams during the graceful window while
+        // existing requests drain (StandardService.stopInternal() calls this
+        // before awaitConnectionsClose(), well before connector.pause()).
+        paused = true;
     }
 
 
@@ -2638,6 +2695,15 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             return task.call();
         }
         CompletableFuture<T> future = new CompletableFuture<>();
+        // Atomic execution handshake between the poll thread (run()) and a
+        // caller that times out or is interrupted: either the caller's
+        // abandon CAS wins and the task never starts, or the task's claim wins
+        // and the caller waits (bounded) for the single fast native operation
+        // to finish before returning. This closes the check-then-act window
+        // where the poll thread passed the old isDone() guard just as the
+        // caller cancelled, and then ran against buffers the caller had
+        // already released.
+        AtomicInteger executionState = new AtomicInteger(HOP_PENDING);
         // Task before mark (see submitConnPollTask): the hop's native
         // effects always precede a sweep naming this connection. The task is
         // discard-aware so a mailbox close/open completes the waiting future
@@ -2646,17 +2712,17 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
         DiscardablePollTask pollTask = new DiscardablePollTask() {
             @Override
             public void run() {
-                if (future.isDone()) {
-                    // The caller timed out or was interrupted before this
-                    // task ran and has already given up on the result. Do not
-                    // touch the caller-owned buffers captured by the task
-                    // after it has returned.
+                if (!executionState.compareAndSet(HOP_PENDING, HOP_RUNNING)) {
+                    // The caller abandoned the hop (timeout/interrupt) before
+                    // this task started and has already taken its buffers back.
                     return;
                 }
                 try {
                     future.complete(task.call());
                 } catch (Throwable t) {
                     future.completeExceptionally(t);
+                } finally {
+                    executionState.set(HOP_DONE);
                 }
             }
 
@@ -2678,11 +2744,43 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             return future.get(POLL_TASK_HOP_TIMEOUT_MS, TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
             future.cancel(false);
+            abandonOrAwaitHop(executionState);
             throw e;
         } catch (InterruptedException e) {
             future.cancel(false);
+            abandonOrAwaitHop(executionState);
             Thread.currentThread().interrupt();
             throw e;
+        }
+    }
+
+
+    /**
+     * After a hop timeout or interrupt, makes sure the task will not touch the
+     * caller's buffers after the caller returns: if the task has not started
+     * yet the abandon CAS wins and it never will; if the poll thread already
+     * claimed it, wait (bounded) for the single fast native operation to
+     * finish. The remaining window (a hop task that violates its "single fast,
+     * never block" contract and runs longer than the grace period) is accepted
+     * as a best-effort bound, since such a task already stalls the poll loop.
+     *
+     * @param executionState the hop task's execution state
+     */
+    private static void abandonOrAwaitHop(AtomicInteger executionState) {
+        if (executionState.compareAndSet(HOP_PENDING, HOP_ABANDONED)) {
+            return;
+        }
+        boolean interrupted = Thread.interrupted();
+        try {
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1000);
+            while (executionState.get() != HOP_DONE &&
+                    System.nanoTime() < deadline) {
+                LockSupport.parkNanos(100_000L);
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -3487,7 +3585,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
         boolean any = false;
         int delivered = 0;
         while (delivered < RECV_BUDGET) {
-            long n = Ngtcp2Bindings.recvDatagram(socketFd, recvBuf, MAX_DATAGRAM_SIZE,
+            long n = Ngtcp2Bindings.recvDatagram(socketFd, recvBuf, recvBufSize,
                     scratchRecv, saFrom, saTo, toLenOut, groSeg);
             if (n < 0) {
                 int err = Ngtcp2Bindings.errno();
@@ -3503,6 +3601,12 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 return any;
             }
             any = true;
+            if (n > recvBufSize) {
+                // Defensive: a kernel reporting the full datagram length for a
+                // truncated read (recvmsg(2) man-page semantics) must never
+                // make the header parse read past the receive buffer.
+                n = recvBufSize;
+            }
             int seg = groReceive ? groSeg[0] : 0;
             // Charge GRO-expanded segments, not just syscalls, against the
             // per-iteration fairness budget. A coalesced read is delivered
@@ -3621,6 +3725,11 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                             controllen, saTo, toLenOut, groSeg);
                     long n = hdr.get(ValueLayout.JAVA_INT,
                             Ngtcp2Bindings.MMSGHDR_MSGLEN) & 0xFFFFFFFFL;
+                    if (n > recvBufSize) {
+                        // Defensive clamp against the recvmsg(2) "real size"
+                        // truncated-read semantics (see recvPass).
+                        n = recvBufSize;
+                    }
                     int seg = groReceive ? groSeg[0] : 0;
                     int segments = (seg > 0 && n > seg) ?
                             (int) ((n + seg - 1) / seg) : 1;
@@ -3710,7 +3819,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
         }
         if (typeByte == Ngtcp2Bindings.FACADE_PKT_INITIAL &&
                 len < MIN_CLIENT_DATAGRAM_SIZE) {
-            // RFC 9000 Section 5.2.2: a server MUST discard an Initial packet
+            // RFC 9000 Section 14.1: a server MUST discard an Initial packet
             // carried in a UDP datagram smaller than 1200 bytes. Drop it
             // before any connection state or crypto work is created.
             return;
@@ -3793,7 +3902,11 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             // bound. A spoofed-source first flight is therefore answered
             // with unauthenticated crypto work per datagram, bounded by the
             // pending-handshake limit (configurable, see pendingLimit())
-            // rather than gated by a token.
+            // rather than gated by a token. The reflected response bytes are
+            // bounded to three times the received bytes until the peer's
+            // address is validated: ngtcp2 enforces the RFC 9000 Section 8.1
+            // anti-amplification limit internally (dcid_tx_left), so this
+            // remaining exposure is the RFC-sanctioned one before Retry.
             conn = createConnection();
             if (conn == null) {
                 return;
@@ -3890,7 +4003,8 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
     /**
      * Upper bound on the pending-handshake queue. The default is a fixed
      * small bound, further capped by {@code maxConnections} when that is
-     * positive; deployments facing handshake floods can set the
+     * non-negative (a negative value means unlimited, the Tomcat convention);
+     * deployments facing handshake floods can set the
      * {@code org.apache.tomcat.util.net.quic.ngtcp2.pendingLimit} system
      * property to another fixed bound (a non-positive value keeps the
      * automatic bound).
@@ -4084,6 +4198,29 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 hdrDcid, dcidLen, hdrScid, scidLen, version,
                 maxStreams, idleTimeoutMs,
                 saBind, localLen, saFrom, peerLen, cfg);
+    }
+
+
+    /**
+     * Logs a hard sendmsg() failure at most once per
+     * MAX_CONNECTIONS_LOG_INTERVAL_MS. The failure is peer-influenced (for
+     * example a link-local source address the kernel cannot send to, or a
+     * firewall REJECT on the response path) and fires once per generated
+     * packet for the connection's lifetime, so an unthrottled WARN would be a
+     * remotely-induced log flood. The caller always sets the close-delivery
+     * flag; only the diagnostic is throttled.
+     *
+     * @param conn the connection whose send failed (non-null)
+     * @param err  the errno of the failed sendmsg()
+     */
+    private void gateSendFailed(Ngtcp2ConnectionWrapper conn, int err) {
+        long now = monotonicMillis();
+        if (now - lastSendFailedLogMs >= MAX_CONNECTIONS_LOG_INTERVAL_MS) {
+            lastSendFailedLogMs = now;
+            log.warn(sm.getString("ngtcp2Endpoint.sendFailed",
+                    Long.toHexString(conn.getConnAddress()),
+                    Ngtcp2Bindings.strerror(err)));
+        }
     }
 
 
@@ -5266,9 +5403,18 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 if (state.getLastSentGoawayId() < 0) {
                     sendStreamLimitNotification(connManager, state);
                 }
-                Ngtcp2Bindings.ngtcp2_conn_stream_shutdown(conn.getConn(),
+                if (Ngtcp2Bindings.ngtcp2_conn_stream_shutdown(conn.getConn(),
                         streamId, Ngtcp2Bindings.NGTCP2_SHUTDOWN_WRITE,
-                        getStreamRejectErrorCode());
+                        getStreamRejectErrorCode()) ==
+                        Ngtcp2Bindings.NGTCP2_ERR_CALLBACK_FAILURE) {
+                    // A binding invocation failure is not a stream-protocol
+                    // outcome: fail the native generation closed like every
+                    // other shutdown call site instead of continuing as if the
+                    // reset had been sent.
+                    recordFatalBindingFailure("stream reject",
+                            new AssertionError(
+                                    "ngtcp2_conn_stream_shutdown binding failure"));
+                }
                 // Shutdown the read direction too: without it the client's
                 // continued sending keeps re-firing the readable edge for a
                 // stream that nothing will ever own, and every edge repeats
@@ -5277,9 +5423,14 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 // drops the buffered data, removes the stream from ngtcp2's
                 // readable set and keeps it permanently non-readable, and
                 // sends STOP_SENDING so the client stops writing.
-                Ngtcp2Bindings.ngtcp2_conn_stream_shutdown(conn.getConn(),
+                if (Ngtcp2Bindings.ngtcp2_conn_stream_shutdown(conn.getConn(),
                         streamId, Ngtcp2Bindings.NGTCP2_SHUTDOWN_READ,
-                        getStreamRejectErrorCode());
+                        getStreamRejectErrorCode()) ==
+                        Ngtcp2Bindings.NGTCP2_ERR_CALLBACK_FAILURE) {
+                    recordFatalBindingFailure("stream reject read",
+                            new AssertionError(
+                                    "ngtcp2_conn_stream_shutdown binding failure"));
+                }
                 // The abandoned stream owes the protocol its abandonment
                 // bookkeeping (for HTTP/3: a QPACK Stream Cancellation,
                 // RFC 9204 Section 2.2.2.2) even though no processor ever
@@ -6038,9 +6189,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 }
                 if (conn != null) {
                     conn.setCloseDeliveryFailed();
-                    log.warn(sm.getString("ngtcp2Endpoint.sendFailed",
-                            Long.toHexString(conn.getConnAddress()),
-                            Ngtcp2Bindings.strerror(err)));
+                    gateSendFailed(conn, err);
                 } else if (log.isDebugEnabled()) {
                     log.debug("pending send failed: " + Ngtcp2Bindings.strerror(err));
                 }
@@ -6220,9 +6369,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 if (count == 1) {
                     if (conn != null) {
                         conn.setCloseDeliveryFailed();
-                        log.warn(sm.getString("ngtcp2Endpoint.sendFailed",
-                                Long.toHexString(conn.getConnAddress()),
-                                Ngtcp2Bindings.strerror(err)));
+                        gateSendFailed(conn, err);
                     } else if (log.isDebugEnabled()) {
                         log.debug("sendmsg failed: " + Ngtcp2Bindings.strerror(err));
                     }
@@ -6256,9 +6403,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                         }
                         if (conn != null) {
                             conn.setCloseDeliveryFailed();
-                            log.warn(sm.getString("ngtcp2Endpoint.sendFailed",
-                                    Long.toHexString(conn.getConnAddress()),
-                                    Ngtcp2Bindings.strerror(err1)));
+                            gateSendFailed(conn, err1);
                         } else if (log.isDebugEnabled()) {
                             log.debug("sendmsg failed: " + Ngtcp2Bindings.strerror(err1));
                         }

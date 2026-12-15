@@ -86,11 +86,18 @@ final class QuicEventDispatcher {
         STREAM_ERROR(true),
         /**
          * Defensive fallback: with the current caller (which evicts F items
-         * before classification) and SSL_poll(3)'s guarantees (EL is never
-         * raised on non-listeners; EC/ECD only on connections; ER/EW only on
-         * streams), no mask reported by OpenSSL can currently reach this. It
-         * exists so that an unexpected or future error flag degrades to
-         * no-progress backoff instead of an unclassified spin.
+         * before classification) and the endpoint's per-item arming and
+         * handling (EL is only armed on listeners by this implementation;
+         * EC/ECD only on connection items; ER/EW are armed on stream items
+         * and on connection items, which the endpoint handles as
+         * connection-level errors), no mask reported by OpenSSL can currently
+         * reach this. Note that OpenSSL itself does not restrict ER/EW to
+         * stream SSL objects: SSL_poll() evaluates them for any SSL object
+         * with a stream component, including a connection SSL with a default
+         * stream. The conclusion here therefore rests on this endpoint's own
+         * arming/dispatch, not on an SSL_poll(3) guarantee. ERROR_OTHER exists
+         * so that an unexpected or future error flag degrades to no-progress
+         * backoff instead of an unclassified spin.
          */
         ERROR_OTHER(false),
         INCOMING_CONNECTION(true),

@@ -36,6 +36,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.Locale;
@@ -119,12 +120,22 @@ public final class Ngtcp2Bindings {
     /**
      * Receive flow-control windows advertised to the peer. The binding
      * copies received stream data into Java heap until the handler reads it,
-     * so these windows directly bound the per-connection heap exposure.
-     * Match the quiche transport's 16 MiB limit rather than the previous
-     * 32 MiB, which doubled the Java-heap cost per established connection.
+     * so these windows directly bound the per-connection heap exposure: the
+     * receive callback coalesces contiguous in-order frames into the tail
+     * chunk ({@link #bufferReadData}), so the number of live chunks (and
+     * thus their per-object overhead) is bounded by the byte window rather
+     * than by the peer's STREAM-frame framing, and the read path reclaims
+     * consumed prefixes ({@link ReadChunk#compact()}) so a coalesced chunk's
+     * backing array also stays bounded by the window instead of growing with
+     * the whole stream transfer. Match the quiche transport's 16 MiB limit
+     * rather than the previous 32 MiB, which doubled the Java-heap cost per
+     * established connection.
      */
     private static final long INITIAL_MAX_DATA = 16L * 1024 * 1024;
     private static final long INITIAL_MAX_STREAM_DATA = 16L * 1024 * 1024;
+
+    /** Shared empty payload for FIN-only STREAM frames. Never mutated. */
+    private static final byte[] EMPTY_BYTES = new byte[0];
 
     // quiche-compatible facade return values used by the ported endpoint.
     // These are binding-only codes, not native ngtcp2 values. Native errors
@@ -367,11 +378,15 @@ public final class Ngtcp2Bindings {
 
     /**
      * Local binding for {@code SSL_get_servername()}. The ngtcp2 transport
-     * must not reach the OpenSSL QUIC endpoint's {@code QuicBindings} class:
-     * touching any of its static members triggers its availability probe,
-     * which warns about missing OpenSSL 4.0-only symbols that the ngtcp2
-     * transport never uses (SSL_get_peer_addr) even though the transport is
-     * fully functional on OpenSSL 3.5.
+     * does not call the OpenSSL QUIC endpoint's {@code QuicBindings} directly:
+     * touching its static members triggers the availability probe, which warns
+     * about missing OpenSSL 4.0-only symbols that the ngtcp2 transport never
+     * uses (SSL_get_peer_addr) even though the transport is fully functional on
+     * OpenSSL 3.5. The shared certificate delegate
+     * ({@code Ngtcp2CertificateManager} -> {@code QuicCertificateManager})
+     * does load that class for its {@code SSL_CTX} helpers, so the warning can
+     * legitimately appear once per start on OpenSSL 3.x; it is expected and
+     * harmless on the ngtcp2 transport.
      */
     private static final MethodHandle sslGetServername$handle = createSslHandle(
             "SSL_get_servername",
@@ -864,6 +879,12 @@ public final class Ngtcp2Bindings {
     static final class StreamState {
         final long id;
         final ArrayDeque<ReadChunk> reads = new ArrayDeque<>();
+        /**
+         * Absolute stream offset of the byte after the last buffered read
+         * chunk. In-order receive callbacks are contiguous, so a payload
+         * starting at this offset can be appended to the tail chunk.
+         */
+        long readsEndOffset;
         final ArrayList<SendChunk> sends = new ArrayList<>();
         /** Index of the first chunk not fully handed to ngtcp2. */
         int sendVecIndex;
@@ -904,13 +925,61 @@ public final class Ngtcp2Bindings {
     }
 
     static final class ReadChunk {
-        final byte[] data;
+        byte[] data;
+        /** Number of valid bytes in {@link #data}; the rest is spare capacity. */
+        int length;
         int off;
-        final boolean fin;
+        boolean fin;
 
         ReadChunk(byte[] data, boolean fin) {
             this.data = data;
+            this.length = data.length;
             this.fin = fin;
+        }
+
+        /**
+         * Appends a contiguous in-order STREAM frame payload to this chunk.
+         * The backing array grows geometrically so coalescing a long run of
+         * tiny frames stays amortized O(n) instead of O(n^2).
+         *
+         * @param more    The payload to append
+         * @param moreLen The number of valid bytes in {@code more}
+         */
+        void append(byte[] more, int moreLen) {
+            if (moreLen > Integer.MAX_VALUE - length) {
+                // Defensive: {@link #compact()} keeps {@link #length} bounded
+                // by the flow-control window, far below this limit. Failing
+                // the callback is preferable to letting the int arithmetic
+                // wrap and corrupt the chunk.
+                throw new IllegalStateException("Receive chunk length overflow");
+            }
+            int needed = length + moreLen;
+            if (needed > data.length) {
+                int grown = data.length <= (Integer.MAX_VALUE >> 1)
+                        ? data.length << 1 : Integer.MAX_VALUE;
+                data = Arrays.copyOf(data, Math.max(needed, grown));
+            }
+            System.arraycopy(more, 0, data, length, moreLen);
+            length = needed;
+        }
+
+        /**
+         * Reclaims the consumed prefix once it has grown large relative to the
+         * backing array. Without this, a coalesced chunk accumulates the whole
+         * stream transfer (the consumed prefix is never removed by the read
+         * path, which only advances {@link #off}), so heap use would grow with
+         * the transfer size instead of staying within the flow-control window
+         * advertised in {@code INITIAL_MAX_DATA}/{@code INITIAL_MAX_STREAM_DATA}.
+         * The amortized cost is O(1) per byte read and the array stabilizes at
+         * about twice the unread window.
+         */
+        void compact() {
+            if (off > 0 && off >= (data.length >>> 1)) {
+                int remaining = length - off;
+                System.arraycopy(data, off, data, 0, remaining);
+                length = remaining;
+                off = 0;
+            }
         }
     }
 
@@ -1370,12 +1439,16 @@ public final class Ngtcp2Bindings {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment versions = arena.allocate(ValueLayout.JAVA_INT);
             versions.set(ValueLayout.JAVA_INT, 0, 1);
-            // Set bit 0x40 of the Version Negotiation Unused field so the
-            // packet appears to have the Fixed Bit, as recommended by
-            // RFC 9000 Section 17.2.1 for middlebox demultiplexing.
+            // The Version Negotiation packet has no Fixed Bit: its first byte
+            // is Header Form (1) plus a 7-bit Unused field with no protocol
+            // semantics (RFC 9000 Section 17.2.1). Randomize all seven bits
+            // (RFC 9000 Section 21.5.5 explains that the unused bits make VN
+            // packets harder to forge and cache); forcing a fixed bit would
+            // reduce the entropy to six bits. ngtcp2 writes the Header Form
+            // bit itself, so the argument is only the Unused field.
             return (long) ngtcp2PktWriteVersionNegotiation$handle.invokeExact(
                     dest, destLen,
-                    (byte) (0x40 | (RANDOM.nextInt() & 0x3F)), dcid, dcidLen,
+                    (byte) (RANDOM.nextInt() & 0x7F), dcid, dcidLen,
                     scid, scidLen, versions, 1L);
         } catch (Throwable t) {
             return -1;
@@ -1782,20 +1855,25 @@ public final class Ngtcp2Bindings {
             return NGTCP2_ERR_DONE;
         }
         ReadChunk chunk = ss.reads.peekFirst();
-        int available = chunk.data.length - chunk.off;
+        int available = chunk.length - chunk.off;
         int n = Math.min(available, destLen);
         if (n > 0) {
             dest.asSlice(0, n).asByteBuffer().put(chunk.data, chunk.off, n);
             chunk.off += n;
         }
         boolean fin = false;
-        if (chunk.off >= chunk.data.length) {
+        if (chunk.off >= chunk.length) {
             ss.reads.pollFirst();
             if (chunk.fin) {
                 fin = true;
                 ss.finReceived = true;
                 ss.finDelivered = true;
             }
+        } else {
+            // Reclaim the consumed prefix so a coalesced chunk's backing array
+            // stays bounded by the receive window instead of accumulating the
+            // whole stream transfer.
+            chunk.compact();
         }
         if (ss.reads.isEmpty() && !(ss.finReceived && !ss.finDelivered)) {
             ss.readReported = false;
@@ -2091,19 +2169,25 @@ public final class Ngtcp2Bindings {
                         errorCode);
             }
             StreamState ss = st.streams.get(Long.valueOf(id));
-            if (ss != null) {
+            if (ss != null && ss.closed) {
+                return 0;
+            }
+            int rc = (int) ngtcp2ConnShutdownWrite$handle.invokeExact(conn, 0, id,
+                    errorCode);
+            if (rc == 0 && ss != null) {
+                // Only mark the write side terminal once the native shutdown
+                // actually succeeded. A failed shutdown (NOMEM or an invalid
+                // direction) leaves the ngtcp2 stream intact and writable; the
+                // old unconditional marking made the binding report a terminal
+                // stream while the caller was told the reset had failed.
                 ss.resetLocal = true;
                 // The entry may still be sitting in st.sendQueue; the send
                 // loop skips it because resetLocal/closed permanently disable
                 // hasWritable(), and it is drained on the next pass. The
                 // flag is not an exact "member of sendQueue" invariant.
                 ss.inSendQueue = false;
-                if (ss.closed) {
-                    return 0;
-                }
             }
-            return (int) ngtcp2ConnShutdownWrite$handle.invokeExact(conn, 0, id,
-                    errorCode);
+            return rc;
         } catch (Throwable t) {
             noteError(st, NGTCP2_ERR_CALLBACK_FAILURE);
             if (log.isDebugEnabled()) {
@@ -2256,6 +2340,16 @@ public final class Ngtcp2Bindings {
      * Returns the cached CONNECTION_CLOSE bytes when RFC 9000 Section 10.2.1
      * requires a retransmission in response to a received packet, applying the
      * ngtcp2 reference server's close_wait_ anti-amplification accounting.
+     * <p>
+     * The budget is charged when this method hands the close packet back to
+     * the caller, not when it reaches the socket. A caller-side drop (for
+     * example the pending-send queue trimming the oldest entry) or a hard send
+     * error therefore over-charges {@code closeBytesSent}, which can delay the
+     * next retransmission by one window. The direction is conservative (never
+     * more than three times the received bytes are sent, so no amplification)
+     * and the closing window still bounds the connection lifetime, so the
+     * inaccuracy is accepted rather than threading per-send acknowledgements
+     * back through the binding.
      *
      * @param conn    The ngtcp2 connection
      * @param recvLen The size of the received datagram
@@ -2377,10 +2471,49 @@ public final class Ngtcp2Bindings {
         st.closeApp = app;
         st.closeError = errorCode;
         if (reason != null && !reason.equals(MemorySegment.NULL) && reasonLen > 0) {
-            // Reasons are not NUL-terminated: decode the bounded region
-            // leniently (see capturePeerError()).
-            st.closeReason = new String(reason.reinterpret(reasonLen)
-                    .toArray(ValueLayout.JAVA_BYTE), StandardCharsets.UTF_8);
+            st.closeReason = decodeCloseReason(reason, reasonLen);
+        }
+    }
+
+    /**
+     * Decodes a caller-supplied CONNECTION_CLOSE reason. The reason is not
+     * NUL-terminated so exactly {@code reasonLen} bytes are decoded, but the
+     * length must not exceed the reason buffer: {@code reinterpret()} bypasses
+     * the segment bounds, so an oversized length would read past the native
+     * buffer. All current callers pass NULL/0, but the binding must not depend
+     * on that.
+     *
+     * @param reason    the reason bytes (may be {@code null} or
+     *                  {@link MemorySegment#NULL})
+     * @param reasonLen the number of reason bytes to decode
+     * @return the decoded reason, or {@code null} when there is none
+     * @throws IllegalArgumentException if {@code reasonLen} exceeds the reason
+     *         buffer
+     */
+    static String decodeCloseReason(MemorySegment reason, long reasonLen) {
+        if (reason == null || reason.equals(MemorySegment.NULL) || reasonLen <= 0) {
+            return null;
+        }
+        checkCloseReasonLength(reasonLen, reason.byteSize());
+        // Reasons are not NUL-terminated: decode the bounded region
+        // leniently (see capturePeerError()).
+        return new String(reason.reinterpret(reasonLen)
+                .toArray(ValueLayout.JAVA_BYTE), StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Validates that a CONNECTION_CLOSE reason length fits the reason buffer.
+     * Package-private and primitive-only so it can be unit-tested without the
+     * preview FFM types.
+     *
+     * @param reasonLen the requested reason length
+     * @param capacity  the reason buffer size
+     * @throws IllegalArgumentException if {@code reasonLen > capacity}
+     */
+    static void checkCloseReasonLength(long reasonLen, long capacity) {
+        if (reasonLen > capacity) {
+            throw new IllegalArgumentException("reasonLen " + reasonLen +
+                    " exceeds the reason buffer size " + capacity);
         }
     }
 
@@ -2441,6 +2574,13 @@ public final class Ngtcp2Bindings {
         // would under-count the allocated bytes for supplementary characters
         // (US_ASCII encodes each surrogate pair as one '?'), letting the
         // caller reinterpret() past the arena allocation.
+        //
+        // The 256-byte scan bound matches the protocol ceiling: RFC 6066
+        // limits the HostName to 255 bytes and OpenSSL rejects longer names
+        // (ssl/statem/extensions_srvr.c: "Only the hostname type is supported
+        // with a maximum length of 255"). The connection wrapper's 16-bit
+        // acceptance check is therefore only defensive; it can never observe
+        // a longer value through OpenSSL.
         MemorySegment sni = p.reinterpret(256);
         int len = 0;
         while (len < 256 && sni.get(ValueLayout.JAVA_BYTE, len) != 0) {
@@ -2536,17 +2676,20 @@ public final class Ngtcp2Bindings {
                 closeSendChunk(c);
             }
         }
+        sslSetExData(st.ssl, 0, MemorySegment.NULL);
+        cryptoOsslCtxDel(st.osslCtx);
+        openssl_h.SSL_free(st.ssl);
+        ngtcp2ConnDel(conn);
+        // Release the arena only after every native object that references it
+        // (the SSL ex_data connRef) has been freed. Leaving this after the
+        // native calls (not in a finally) means a failure above retains the
+        // arena: the connection wrapper marks the sticky free-failure flag and
+        // retains/leaks the state rather than risking a later crypto operation
+        // dereferencing freed ex_data memory.
         try {
-            sslSetExData(st.ssl, 0, MemorySegment.NULL);
-            cryptoOsslCtxDel(st.osslCtx);
-            openssl_h.SSL_free(st.ssl);
-            ngtcp2ConnDel(conn);
-        } finally {
-            try {
-                st.arena.close();
-            } catch (Throwable t) {
-                // Ignore
-            }
+            st.arena.close();
+        } catch (Throwable t) {
+            // Ignore
         }
     }
 
@@ -2608,7 +2751,7 @@ public final class Ngtcp2Bindings {
     private static void dropBufferedReads(ConnState st, StreamState ss) {
         long unread = 0;
         for (ReadChunk chunk : ss.reads) {
-            unread += chunk.data.length - chunk.off;
+            unread += chunk.length - chunk.off;
         }
         ss.reads.clear();
         if (unread > 0) {
@@ -2685,19 +2828,51 @@ public final class Ngtcp2Bindings {
             }
             StreamState ss = st.stream(Long.valueOf(id));
             ss.nativeOpen = true;
-            byte[] bytes = datalen == 0 ? new byte[0] :
+            byte[] bytes = datalen == 0 ? EMPTY_BYTES :
                     data.reinterpret(datalen).toArray(ValueLayout.JAVA_BYTE);
             boolean fin = (flags & 1) != 0;
-            ss.reads.addLast(new ReadChunk(bytes, fin));
+            bufferReadData(ss, offset, bytes, fin);
             ss.readReported = false;
-            if (fin) {
-                ss.finReceived = true;
-            }
             queueRead(st, ss);
             return 0;
         } catch (Throwable t) {
             return callbackFailure("recvStreamData", t);
         }
+    }
+
+    /**
+     * Buffers one in-order STREAM frame payload in the stream's read queue.
+     * <p>
+     * ngtcp2 invokes the receive callback once per STREAM frame regardless
+     * of the frame's payload size, so storing one chunk per callback lets a
+     * peer amplify the flow-control window (which counts payload bytes) into
+     * an unbounded number of Java heap objects by framing its window as tiny
+     * frames. In-order callbacks are contiguous, so when a payload starts
+     * exactly at {@link StreamState#readsEndOffset} it is appended to the
+     * tail chunk; the chunk count (and therefore the per-object overhead) is
+     * then bounded by the byte window instead of the peer's framing.
+     *
+     * @param ss     The stream state
+     * @param offset The absolute stream offset of {@code bytes}
+     * @param bytes  The frame payload (empty for a FIN-only frame)
+     * @param fin    Whether the frame carried the FIN bit
+     */
+    static void bufferReadData(StreamState ss, long offset, byte[] bytes,
+            boolean fin) {
+        ReadChunk tail = ss.reads.peekLast();
+        if (bytes.length > 0 && tail != null && !tail.fin &&
+                offset == ss.readsEndOffset) {
+            tail.append(bytes, bytes.length);
+            if (fin) {
+                tail.fin = true;
+            }
+        } else {
+            ss.reads.addLast(new ReadChunk(bytes, fin));
+        }
+        if (fin) {
+            ss.finReceived = true;
+        }
+        ss.readsEndOffset = offset + bytes.length;
     }
 
     private static int ackedStreamData(MemorySegment conn, long id, long offset,
@@ -3020,7 +3195,7 @@ public final class Ngtcp2Bindings {
             long v = (long) ngtcp2ConnGetExpiry$handle.invokeExact(conn);
             return v == -1L ? -1L : v;
         } catch (Throwable t) {
-            return -1L;
+            throw new AssertionError(t);
         }
     }
 
@@ -3028,7 +3203,7 @@ public final class Ngtcp2Bindings {
         try {
             return (long) ngtcp2ConnMaxStreamDataLeft$handle.invokeExact(conn, id);
         } catch (Throwable t) {
-            return 0;
+            throw new AssertionError(t);
         }
     }
 
@@ -3036,7 +3211,7 @@ public final class Ngtcp2Bindings {
         try {
             return (long) ngtcp2ConnMaxDataLeft$handle.invokeExact(conn);
         } catch (Throwable t) {
-            return 0;
+            throw new AssertionError(t);
         }
     }
 
@@ -3044,7 +3219,7 @@ public final class Ngtcp2Bindings {
         try {
             return (long) ngtcp2ConnMaxTxPayload$handle.invokeExact(conn);
         } catch (Throwable t) {
-            return NGTCP2_MAX_UDP_PAYLOAD_SIZE;
+            throw new AssertionError(t);
         }
     }
 
@@ -3052,7 +3227,7 @@ public final class Ngtcp2Bindings {
         try {
             return (int) ngtcp2ConnHandshakeCompleted$handle.invokeExact(conn) != 0;
         } catch (Throwable t) {
-            return false;
+            throw new AssertionError(t);
         }
     }
 
@@ -3060,7 +3235,7 @@ public final class Ngtcp2Bindings {
         try {
             return (int) ngtcp2ConnInClosing$handle.invokeExact(conn) != 0;
         } catch (Throwable t) {
-            return false;
+            throw new AssertionError(t);
         }
     }
 
@@ -3068,7 +3243,7 @@ public final class Ngtcp2Bindings {
         try {
             return (int) ngtcp2ConnInDraining$handle.invokeExact(conn) != 0;
         } catch (Throwable t) {
-            return false;
+            throw new AssertionError(t);
         }
     }
 
@@ -3747,7 +3922,11 @@ public final class Ngtcp2Bindings {
         long off = 0;
         while (off + CMSG_HEADER_SIZE <= controllen) {
             long cmsgLen = cbuf.get(ValueLayout.JAVA_LONG, off);
-            if (cmsgLen < CMSG_HEADER_SIZE || off + cmsgLen > controllen) {
+            // Validate against the remaining space without adding: cmsgLen is
+            // signed kernel data, and 'off + cmsgLen' can wrap negative for a
+            // huge value, defeating a '> controllen' check. The loop condition
+            // guarantees off <= controllen, so the subtraction is safe.
+            if (cmsgLen < CMSG_HEADER_SIZE || cmsgLen > controllen - off) {
                 break;
             }
             int level = cbuf.get(ValueLayout.JAVA_INT, off + 8);
@@ -3759,6 +3938,13 @@ public final class Ngtcp2Bindings {
                 to.set(ValueLayout.JAVA_SHORT, 0, (short) AF_INET);
                 to.set(ValueLayout.JAVA_SHORT, 2, (short) 0);
                 MemorySegment.copy(cbuf, off + CMSG_DATA_OFFSET + 4, to, 4, 4);
+                // sin_zero (bytes 8-15) is reserved; a reused buffer must not
+                // leak a previous sockaddr's tail into the produced value (the
+                // quiche sibling does the same, and the endpoint's same-send-
+                // destination batch comparator compares the whole struct, so a
+                // stale tail can only lose a GSO batch, not corrupt an
+                // address).
+                to.set(ValueLayout.JAVA_LONG, 8, 0L);
                 toLenOut.set(ValueLayout.JAVA_INT, 0, 16);
             } else if (level == IPPROTO_IPV6 && type == IPV6_PKTINFO
                     && cmsgLen >= CMSG_HEADER_SIZE + 20) {

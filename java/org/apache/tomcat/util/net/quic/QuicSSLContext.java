@@ -187,9 +187,10 @@ public class QuicSSLContext implements SSLContext {
 
 
     /**
-     * Not supported. OpenSSL and ngtcp2 report the cipher list of the
-     * endpoint's native SSL_CTX; quiche reports its fixed TLS 1.3 default
-     * suite list. Both are published on the SSL host configuration.
+     * Not supported. OpenSSL reports the cipher list of the endpoint's native
+     * SSL_CTX; ngtcp2 publishes a configured/built-in TLS 1.3 suite list
+     * without reading a native SSL_CTX; quiche reports its fixed TLS 1.3
+     * default suite list. All are published on the SSL host configuration.
      *
      * @return never returns
      */

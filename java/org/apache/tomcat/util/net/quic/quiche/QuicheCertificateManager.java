@@ -54,8 +54,8 @@ import org.apache.tomcat.util.res.StringManager;
  * private key (BoringSSL {@code SSL_CTX_use_certificate_chain_file} /
  * {@code SSL_CTX_use_PrivateKey_file}; a repeated load replaces the first),
  * so the endpoint serves the default host with a single certificate entry: the
- * RSA entry when one is configured (widest client support), otherwise the
- * single configured entry; further entries are ignored with a warning. When
+ * RSA-typed entry when one is configured (widest client support), otherwise
+ * the first configured entry; further entries are ignored with a warning. When
  * the entry references a separate chain file and the certificate file contains
  * only the leaf, the manager materializes one concatenated PEM (leaf +
  * intermediates) for quiche to load. If the certificate file already contains
@@ -489,7 +489,7 @@ class QuicheCertificateManager {
                 if (caPath != null) {
                     caDirPath = SSLHostConfig.adjustRelativePath(caPath);
                 }
-            } catch (IOException e) {
+            } catch (IOException | RuntimeException | Error e) {
                 deleteQuietly(materializedCa);
                 throw e;
             }
@@ -511,12 +511,19 @@ class QuicheCertificateManager {
                         "(keystore and PKCS#12 sources are not supported)"));
             }
             if (keyFile == null || keyFile.length() == 0) {
-                // Mirrors the documented Certificate attribute default: the
-                // key is loaded from the certificate file. The Java-side
-                // pre-parse below rejects a
-                // combined certificate+key PEM up front (fail-closed), so
-                // certificateKeyFile is the reliable configuration.
-                keyFile = certFile;
+                // The quiche transport loads the certificate chain and the
+                // private key from separate PEM files. The Java-side
+                // pre-parse below rejects a combined certificate+key PEM
+                // (fail-closed), and a cert-only file has no key for
+                // quiche's native loader, so falling back to the certificate
+                // file could never produce a working configuration. Reject
+                // it directly so the operator gets an actionable message
+                // instead of a native loader error.
+                throw new IOException(sm.getString(
+                        "quicheEndpoint.certificateLoadFailed",
+                        sslHostConfig.getHostName(),
+                        "certificateKeyFile is required by the quiche transport; " +
+                        "the certificate file must contain certificates only (PEM)"));
             }
             if (certFile.toLowerCase(java.util.Locale.ENGLISH).endsWith(".p12") ||
                     certFile.toLowerCase(java.util.Locale.ENGLISH).endsWith(".pkcs12")) {
@@ -556,7 +563,7 @@ class QuicheCertificateManager {
                 materializedKey = materializeKeyPem(keyFile);
                 keyPath = materializedKey.getAbsolutePath();
             }
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException | Error e) {
             deleteQuietly(materializedPem);
             deleteQuietly(materializedKey);
             deleteQuietly(materializedCa);
@@ -695,6 +702,14 @@ class QuicheCertificateManager {
                     QuicheBindings.quiche_config_set_max_outstanding_sent_packets(
                             cfg, maxOutstandingSentPackets);
                 }
+            } else {
+                // No application protocol configured yet (a documented
+                // embedded ordering: the protocol may be attached after bind).
+                // The generation is valid but advertises no ALPN, so the
+                // endpoint's ALPN gate will refuse every connection with
+                // NO_APPLICATION_PROTOCOL_ERROR until a later rebuild. Log it
+                // so the state is diagnosable at bind/reload time.
+                log.warn(sm.getString("quicheEndpoint.noAlpnProtocol", hostName));
             }
             QuicheBindings.quiche_config_set_initial_max_streams_uni(cfg,
                     INITIAL_MAX_STREAMS_UNI);
@@ -1015,8 +1030,11 @@ class QuicheCertificateManager {
      * @return The parsed chain, or {@code null} if it could not be read
      */
     X509Certificate[] parseChain(SSLHostConfigCertificate certificate) {
-        String certFile = certificate.getCertificateFile();
-        if (certFile == null || certFile.length() == 0) {
+        // Trim the configured paths exactly like buildConfig() does: a
+        // whitespace-padded path must not serve fine while the Manager/JMX and
+        // expiry views report the chain as unavailable, or vice versa.
+        String certFile = trimToNull(certificate.getCertificateFile());
+        if (certFile == null) {
             return null;
         }
         List<X509Certificate> chain;
@@ -1026,9 +1044,8 @@ class QuicheCertificateManager {
             log.warn(sm.getString("quicheEndpoint.certParseError", certFile), e);
             return null;
         }
-        String chainFile = certificate.getCertificateChainFile();
-        if (chainFile != null && chainFile.length() > 0 &&
-                chain.size() <= 1) {
+        String chainFile = trimToNull(certificate.getCertificateChainFile());
+        if (chainFile != null && chain.size() <= 1) {
             try {
                 chain.addAll(readCertificates(chainFile));
             } catch (IOException e) {

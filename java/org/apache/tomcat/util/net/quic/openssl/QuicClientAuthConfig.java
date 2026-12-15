@@ -24,12 +24,15 @@ import java.lang.foreign.ValueLayout;
 import java.security.KeyStore;
 import java.security.cert.CRL;
 import java.security.cert.CRLException;
+import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.PKIXBuilderParameters;
+import java.security.cert.X509CRL;
 import java.security.cert.X509CertSelector;
 import java.security.cert.X509Certificate;
 import java.util.Collection;
+import java.util.Enumeration;
 
 import javax.net.ssl.CertPathTrustManagerParameters;
 import javax.net.ssl.TrustManager;
@@ -80,7 +83,13 @@ import org.apache.tomcat.util.res.StringManager;
  * wrapper ({@code LocalCrlTrustManager}) after the chain has been validated
  * (never against the client certificate's CRL distribution points); a custom
  * trust manager owns the whole trust decision, so CRL configuration is
- * rejected for that path. OCSP is never
+ * rejected for that path. The Java-trust CRL check covers only the
+ * certificates the peer presents: an intermediate CA supplied by the
+ * configured truststore itself can join the validated PKIX path without being
+ * revocation-checked (the native path's {@code X509_V_FLAG_CRL_CHECK_ALL}
+ * checks the whole validated chain). A build-time warning names that
+ * limitation when a CRL is configured and the truststore holds candidate
+ * intermediates. OCSP is never
  * used, and {@code OPTIONAL_NO_CA} ignores trust and CRL settings because it
  * has no verified issuer chain. CRLs are fail-closed: a configured CRL must
  * load, and a missing or expired CRL fails the handshake.
@@ -112,6 +121,9 @@ public final class QuicClientAuthConfig {
     private static final StringManager sm =
             StringManager.getManager(QuicClientAuthConfig.class);
 
+    /** RFC 5280 deltaCRLIndicator extension OID (2.5.29.27). */
+    private static final String DELTA_CRL_OID = "2.5.29.27";
+
     /** The configured client-certificate verification mode. */
     public final SSLHostConfig.CertificateVerification verification;
 
@@ -120,8 +132,9 @@ public final class QuicClientAuthConfig {
      * configuration, kept for diagnostics/javadoc cross-reference only: the
      * transport consumes only verification, verificationDepth, javaTrust,
      * optionalNoCa, verifyStore, trustManager and clientCaNames. In
-     * particular truststorePassword is never read or logged; it is retained
-     * only because the snapshot is a faithful copy of the host config.
+     * particular the truststore password is never read or logged, so the
+     * snapshot does not retain it (reduces heap-dump exposure; the password
+     * stays only on the admin-managed SSLHostConfig).
      */
 
     /** The configured certificate verification chain depth. */
@@ -141,9 +154,6 @@ public final class QuicClientAuthConfig {
 
     /** The Java truststore provider, or {@code null}. */
     public final String truststoreProvider;
-
-    /** The Java truststore password, or {@code null}. */
-    public final String truststorePassword;
 
     /** The Java truststore algorithm, or {@code null}. */
     public final String truststoreAlgorithm;
@@ -208,7 +218,7 @@ public final class QuicClientAuthConfig {
             int verificationDepth, String caCertificateFile,
             String caCertificatePath, String truststoreFile,
             String truststoreType, String truststoreProvider,
-            String truststorePassword, String truststoreAlgorithm,
+            String truststoreAlgorithm,
             String trustManagerClassName, String certificateRevocationListFile,
             String certificateRevocationListPath, boolean revocationEnabled,
             boolean nativeTrust, boolean javaTrust, boolean optionalNoCa,
@@ -221,7 +231,6 @@ public final class QuicClientAuthConfig {
         this.truststoreFile = truststoreFile;
         this.truststoreType = truststoreType;
         this.truststoreProvider = truststoreProvider;
-        this.truststorePassword = truststorePassword;
         this.truststoreAlgorithm = truststoreAlgorithm;
         this.trustManagerClassName = trustManagerClassName;
         this.certificateRevocationListFile = certificateRevocationListFile;
@@ -265,6 +274,15 @@ public final class QuicClientAuthConfig {
         String caFile = trimToNull(hostConfig.getCaCertificateFile());
         String caPath = trimToNull(hostConfig.getCaCertificatePath());
         String truststoreFile = trimToNull(hostConfig.getTruststoreFile());
+        if (hostConfig.getTruststoreFile() != null && truststoreFile == null) {
+            // A whitespace-only truststoreFile is not a valid locator: the
+            // raw field makes SSLHostConfig.getTruststore() attempt I/O while
+            // every other locator treats blank as unset (trimToNull). Fail
+            // with an accurate diagnostic instead of the misleading
+            // "in-memory" trust-store load error further down.
+            throw new IllegalStateException(sm.getString(
+                    "quicClientAuth.blankTruststoreFile", hostName));
+        }
         String trustManagerClassName =
                 trimToNull(hostConfig.getTrustManagerClassName());
         String crlFile = trimToNull(hostConfig.getCertificateRevocationListFile());
@@ -292,7 +310,6 @@ public final class QuicClientAuthConfig {
                     caFile, caPath, truststoreFile,
                     trimToNull(hostConfig.getTruststoreType()),
                     trimToNull(hostConfig.getTruststoreProvider()),
-                    trimToNull(hostConfig.getTruststorePassword()),
                     trimToNull(hostConfig.getTruststoreAlgorithm()),
                     trustManagerClassName, crlFile, crlPath, revocationEnabled,
                     false, false, false, false, MemorySegment.NULL, null,
@@ -312,7 +329,6 @@ public final class QuicClientAuthConfig {
                     caFile, caPath, truststoreFile,
                     trimToNull(hostConfig.getTruststoreType()),
                     trimToNull(hostConfig.getTruststoreProvider()),
-                    trimToNull(hostConfig.getTruststorePassword()),
                     trimToNull(hostConfig.getTruststoreAlgorithm()),
                     trustManagerClassName, crlFile, crlPath, revocationEnabled,
                     false, false, true, false, MemorySegment.NULL, null,
@@ -395,7 +411,6 @@ public final class QuicClientAuthConfig {
                     caPath, truststoreFile,
                     trimToNull(hostConfig.getTruststoreType()),
                     trimToNull(hostConfig.getTruststoreProvider()),
-                    trimToNull(hostConfig.getTruststorePassword()),
                     trimToNull(hostConfig.getTruststoreAlgorithm()),
                     trustManagerClassName, crlFile, crlPath, revocationEnabled,
                     nativeTrust, javaTrust, false, crlCheckEnabled, store,
@@ -584,6 +599,19 @@ public final class QuicClientAuthConfig {
                     "quicClientAuth.trustStoreLoadFailed", hostName,
                     truststoreFile == null ? "none" : truststoreFile));
         }
+        if (crlFile != null) {
+            // LocalCrlTrustManager checks revocation only for the certificates
+            // the peer presents. Intermediates supplied by the truststore
+            // itself can join the validated PKIX path without a revocation
+            // check, unlike the native X509_V_FLAG_CRL_CHECK_ALL path; warn so
+            // operators can decide whether to keep such intermediates in the
+            // truststore while relying on CRLs.
+            int intermediates = countTruststoreIntermediates(trustStore);
+            if (intermediates > 0) {
+                log.warn(sm.getString("quicClientAuth.crlTruststoreIntermediates",
+                        hostName, Integer.valueOf(intermediates)));
+            }
+        }
         String algorithm = truststoreAlgorithm == null ? "PKIX" :
                 truststoreAlgorithm;
         // Reject a CRL with a non-PKIX trust-manager algorithm before parsing
@@ -598,6 +626,27 @@ public final class QuicClientAuthConfig {
         Collection<? extends CRL> crls = null;
         if (crlFile != null) {
             crls = getCRLs(crlFile);
+            // LocalCrlTrustManager evaluates every configured CRL as a
+            // complete CRL. A delta CRL only lists revocations since its base
+            // CRL, so treating it as complete would under-report revocations
+            // (a certificate revoked before the delta's coverage window would
+            // pass). OpenSSL's native path is delta-aware; this Java path is
+            // not, so reject delta CRLs fail-closed at build time.
+            for (CRL crl : crls) {
+                if (crl instanceof X509CRL x509Crl &&
+                        x509Crl.getExtensionValue(DELTA_CRL_OID) != null) {
+                    throw new IllegalStateException(sm.getString(
+                            "quicClientAuth.deltaCrlUnsupported", hostName,
+                            crlFile));
+                }
+            }
+            if (crls.isEmpty()) {
+                // An empty/certificate-free CRL file would otherwise pass the
+                // build and fail every non-self-signed client certificate at
+                // handshake time. Surface the misconfiguration at bind/reload.
+                throw new IllegalStateException(sm.getString(
+                        "quicClientAuth.emptyCrlFile", hostName, crlFile));
+            }
         }
         if ("PKIX".equalsIgnoreCase(algorithm)) {
             PKIXBuilderParameters params = new PKIXBuilderParameters(trustStore,
@@ -644,19 +693,59 @@ public final class QuicClientAuthConfig {
 
 
     /**
-     * Wraps the configured JSSE trust manager and evaluates revocation only
-     * against the configured local CRL file. The JDK's non-legacy PKIX
-     * revocation checker downloads CRLs from the CRL distribution points of
-     * the presented client certificate (synchronous HTTP(S) requests on the
-     * QUIC poll thread); this wrapper keeps the handshake network-free and
-     * fail-closed, matching the configured-CRL-only semantics documented on
-     * the class.
+     * Counts truststore entries that are CA certificates and not self-signed:
+     * candidate intermediates that PKIX path building may use without a
+     * subsequent revocation check (see the class javadoc). Diagnostics only;
+     * an unreadable entry is skipped.
+     *
+     * @param trustStore the loaded Java truststore
+     * @return the number of candidate intermediate CA entries
+     */
+    private static int countTruststoreIntermediates(KeyStore trustStore) {
+        int count = 0;
+        try {
+            Enumeration<String> aliases = trustStore.aliases();
+            while (aliases.hasMoreElements()) {
+                String alias = aliases.nextElement();
+                if (!trustStore.isCertificateEntry(alias)) {
+                    continue;
+                }
+                Certificate certificate = trustStore.getCertificate(alias);
+                if (!(certificate instanceof X509Certificate x509Certificate)) {
+                    continue;
+                }
+                if (x509Certificate.getBasicConstraints() >= 0 &&
+                        !x509Certificate.getSubjectX500Principal().equals(
+                                x509Certificate.getIssuerX500Principal())) {
+                    count++;
+                }
+            }
+        } catch (Exception e) {
+            if (log.isDebugEnabled()) {
+                log.debug("Unable to inspect the truststore for intermediate CAs", e);
+            }
+        }
+        return count;
+    }
+
+
+    /**
+     * Applies the configured CRLs on top of a JDK PKIX trust manager. Only the
+     * certificates in the chain presented by the peer are checked; a
+     * truststore-supplied intermediate that PKIX uses while building the
+     * validated path is not revocation-checked (see the class javadoc; the
+     * native path's {@code X509_V_FLAG_CRL_CHECK_ALL} covers the whole
+     * validated chain).
      * <p>
-     * The CRL file is trusted administrator configuration, so the check
-     * matches issuer names and serial numbers without re-verifying each CRL's
-     * signature. A certificate is accepted only when a currently valid CRL
-     * from the configured file covers its issuer; missing or expired coverage
-     * fails the handshake.
+     * The JDK's non-legacy PKIX revocation checker downloads CRLs from the CRL
+     * distribution points of the presented client certificate (synchronous
+     * HTTP(S) requests on the QUIC poll thread); this wrapper keeps the
+     * handshake network-free and fail-closed, matching the configured-CRL-only
+     * semantics documented on the class. The CRL file is trusted administrator
+     * configuration, so the check matches issuer names and serial numbers
+     * without re-verifying each CRL's signature. A certificate is accepted only
+     * when a currently valid CRL from the configured file covers its issuer;
+     * missing or expired coverage fails the handshake.
      */
     private static final class LocalCrlTrustManager implements X509TrustManager {
 

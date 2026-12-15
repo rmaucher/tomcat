@@ -22,6 +22,7 @@ import java.lang.foreign.ValueLayout;
 import java.lang.ref.Cleaner;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
+import java.security.cert.X509Certificate;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -86,6 +87,15 @@ public class QuicheConnectionWrapper implements QuicConnection {
     private final Set<CidKey> cids = ConcurrentHashMap.newKeySet();
 
     /**
+     * The client-chosen original destination connection ID (ODCID) that opened
+     * this connection, or {@code null} when no ODCID mapping was registered.
+     * Used by the demux path to drop a first Initial that collides with this
+     * ODCID but arrives from a different peer address (a different connection
+     * attempt reusing the same attacker-choosable ODCID).
+     */
+    private volatile CidKey originalDcidKey;
+
+    /**
      * Stable identifier of this connection for the ServletConnection API,
      * taken from the first connection ID registered for the connection. The
      * set of connection IDs can change over the connection lifetime; the
@@ -107,6 +117,25 @@ public class QuicheConnectionWrapper implements QuicConnection {
      * callers must treat it as "no usable SNI".
      */
     private volatile String sniHostName;
+
+    /**
+     * Cached peer certificate chain for this connection, resolved when a TLS
+     * request attribute first asks for it. quiche 0.30.1 exposes only the
+     * peer's leaf certificate, so the chain has at most one element. Peer
+     * certificates cannot change during a connection, so the cache needs no
+     * invalidation and dies with this wrapper. {@code null} means "resolved
+     * but unavailable" (native read/parse failure, or over the size ceiling);
+     * an empty array means "the peer sent no certificate". The array is
+     * replaced atomically; the accessors clone it so a caller cannot mutate
+     * the cache.
+     */
+    private volatile X509Certificate[] cachedPeerCerts;
+
+    /**
+     * Whether {@link #cachedPeerCerts} has been resolved. Kept separately
+     * because a cached {@code null} is authoritative.
+     */
+    private volatile boolean peerCertsResolved;
 
     /**
      * Remote address (client).
@@ -372,6 +401,28 @@ public class QuicheConnectionWrapper implements QuicConnection {
 
 
     /**
+     * Returns the client-chosen original destination connection ID key for
+     * this connection, or {@code null} if none is tracked.
+     *
+     * @return The original DCID key
+     */
+    CidKey getOriginalDcidKey() {
+        return originalDcidKey;
+    }
+
+
+    /**
+     * Records the client-chosen original destination connection ID key for
+     * this connection.
+     *
+     * @param key The original DCID key
+     */
+    void setOriginalDcidKey(CidKey key) {
+        originalDcidKey = key;
+    }
+
+
+    /**
      * Clears the connection ID key set after teardown.
      */
     void clearCids() {
@@ -396,6 +447,49 @@ public class QuicheConnectionWrapper implements QuicConnection {
      */
     public void setNegotiatedProtocol(String protocol) {
         this.negotiatedProtocol = protocol;
+    }
+
+
+    /**
+     * Returns the cached peer certificate chain (defensive clone).
+     *
+     * @return the cached chain (possibly empty), or {@code null} when the
+     *         chain was resolved as unavailable
+     */
+    X509Certificate[] getCachedPeerCerts() {
+        X509Certificate[] certs = cachedPeerCerts;
+        return certs == null ? null : certs.clone();
+    }
+
+
+    /**
+     * Caches the resolved peer certificate chain (defensive copy).
+     *
+     * @param peerCerts the chain, or {@code null} when unavailable
+     */
+    void setCachedPeerCerts(X509Certificate[] peerCerts) {
+        this.cachedPeerCerts = peerCerts == null ? null : peerCerts.clone();
+    }
+
+
+    /**
+     * Whether the peer certificate chain has been resolved (including a
+     * cached null result).
+     *
+     * @return {@code true} once a read has completed
+     */
+    boolean isPeerCertsResolved() {
+        return peerCertsResolved;
+    }
+
+
+    /**
+     * Marks the peer certificate chain resolved.
+     *
+     * @param resolved whether the cache is authoritative
+     */
+    void setPeerCertsResolved(boolean resolved) {
+        this.peerCertsResolved = resolved;
     }
 
 
@@ -429,6 +523,14 @@ public class QuicheConnectionWrapper implements QuicConnection {
             try {
                 result = endpoint.callOnPollThread(this, this::readSniHostNameCached);
             } catch (Throwable t) {
+                Throwable fatal = endpoint.recordFatalBindingFailure(
+                        "getSniHostName", t);
+                if (fatal != null) {
+                    // A broken binding must fail the generation closed rather
+                    // than silently degrading to "no SNI" (matching the
+                    // ngtcp2 and OpenSSL backends).
+                    throw (Error) fatal;
+                }
                 ExceptionUtils.handleThrowable(t);
                 // The poll thread is not (or no longer) reachable: the SNI
                 // host name is not critical, report "no SNI".
@@ -547,6 +649,13 @@ public class QuicheConnectionWrapper implements QuicConnection {
                 return null;
             });
         } catch (Throwable t) {
+            Throwable fatal = endpoint.recordFatalBindingFailure("failConnection", t);
+            if (fatal != null) {
+                // A broken binding must fail the generation closed rather than
+                // silently degrading the close path (matching the ngtcp2 and
+                // OpenSSL backends).
+                throw (Error) fatal;
+            }
             ExceptionUtils.handleThrowable(t);
             // The hop did not run (or did not complete in time). Mark the
             // close JVM-side and wake the loop: its teardown sweep picks up
@@ -715,7 +824,11 @@ public class QuicheConnectionWrapper implements QuicConnection {
 
     /**
      * Frees the native quiche_conn, atomically and at most once per attempt.
-     * Both explicit cleanup and the Cleaner call this. A failed free leaves
+     * Explicit cleanup paths call this method; the Cleaner's {@code State}
+     * applies the same compare-and-set protocol inline (it holds only the
+     * pointer and the shared free state, not this wrapper) with one bounded
+     * retry, so a failed free is retried exactly once more by the last
+     * practical cleaner pass. A failed free leaves
      * {@link #FREE_STATE_FAILED}; a later explicit call (or the Cleaner) may
      * retry it, while a successful or concurrent call is a no-op.
      * <p>
@@ -1207,8 +1320,9 @@ public class QuicheConnectionWrapper implements QuicConnection {
      * in one native {@code quiche_conn_stream_send()} call. Must be called
      * on the QUIC poll thread (quiche connections are not thread-safe), or by
      * the stop thread's shutdown-drain after the poll loop has stopped (the
-     * OpenSSL wrapper documents the same extension; ngtcp2's shutdown drain
-     * does not flush protocol data).
+     * same extension applies to all three backends: the ngtcp2 stop drain can
+     * also reach its writeToStream() through the readable sweep and
+     * protocol-data flush).
      * <p>
      * As required by the {@link QuicConnection#writeToStream} contract, the
      * buffer's position is advanced by exactly the number of accepted bytes.
@@ -1243,8 +1357,12 @@ public class QuicheConnectionWrapper implements QuicConnection {
             writeScratch = new byte[Math.max(len, 1024)];
         }
         byte[] bytes = writeScratch;
-        data.get(bytes, 0, len);
+        // Resolve and cast the stream before advancing the caller's buffer:
+        // a stream-type contract violation must not leave the position
+        // advanced, because the position-restoring try below only covers
+        // native write failures.
         QuicheStreamWrapper s = (QuicheStreamWrapper) stream;
+        data.get(bytes, 0, len);
         if (isClosed() || isFreed() || s.isFreed() || s.isDeregistered()) {
             // The connection/stream went away while the caller held the data:
             // consume the buffer so the protocol stops retrying it, rather
@@ -1343,8 +1461,10 @@ public class QuicheConnectionWrapper implements QuicConnection {
             }
         } catch (RuntimeException | Error t) {
             // A native call failed before accepting anything: restore the
-            // contract-visible position so the caller's queued data survives
-            // (mirrors the ngtcp2 and OpenSSL wrappers).
+            // contract-visible position so the caller's queued data survives.
+            // This matches the ngtcp2 wrapper's catch-all; the OpenSSL
+            // wrapper is trivially compliant because it advances the position
+            // only after the native call returns.
             data.position(startPos);
             throw t;
         }
@@ -1368,15 +1488,33 @@ public class QuicheConnectionWrapper implements QuicConnection {
         if (connManager == null) {
             return;
         }
-        long streamId = stream.getStreamId();
-        if (streamId < 3 || (streamId & 3) != 3) {
+        int index = serverUniStreamIndex(stream.getStreamId());
+        if (index < 0) {
             return;
+        }
+        connManager.serverUniStreamClosed(this, index);
+    }
+
+
+    /**
+     * Derives the protocol-visible index of a server-initiated unidirectional
+     * stream from its QUIC stream ID (RFC 9000 Section 2.1): server-uni IDs
+     * are 3 mod 4, and the index is {@code (id - 3) / 4}.
+     *
+     * @param streamId The QUIC stream ID
+     *
+     * @return The non-negative index, or -1 if the ID is not a server-initiated
+     *         unidirectional stream or the index overflows an int
+     */
+    static int serverUniStreamIndex(long streamId) {
+        if (streamId < 3 || (streamId & 3) != 3) {
+            return -1;
         }
         long index = (streamId - 3) / 4;
         if (index > Integer.MAX_VALUE) {
-            return;
+            return -1;
         }
-        connManager.serverUniStreamClosed(this, (int) index);
+        return (int) index;
     }
 
 
@@ -1484,6 +1622,11 @@ public class QuicheConnectionWrapper implements QuicConnection {
      * when that loop is not running, on a lifecycle/shutdown/worker thread
      * (start or unbind cleanup, the stop thread, or the last handler worker
      * after the mailbox has closed).
+     * <p>
+     * Balancing the discarded waiters' references here does not complete a
+     * deferred native free (it does not route through the
+     * finishStreamDispatch() zero-check); a caller that defers or may defer the
+     * free must drive it itself (freeConnectionOrDefer()/freeConnOnce()).
      */
     public void closeAllStreams() {
         int discardedWaiters = 0;

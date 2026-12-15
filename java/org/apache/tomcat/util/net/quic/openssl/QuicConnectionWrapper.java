@@ -1245,7 +1245,7 @@ public class QuicConnectionWrapper implements QuicConnection {
 
     /**
      * Writes the remaining bytes of the given buffer to the provided stream in
-     * a single native {@code SSL_write_ex(2)} call (through the endpoint's
+     * a single native {@code SSL_write_ex2} call (through the endpoint's
      * shared write kernel), allocating the native buffers from a confined
      * arena. This keeps the {@code java.lang.foreign} and {@code QuicBindings}
      * usage behind this wrapper so callers (e.g. the HTTP/3 protocol layer) do

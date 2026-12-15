@@ -28,13 +28,18 @@ final class QuicPlatformUnavailable extends QuicPlatformSupport {
 
     /**
      * A label for the unavailable platform: an OS name, the rejected
-     * selector request, or a {@code PlatformId} name (diagnostics only).
+     * selector request, a {@code PlatformId} name, or an empty string when
+     * the platform class could not be loaded (diagnostics only).
      */
     private final String platformLabel;
     private final String arch;
     private final String reason;
 
     QuicPlatformUnavailable(String platformLabel, String arch, String reason) {
+        // The selector always passes non-null label/arch values (OS name,
+        // override text, literal or enum name); only reason is optional. A
+        // hypothetical null label/arch would render as "null" in name()
+        // without throwing, so no guard is needed here.
         this.platformLabel = platformLabel;
         this.arch = arch;
         // A custom platform class may report itself unavailable without a

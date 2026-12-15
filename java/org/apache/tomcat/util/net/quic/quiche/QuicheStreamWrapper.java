@@ -86,7 +86,9 @@ public class QuicheStreamWrapper implements QuicStream {
 
     /**
      * The read buffer. Grows on demand for identified client unidirectional
-     * streams (see growReadBuffer()); confined to the QUIC poll thread.
+     * streams (see growReadBuffer()). All mutations are confined to the QUIC
+     * poll thread; {@link #hasBufferedReadData()} may read its position from
+     * worker threads as a racy-but-harmless hint (see that method's javadoc).
      */
     private ByteBuffer readBuffer;
 
@@ -293,11 +295,15 @@ public class QuicheStreamWrapper implements QuicStream {
      * currently buffered (put mode). Called on the poll thread only, before
      * the buffered bytes are handed to the protocol manager.
      *
-     * @param newCapacity The new capacity; must exceed the current capacity
+     * @param newCapacity The new capacity; ignored when not larger than the
+     *                    current capacity (the method is a no-op then)
      */
     void growReadBuffer(int newCapacity) {
-        ByteBuffer grown = ByteBuffer.allocate(newCapacity);
         ByteBuffer current = readBuffer;
+        if (current == null || newCapacity <= current.capacity()) {
+            return;
+        }
+        ByteBuffer grown = ByteBuffer.allocate(newCapacity);
         current.flip();
         grown.put(current);
         readBuffer = grown;

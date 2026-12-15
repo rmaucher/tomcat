@@ -1310,3 +1310,118 @@ The fixed tree is within the run-to-run spread of the control (means about
 HTTP/3 suites pass on all three endpoints (666/0/0 each), including the
 existing late-reset, second-HEADERS-after-response and after-response-scan
 tests.
+
+## 29. Post-remediation all-endpoint performance check (2026-12-14)
+
+A quick regression check covered the complete HTTP/3 review/fix series on
+top of parent `0414bb04a2` (the upstream merge before the unpushed review,
+defect and Tier 1/Tier 2 fixes). Current and parent `tomcat-coyote.jar` and
+`tomcat-coyote-ffm.jar` were built from their respective trees (parent in a
+clean worktree), swapped into the `/home/opencode/tomcat-http3` benchmark
+base, and the server was restarted between variants. The documented `8x25`
+load case (`connections=8`, `streams=25`, `procs=8`, 3 s warm-up, 12 s
+window) was run after a `1x32` JVM-warming run; one explicit current run was
+also taken without the warm-up. Host load average ranged from about 20 to 39
+during the runs, with the unrelated `maya-ds4` model server at about
+1,490 % CPU (roughly 15 cores of the 24-core host), well inside the
+shared-host caveat in Section 2. All measured runs had zero errors.
+
+Fast-generation results (the slow-mode generations discussed below are host
+state, not a variant result):
+
+| endpoint | variant | runs (rps) | us/req | report |
+|---|---|---:|---:|---|
+| OpenSSL | current | 116,754.2 / 118,261.3 | 8.5 / 8.4 | Section 28 current 119,025.8 / 8.4 |
+| OpenSSL | parent `0414bb04a2` | 118,600.8 / 119,120.5 | 8.4 / 8.3 | Section 28 parent 120,786.7 / 8.2 |
+| quiche | current | 91,594.1 / 91,739.9 | 10.8 / 10.8 | Section 24 91,528.0 / 10.8 |
+| quiche | parent `0414bb04a2` | 91,134.7 / 91,731.6 | 10.9 / 10.8 | Section 28 91,208.7 / 10.9 |
+| ngtcp2 | current | 84,282.1 / 81,278.8 | 11.7 / 12.2 | Section 25 83,924.4 / 11.8 |
+| ngtcp2 | parent `0414bb04a2` | 82,643.2 / 82,351.7 | 12.0 / 12.0 | Section 28.3 fixed ~81.7k / 12.05 |
+
+The current tree is within 0.2-1 % of its parent on OpenSSL, 0.4 % faster
+on quiche and 0.3 % faster in mean rps on ngtcp2 (0.05-0.1 µs/req lower),
+all inside the shared-host run-to-run spread. Against the report, OpenSSL is
+about 1-2 % below the Section 28 current number but the parent measured in
+the same window is also 1.4 % below it; quiche matches Sections 24/28 and
+ngtcp2 sits inside the documented 81.7-83.9k / 11.8-12.1 spread. No
+measurable regression attributable to the unpushed changes was found.
+
+### 29.1 Host slow-mode diagnosis
+
+Several fresh server generations measured 11-13k rps / 16-17 ms p50 with
+poller CPU around 29 %, JVM CPU around 65 % and client CPU around 14 %:
+both client and server were idle while each request waited about 15 ms.
+That mode hit **both variants**, including the parent (`par-2` measured
+11,822.3 rps / 16.14 ms), so it is not a code effect. The same current jars
+later measured 116.8k / 8.5 and 118.3k / 8.4, and the parent 118.6-119.1k /
+8.3-8.4 in adjacent windows. The slow windows coincide with the
+`maya-ds4` model server saturating about 15 cores; the endpoints' single
+poller thread and the client processes are periodically descheduled by the
+shared host, producing the uniform ~15 ms latency. Two generations also
+failed the harness's poller-thread discovery (`poller thread not found`) and
+produced no result; that is a benchmark-harness startup/stop race, not a
+server failure.
+
+The benchmark base's original `tomcat-coyote.jar`, `tomcat-coyote-ffm.jar`
+and `conf/server.xml` were restored afterwards. Raw shards are in
+`/home/opencode/h3bench/` (`out.*` for the runs above) and the run logs are
+`/tmp/opencode/h3-perf.log`, `h3-ossl-recheck.log` and `h3-gen-sample.log`.
+
+## 30. Post-remediation all-endpoint regression check (2026-12-15)
+
+A quick regression check covered the unpushed remediation commits applied on top of
+parent `df77c7eaef` (`Remove defects`). Current and parent `tomcat-coyote.jar` and
+`tomcat-coyote-ffm.jar` were built from their respective trees (parent in a clean
+worktree), swapped into the `/home/opencode/tomcat-http3` benchmark base, and the
+server was restarted between variants. The documented `8x25` load case
+(`connections=8`, `streams=25`, `procs=8`, 3 s warm-up, 12 s window) was run after
+a `1x32` JVM-warming run; current and parent variants were interleaved per
+endpoint. Host load average ranged from about 8 to 36 during the runs, with the
+unrelated `maya-ds4` model server at about 1,800 % CPU (roughly 18 cores of the
+24-core host) at the start, within the shared-host caveat in Section 2. All
+retained runs had zero errors.
+
+| endpoint | variant | runs (rps) | mean rps | us/req | poller % |
+|---|---|---:|---:|---:|---:|
+| OpenSSL | current | 118,219.9 / 118,105.4 | 118,162.7 | 8.4 / 8.4 | 99.17 / 99.00 |
+| OpenSSL | parent `df77c7eaef` | 117,293.7 / 118,226.4 / 118,001.8 | 117,840.6 | 8.5 / 8.4 / 8.4 | 99.33 / 98.92 / 99.08 |
+| quiche | current | 91,574.4 / 91,414.5 | 91,494.5 | 10.9 / 10.8 | 99.67 / 99.17 |
+| quiche | parent `df77c7eaef` | 91,812.3 / 91,617.8 | 91,715.1 | 10.8 / 10.8 | 99.17 / 99.17 |
+| ngtcp2 | current | 83,495.4 / 83,805.2 | 83,650.3 | 11.8 / 11.8 | 98.83 / 99.17 |
+| ngtcp2 | parent `df77c7eaef` | 83,710.1 / 84,809.3 | 84,259.7 | 11.8 / 11.7 | 98.75 / 98.92 |
+
+The current tree is within 0.3 % of its parent on OpenSSL (mean rps 118.16k versus
+117.84k, 0.03 us/req lower), 0.24 % below on quiche (91.49k versus 91.72k, 0.05
+us/req higher) and 0.7 % below on ngtcp2 (83.65k versus 84.26k) with identical
+us/req (11.8 versus 11.75); the ngtcp2 ranges overlap (83.5-83.8k current versus
+83.7-84.8k parent) and sit inside the documented spread (Sections 8-11 and 18-29:
+about 81.7-84.3k rps / 11.7-12.2 us/req). Against the report, OpenSSL matches
+Sections 28/29 (117-119k / 8.3-8.5), quiche matches Sections 24/28/29 (91.2-91.7k
+/ 10.8) and ngtcp2 sits inside its documented range. No measurable regression
+attributable to the unpushed commits was found.
+
+Two OpenSSL current runs were discarded as host state rather than variant results:
+one measured the documented Section 29.1 slow mode (12,684.3 rps / 23.8 us/req,
+poller 30.16 %, client 14.7 %, p50 14.85 ms) and one ran during a load spike to
+about 36 (97,126.0 rps / 10.0 us/req, p99 17.51 ms versus 3.5-4.0 ms on the
+adjacent parent runs). The clean interleaved pairs above, taken at comparable
+load, show parity. A few generations also failed the harness's poller-thread
+discovery (`poller thread not found`) — the benchmark-harness startup/stop race
+noted in Section 29.1, not a server failure; the recheck waits for the poller
+thread after bind, and all retained runs are clean.
+
+The unpushed commits add no steady-state request-path work on any transport. The
+OpenSSL changes are the closed-mailbox stream-free lock (shutdown only), the
+peer-certificate cache publication ordering (TLS attribute reads only), the
+close(2) diagnostic (per socket close), and fatal-error rethrow in syscall catch
+paths. The ngtcp2 changes add a branch per coalesced-chunk drain plus a defensive
+append bound in the receive path (the 70-byte benchmark responses fill and drain
+each chunk, so the in-place compaction is not taken), the poll-thread TLS
+parse/cache (TLS attribute reads only) and the `writeToStream` catch-all (error
+path only). The quiche changes are a debug log when the GRO cap binds and
+dead-code/comment removal. Poller and JVM CPU match the parent variants at the
+server-bound shape (poller about 99 %, JVM about 460-470 %). Raw shards are
+`/home/opencode/h3bench/out.openssl-*`, `out.quiche-*`, `out.ngtcp2-*` and
+`out.ossl-*`; run logs are `/tmp/opencode/h3-regression.log`,
+`h3-ossl-recheck2.log` and `h3-ossl-ab3.log`. The benchmark base's original jars
+and connector configuration were restored afterwards.

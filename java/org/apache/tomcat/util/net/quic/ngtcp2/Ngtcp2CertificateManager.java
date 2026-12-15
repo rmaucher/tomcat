@@ -25,6 +25,7 @@ import java.util.function.Function;
 import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 
+import org.apache.tomcat.util.ExceptionUtils;
 import org.apache.tomcat.util.net.SSLHostConfig;
 import org.apache.tomcat.util.net.SSLHostConfigCertificate;
 import org.apache.tomcat.util.net.openssl.panama.CertificateLoader;
@@ -127,21 +128,29 @@ final class Ngtcp2CertificateManager {
         AtomicBoolean ownershipTransferred = new AtomicBoolean(false);
         try {
             delegate.swapConfig(config.config, config.reason, ownershipTransferred);
-        } catch (IllegalArgumentException e) {
-            if (!ownershipTransferred.get()) {
+        } catch (Throwable t) {
+            // Any failure escaping swapConfig before ownership transfer (a
+            // rejected cipher policy, or an unexpected RuntimeException) leaves
+            // the staged native snapshot in this caller's ownership and would
+            // leak it unless released here; once the snapshot is installed
+            // (ownershipTransferred) a later failure (freeing the previous
+            // generation, applying PSK options) must not discard the live
+            // configuration. The released-manager IllegalStateException is the
+            // exception: swapConfig freed the snapshot itself before throwing.
+            // The installed-configuration check also covers the tiny window in
+            // which an asynchronous VM error lands between swapConfig's
+            // certConfig assignment and the ownership-flag write: the snapshot
+            // is then live even though the flag still reads false, so it must
+            // not be freed (a leak on that path is strictly better than a
+            // native use-after-free of the live configuration). This mirrors
+            // the OpenSSL endpoint's swap task.
+            if (!ownershipTransferred.get() &&
+                    !(t instanceof IllegalStateException) &&
+                    !delegate.isInstalledConfig(config.config)) {
                 discardPrepared(config);
             }
-            throw e;
-        } catch (Error e) {
-            // An Error escaping swapConfig (for example a VM error during the
-            // cipher-policy check) before ownership transfer would leak the
-            // staged native snapshot (X509/EVP_PKEY plus its arena). Release
-            // it before propagating, mirroring the OpenSSL endpoint's swap
-            // task.
-            if (!ownershipTransferred.get()) {
-                discardPrepared(config);
-            }
-            throw e;
+            ExceptionUtils.handleThrowable(t);
+            throw t;
         }
     }
 

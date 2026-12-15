@@ -98,16 +98,24 @@ final class Ngtcp2Wakeup {
     private final int wakeFd;
     private final MemorySegment pollfds;
     /**
-     * Shared 8-byte scratch holding the value written to / read from the
-     * eventfd counter. {@link #kick()} writes the current content and
-     * {@link #consumeWake()} overwrites it with the value the kernel returns
-     * before restoring the constant 1; the value itself carries no meaning
-     * (eventfd wakes on any non-zero write). Concurrent kicks are serialized
-     * by this object's monitor, and consumeWake() is poll-thread-only; a kick
-     * landing between consumeWake()'s read and its restore adds the observed
-     * (always positive) count, which only inflates the kernel counter.
+     * Shared 8-byte scratch holding the constant value written to the eventfd
+     * counter by {@link #kick()} (always 1; eventfd wakes on any non-zero
+     * write). Concurrent kicks are serialized by this object's monitor. The
+     * kernel never writes this segment: {@link #consumeWake()} drains into the
+     * dedicated {@link #wakeScratch} segment, so a racing kick can never feed
+     * the drained aggregate back into the kernel counter (the hazard both
+     * sibling wakeups avoid).
      */
     private final MemorySegment counter;
+
+    /**
+     * Dedicated 8-byte read destination for {@link #consumeWake()}. Reading
+     * the drained eventfd count into the segment kick() writes from would let
+     * a racing kick feed the aggregate back into the kernel counter
+     * (compounding inflation); both sibling wakeups use a dedicated scratch
+     * for this reason. Poll-thread-only.
+     */
+    private final MemorySegment wakeScratch;
 
     /**
      * Set by {@link #close()} so a racing {@link #kick()} (whose caller read
@@ -120,11 +128,10 @@ final class Ngtcp2Wakeup {
     private volatile boolean closed;
 
     /**
-     * Whether {@code close(2)} actually released the eventfd. A failed close
-     * must not be recorded as released, otherwise the descriptor would leak
-     * for the lifetime of the JVM (the previous code set {@link #closed}
-     * before the close and made the method non-retryable). Guarded by this
-     * instance's monitor together with {@link #closed}.
+     * Whether the close(2) attempt has run for the eventfd. A failed close is
+     * deliberately not retried (see close()): retrying could close a
+     * descriptor number the kernel already reused. Guarded by this instance's
+     * monitor together with {@link #closed}.
      */
     private boolean fdReleased;
 
@@ -150,8 +157,15 @@ final class Ngtcp2Wakeup {
             throw e;
         }
         if (fd < 0) {
+            // Capture errno before anything else can overwrite it (the
+            // arena close below runs native code); the errno-augmented
+            // message mirrors the quiche and OpenSSL wakeup twins and makes
+            // fd-exhaustion diagnosis possible.
+            int errno = Ngtcp2Bindings.errno();
             arena.close();
-            throw new IOException(sm.getString("ngtcp2Endpoint.wakeupCreateError"));
+            throw new IOException(sm.getString(
+                    "ngtcp2Endpoint.wakeupCreateErrnoError",
+                    Integer.valueOf(errno)));
         }
         this.wakeFd = fd;
         try {
@@ -164,6 +178,7 @@ final class Ngtcp2Wakeup {
                     SLOT_WAKE * POLLFD_SIZE + EVENTS_OFFSET, POLLIN);
             this.counter = arena.allocate(ValueLayout.JAVA_LONG);
             counter.set(ValueLayout.JAVA_LONG, 0, 1L);
+            this.wakeScratch = arena.allocate(ValueLayout.JAVA_LONG);
         } catch (RuntimeException | Error e) {
             // The wakeup object was never published, so the bind cleanup
             // cannot close the eventfd or the shared arena. Release both
@@ -216,9 +231,11 @@ final class Ngtcp2Wakeup {
                 Ngtcp2Bindings.write(wakeFd, counter, Long.BYTES);
             } catch (Throwable t) {
                 // Defensive: the fd should be open while the monitor is held.
-                // The kick is deliberately not retried on EINTR: a lost kick
-                // only delays queued work to the next bounded poll wait, so
-                // retrying would add complexity for no correctness gain.
+                // The kick is deliberately not retried: an eventfd write never
+                // blocks or returns EINTR, and any other failure means the
+                // wake primitive is unusable. A lost kick only delays queued
+                // work to the next bounded poll wait, so retrying would add
+                // complexity for no correctness gain.
                 ExceptionUtils.handleThrowable(t);
                 if (log.isDebugEnabled()) {
                     log.debug(sm.getString("ngtcp2Endpoint.wakeupKickFailed"), t);
@@ -252,6 +269,13 @@ final class Ngtcp2Wakeup {
      *         spin the CPU).
      */
     int await(long timeoutMs) {
+        // The wake primitive is released only after the poll loop has stopped,
+        // but guard the native segments anyway: a violated close-after-loop
+        // contract must fail the wait (-1) instead of touching memory from a
+        // released arena (the quiche and OpenSSL twins have the same guard).
+        if (closed) {
+            return -1;
+        }
         // A very large finite timeout must not overflow the nanosecond
         // deadline: saturate instead, as the OpenSSL original does.
         long deadline = 0;
@@ -349,26 +373,19 @@ final class Ngtcp2Wakeup {
      * {@link #await(long)} returns immediately.
      */
     void consumeWake() {
+        if (closed) {
+            // Released wake primitive: nothing can be legitimately pending.
+            return;
+        }
         try {
-            Ngtcp2Bindings.read(wakeFd, counter, Long.BYTES);
+            // Drain into the dedicated scratch: the kernel never touches the
+            // segment kick() writes from, so a racing kick cannot feed the
+            // drained aggregate back into the kernel counter.
+            Ngtcp2Bindings.read(wakeFd, wakeScratch, Long.BYTES);
         } catch (Throwable t) {
-            // Restore the counter before propagating, but never let a restore
-            // failure mask the read failure: the endpoint's fatal-binding
-            // classifier walks the cause chain for the AssertionError the
-            // binding wraps a broken downcall in.
-            try {
-                counter.set(ValueLayout.JAVA_LONG, 0, 1L);
-            } catch (Throwable restoreFailure) {
-                t.addSuppressed(restoreFailure);
-            }
             ExceptionUtils.handleThrowable(t);
             throw new AssertionError("should not reach here", t);
         }
-        // eventfd read() overwrites the counter buffer with the accumulated
-        // count. kick() writes that buffer as the next increment, so leaving
-        // the observed count in place makes batches of kicks multiply the
-        // kernel counter. Restore the constant one used by every kick.
-        counter.set(ValueLayout.JAVA_LONG, 0, 1L);
     }
 
 
@@ -387,15 +404,18 @@ final class Ngtcp2Wakeup {
         if (closed && fdReleased) {
             return;
         }
-        // Stop kicks first; the descriptor release below is retried on later
-        // calls until close(2) actually succeeds.
+        // Stop kicks first. A failed close(2) is deliberately not retried:
+        // Linux may already have released the descriptor when close reports
+        // failure (EINTR), and a retry could then close an unrelated
+        // descriptor number the kernel reused. Mark the descriptor released
+        // and log; the bounded one-descriptor leak in this effectively
+        // impossible case is preferable to closing a reused descriptor.
         closed = true;
         if (!fdReleased) {
+            fdReleased = true;
             int closeFailure = 0;
             try {
-                if (Ngtcp2Bindings.close(wakeFd) == 0) {
-                    fdReleased = true;
-                } else {
+                if (Ngtcp2Bindings.close(wakeFd) != 0) {
                     closeFailure = Ngtcp2Bindings.errno();
                 }
             } catch (Throwable t) {

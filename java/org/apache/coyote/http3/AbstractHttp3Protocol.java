@@ -86,9 +86,9 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
     private static final String ALPN_NAME = Constants.PROTOCOL_NAME;
 
     /**
-     * Cached immutable ALPN identifier array. The QUIC endpoint's ALPN gate
-     * reads this on every poll event and handshake, so it must not be
-     * reallocated per call; callers must not modify it.
+     * Cached ALPN identifier array. The QUIC endpoint's ALPN gate reads this
+     * on every poll event and handshake, so it must not be reallocated per
+     * call; it is shared, so callers must not modify it.
      */
     private static final String[] ALPN_IDENTIFIERS = new String[] { ALPN_NAME };
 
@@ -858,8 +858,12 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
         // The parser rebuild is not atomic with concurrent relaxed-character
         // changes: a request racing the update can briefly observe a parser
         // built from one old and one new value. The race is benign and
-        // self-healing (the next update rebuilds both), and the HTTP/1.1
-        // counterpart has the same property.
+        // self-healing (the next update rebuilds both). This mutable-parser
+        // design is specific to the HTTP/3 parser attributes
+        // (setRelaxedPathChars()/setRelaxedQueryChars() and their getters);
+        // the HTTP/1.1 processor builds its parser once during init() and
+        // never rebuilds it on property changes, so it does not share this
+        // property.
         this.httpParser = new HttpParser(relaxedPathChars, relaxedQueryChars);
     }
 

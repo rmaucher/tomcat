@@ -19,6 +19,7 @@ package org.apache.tomcat.util.net.quic.ngtcp2;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.util.Arrays;
+import java.util.Objects;
 
 /**
  * Immutable key for a QUIC connection ID, used for the endpoint's CID to
@@ -53,7 +54,8 @@ final class CidKey {
                     "CID length " + length + " outside 0..20");
         }
         byte[] cid = new byte[length];
-        MemorySegment.copy(buffer, ValueLayout.JAVA_BYTE, 0, cid, 0, length);
+        MemorySegment.copy(Objects.requireNonNull(buffer, "buffer"),
+                ValueLayout.JAVA_BYTE, 0, cid, 0, length);
         this.cid = cid;
     }
 

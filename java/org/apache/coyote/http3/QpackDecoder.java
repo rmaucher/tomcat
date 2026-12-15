@@ -242,7 +242,8 @@ public class QpackDecoder {
         if (value > Integer.MAX_VALUE) {
             // RFC 9204 Section 7.4 - see QpackValueTooLargeException.
             throw new QpackValueTooLargeException(
-                    sm.getString("qpack.integerOverflow"));
+                    sm.getString("qpack.integerOverflow"), value,
+                    Integer.MAX_VALUE);
         }
         return (int) value;
     }
@@ -880,7 +881,8 @@ public class QpackDecoder {
                 emitNameRefEntry(index, isStatic, value, emitter);
             } else if ((b & 0xE0) == 0x20) {
                 // 001 N H NameLen(3+): Literal Field Line with Literal Name (Section 4.5.6)
-                // The name is a 4-bit prefix string literal: H flag (bit 3) + 3-bit prefix length.
+                // Name length is an iRP with a 3-bit prefix; the first byte also
+                // carries the H flag at bit 3 (and the ignored N bit at bit 4).
                 boolean huffman = (b & 0x08) != 0;
                 int nameLen = decodeIrpIntRest(buffer, 3, b);
                 if (nameLen == -1 || buffer.remaining() < nameLen) {
@@ -1127,11 +1129,17 @@ public class QpackDecoder {
      *
      * @param encoded The encoded insert count (iRP m=8 value)
      * @return The Required Insert Count, or -1 if the value could not have
-     *         been produced by a conformant encoder. When the encoder stream
-     *         lags by more than MaxEntries inserts, the encoding is ambiguous
-     *         (RFC 9204 Section 2.2.1 allows such lag, which is why blocked
-     *         streams exist): the smallest candidate count is returned so the
-     *         caller blocks the stream instead of failing the connection.
+     *         been produced by a conformant encoder. An encoding that is
+     *         ambiguous because the encoder stream lags by more than
+     *         MaxEntries inserts returns the smallest candidate count (which
+     *         is above TotalNumberOfInserts), so the caller blocks the stream
+     *         instead of failing the connection: this is a deliberate,
+     *         documented deviation from RFC 9204 Section 4.5.1.1, which
+     *         requires a {@code QPACK_DECOMPRESSION_FAILED} connection error
+     *         for such an encoding. Blocked streams exist precisely to
+     *         tolerate encoder-stream lag, and the deviation is bounded by
+     *         the blocked-stream wait. Pinned by
+     *         testLaggedEncoderStreamBlocksAmbiguousInsertCount.
      *         Long because the count lives in the unbounded absolute index
      *         space of RFC 9204 Section 3.2.4 (TotalNumberOfInserts never
      *         decreases, so it grows past 2^31 on connections with more than

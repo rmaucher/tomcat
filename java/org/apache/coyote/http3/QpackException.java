@@ -23,8 +23,9 @@ import java.io.Serial;
  * Thrown when a QPACK decoding error occurs, including errors interpreting
  * instructions received on the peer's QPACK encoder or decoder stream.
  * <p>
- * Every {@code QpackException} other than {@link QpackBlockedException}
- * and {@link QpackValueTooLargeException} is a <em>fatal</em> QPACK
+ * Every {@code QpackException} other than {@link QpackBlockedException},
+ * {@link QpackValueTooLargeException} and its subclass
+ * {@link QpackIntegerEncodingLimitException} is a <em>fatal</em> QPACK
  * error: per RFC 9204 the affected <em>connection</em> (not just the
  * stream) MUST be failed, because the {@link QpackDecoder} is shared by
  * all streams of a connection:

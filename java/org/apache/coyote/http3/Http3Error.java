@@ -111,7 +111,12 @@ public enum Http3Error {
      * (for a truncated field section or an implementation-limit integer
      * encoding) and the stream-scoped uses of {@link #H3_FRAME_ERROR} are
      * emitted directly through {@code Http3StreamException} or
-     * {@code handleStreamError()}.
+     * {@code handleStreamError()}. {@link #H3_REQUEST_REJECTED} is also
+     * emitted by the transport-level stream-rejection path (the concurrent
+     * stream-limit rejection, using
+     * {@code AbstractHttp3Protocol.getStreamRejectErrorCode()} in the
+     * accept/dispatch code of every backend), which bypasses both of those
+     * mechanisms as well.
      * <p>
      * {@link #H3_FRAME_ERROR} is deliberately not classified here because it
      * has both scopes: a truncated final frame is a connection error (emitted

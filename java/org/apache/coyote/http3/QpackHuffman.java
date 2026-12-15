@@ -46,9 +46,14 @@ final class QpackHuffman {
 
 
     /**
-     * Decodes a QPACK Huffman-encoded string. Per RFC 9204 Section 4.1.2
-     * this validates only the Huffman coding itself (EOS symbol, padding
-     * and prefix errors are decompression failures). HTTP message-level
+     * Decodes a QPACK Huffman-encoded string. This validates only the Huffman
+     * coding itself (EOS symbol, padding and prefix errors). Treating those
+     * errors as failures and failing the connection is this
+     * implementation's conservative choice: RFC 9204 does not mandate the
+     * scoping. The error code is context-specific: field-section failures use
+     * H3_QPACK_DECOMPRESSION_FAILED (RFC 9204 Section 7.2.4.2), while
+     * failures inside encoder/decoder-stream instructions use the
+     * stream-specific QPACK error (Section 6). HTTP message-level
      * syntax of the decoded characters is deliberately not checked here:
      * field lines are classified as malformed messages (stream error of
      * type H3_MESSAGE_ERROR) by the message layer

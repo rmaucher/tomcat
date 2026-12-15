@@ -59,8 +59,8 @@ import org.apache.tomcat.util.res.StringManager;
  * is rejected with H3_STREAM_CREATION_ERROR (RFC 9114 Section 6.2.2)</li>
  * <li>0x02 - QPACK encoder stream (encoder instructions)</li>
  * <li>0x03 - QPACK decoder stream (decoder instructions)</li>
- * <li>any other type - read and discarded without considering the stream
- * type itself a connection error (RFC 9114 Section 9); the per-connection
+ * <li>any other type - read and discarded; the stream type itself is not a
+ * connection error (RFC 9114 Section 9). The per-connection
  * discard budget can still fail the connection with H3_EXCESSIVE_LOAD if
  * the peer wastes excessive resources (RFC 9114 Section 10.5)</li>
  * </ul>
@@ -446,7 +446,9 @@ public class Http3ConnectionManager implements QuicConnectionManager {
      * {@inheritDoc}
      * <p>
      * A critical client uni stream truncated at FIN maps to the frame or
-     * QPACK stream error required by RFC 9114 Section 7.1 / RFC 9204, not to
+     * QPACK stream error chosen by Tomcat for that case (a classification
+     * choice, not an RFC 9204 mandate: RFC 9204 Section 4.2 requires
+     * {@code H3_CLOSED_CRITICAL_STREAM} for the closure itself), not to
      * the generic "critical stream closed" error used for a clean FIN at a
      * frame boundary. A stream that is closed before its stream type header
      * is received is not an error: RFC 9114 Section 6.2 requires the receiver
@@ -1548,9 +1550,11 @@ public class Http3ConnectionManager implements QuicConnectionManager {
      * @param connection The QUIC connection
      * @param streamId The stream ID the field section was received on
      *
-     * @return {@code true} if the instruction was queued, {@code false} if
-     *         the per-connection limit of pending decoder instructions was
-     *         reached (the caller MUST fail the connection)
+     * @return {@code true} if the instruction was queued, or if the
+     *         connection state is absent (the connection is gone, so no
+     *         instruction can be delivered and there is nothing to fail);
+     *         {@code false} if the per-connection limit of pending decoder
+     *         instructions was reached (the caller MUST fail the connection)
      */
     public boolean noteSectionAcknowledgment(QuicConnection connection, long streamId) {
         ConnectionState state = connections.get(connection);
@@ -1575,9 +1579,11 @@ public class Http3ConnectionManager implements QuicConnectionManager {
      * @param connection The QUIC connection
      * @param streamId The stream ID of the abandoned stream
      *
-     * @return {@code true} if the instruction was queued, {@code false} if
-     *         the per-connection limit of pending decoder instructions was
-     *         reached (the caller MUST fail the connection)
+     * @return {@code true} if the instruction was queued, or if the
+     *         connection state is absent (the connection is gone, so no
+     *         instruction can be delivered and there is nothing to fail);
+     *         {@code false} if the per-connection limit of pending decoder
+     *         instructions was reached (the caller MUST fail the connection)
      */
     public boolean noteStreamCancellation(QuicConnection connection, long streamId) {
         ConnectionState state = connections.get(connection);
@@ -2616,6 +2622,16 @@ public class Http3ConnectionManager implements QuicConnectionManager {
          */
         @Override
         public void decrementActiveStreams() {
+            if (activeStreamCount <= 0) {
+                // The interface requires exactly-once pairing. Keep the
+                // fail-safe clamp, but make a violation diagnosable instead of
+                // silently weakening the concurrent-stream enforcement.
+                if (log.isDebugEnabled()) {
+                    log.debug("Active stream counter underflow: decrement " +
+                            "without a matching increment (connection " +
+                            connection.getConnectionId() + ")");
+                }
+            }
             activeStreamCount--;
             if (activeStreamCount < 0) {
                 activeStreamCount = 0;
@@ -2626,10 +2642,11 @@ public class Http3ConnectionManager implements QuicConnectionManager {
         /**
          * Checks if a new bidirectional stream can be accepted.
          * <p>
-         * The concurrency limit (the QUIC transport stream limits advertised
-         * by the peer via the {@code initial_max_streams_bidi} transport
-         * parameter and raised by MAX_STREAMS frames, RFC 9000 Sections
-         * 18.2 and 19.10) caps the number of concurrently open streams.
+         * The concurrency limit (the QUIC transport stream limit this
+         * endpoint advertises to the peer via its
+         * {@code initial_max_streams_bidi} transport parameter and raises by
+         * sending MAX_STREAMS frames, RFC 9000 Sections 18.2 and 19.10) caps
+         * the number of concurrently open streams.
          * In addition, once a GOAWAY has been sent, a stream with an
          * identifier at or above the GOAWAY identifier must be rejected:
          * RFC 9114 Section 5.2 makes the sender responsible for rejecting

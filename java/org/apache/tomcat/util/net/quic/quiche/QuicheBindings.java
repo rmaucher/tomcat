@@ -86,10 +86,13 @@ public final class QuicheBindings {
      * The minimum quiche version supported within {@link #QUICHE_ABI_SERIES}.
      * 0.30.1 is required because the endpoint relies on its stream FIN,
      * reset, STOP_SENDING and empty-FIN fixes, and binds the
-     * {@code quiche_config_set_max_outstanding_sent_packets()} symbol added
-     * in that release. The struct layouts did not change in 0.30.1, so the
-     * series constant above still describes the validated ABI. Keep the two
-     * constants in the same series; the version gate checks each explicitly.
+     * {@code quiche_config_set_max_outstanding_sent_packets()} symbol present
+     * in 0.30.1 (verified in the pinned 0.30.1 header and {@code ffi.rs};
+     * whether 0.30.0 already had it was not verified, but the gate requires
+     * at least 0.30.1 regardless). The struct layouts did not change in
+     * 0.30.1, so the series constant above still describes the validated ABI.
+     * Keep the two constants in the same series; the version gate checks each
+     * explicitly.
      */
     private static final String QUICHE_MIN_VERSION = "0.30.1";
 
@@ -691,6 +694,28 @@ public final class QuicheBindings {
     // -------------------------------------------------- Demux / version negotiation
 
     /**
+     * Validates a native out-parameter segment: the native side dereferences
+     * the pointer unconditionally, so it must be a non-null FFM segment with at
+     * least {@code minBytes} bytes. A caller regression would otherwise be a
+     * native NULL/short write (a crash or silent memory corruption). Matches
+     * the defensive checks of {@code quiche_conn_new_scid}.
+     *
+     * @param segment  the out-parameter segment
+     * @param minBytes the minimum size the native write requires
+     * @param name     the parameter name for the diagnostic
+     * @throws IllegalArgumentException if the segment is null/NULL or too small
+     */
+    private static void checkOutParam(MemorySegment segment, long minBytes,
+            String name) {
+        if (segment == null || segment.equals(MemorySegment.NULL) ||
+                segment.byteSize() < minBytes) {
+            throw new IllegalArgumentException(name +
+                    " must be a non-null segment of at least " + minBytes +
+                    " byte(s)");
+        }
+    }
+
+    /**
      * {@code int quiche_header_info(const uint8_t *buf, size_t buf_len, size_t
      * dcil, uint32_t *version, uint8_t *type, uint8_t *scid, size_t *scid_len,
      * uint8_t *dcid, size_t *dcid_len, uint8_t *token, size_t *token_len)}
@@ -705,11 +730,24 @@ public final class QuicheBindings {
      * {@code int quiche_header_info(const uint8_t *buf, size_t buf_len, size_t
      * dcil, uint32_t *version, uint8_t *type, uint8_t *scid, size_t *scid_len,
      * uint8_t *dcid, size_t *dcid_len, uint8_t *token, size_t *token_len)}
+     * <p>
+     * The {@code scid_len}/{@code dcid_len}/{@code token_len} parameters are
+     * in/out capacity values: callers must seed each with the byte size of the
+     * corresponding output buffer. Native returns -1 with the field unwritten
+     * when a packet's field exceeds the seeded capacity, and a seeded capacity
+     * larger than the buffer itself would permit a native out-of-bounds write
+     * (the seeded capacity is used to build the destination slice before the
+     * actual field length is copied).
      */
     static int quiche_header_info(MemorySegment buf, long bufLen, long dcil,
             MemorySegment version, MemorySegment type, MemorySegment scid,
             MemorySegment scidLen, MemorySegment dcid, MemorySegment dcidLen,
             MemorySegment token, MemorySegment tokenLen) {
+        checkOutParam(version, 4, "version");
+        checkOutParam(type, 1, "type");
+        checkOutParam(scidLen, 8, "scidLen");
+        checkOutParam(dcidLen, 8, "dcidLen");
+        checkOutParam(tokenLen, 8, "tokenLen");
         try {
             return (int) quiche_header_info$handle.invokeExact(buf, bufLen, dcil,
                     version, type, scid, scidLen, dcid, dcidLen, token, tokenLen);
@@ -822,6 +860,11 @@ public final class QuicheBindings {
      */
     static long quiche_conn_recv(MemorySegment conn, MemorySegment buf, long bufLen,
             MemorySegment info) {
+        if (bufLen < 0 || bufLen > buf.byteSize()) {
+            throw new IllegalArgumentException("bufLen " + bufLen +
+                    " is outside the buffer size " + buf.byteSize());
+        }
+        checkOutParam(info, RECV_INFO_SIZE, "info");
         try {
             return (long) quiche_conn_recv$handle.invokeExact(conn, buf, bufLen, info);
         } catch (Throwable t) {
@@ -843,6 +886,11 @@ public final class QuicheBindings {
      */
     static long quiche_conn_send(MemorySegment conn, MemorySegment out, long outLen,
             MemorySegment outInfo) {
+        if (outLen < 0 || outLen > out.byteSize()) {
+            throw new IllegalArgumentException("outLen " + outLen +
+                    " is outside the buffer size " + out.byteSize());
+        }
+        checkOutParam(outInfo, SEND_INFO_SIZE, "outInfo");
         try {
             return (long) quiche_conn_send$handle.invokeExact(conn, out, outLen, outInfo);
         } catch (Throwable t) {
@@ -1010,6 +1058,10 @@ public final class QuicheBindings {
      */
     static boolean quiche_conn_peer_error(MemorySegment conn, MemorySegment isApp,
             MemorySegment errorCode, MemorySegment reason, MemorySegment reasonLen) {
+        checkOutParam(isApp, 1, "isApp");
+        checkOutParam(errorCode, 8, "errorCode");
+        checkOutParam(reason, 8, "reason");
+        checkOutParam(reasonLen, 8, "reasonLen");
         try {
             return (boolean) quiche_conn_peer_error$handle.invokeExact(conn, isApp,
                     errorCode, reason, reasonLen);
@@ -1035,6 +1087,10 @@ public final class QuicheBindings {
      */
     static boolean quiche_conn_local_error(MemorySegment conn, MemorySegment isApp,
             MemorySegment errorCode, MemorySegment reason, MemorySegment reasonLen) {
+        checkOutParam(isApp, 1, "isApp");
+        checkOutParam(errorCode, 8, "errorCode");
+        checkOutParam(reason, 8, "reason");
+        checkOutParam(reasonLen, 8, "reasonLen");
         try {
             return (boolean) quiche_conn_local_error$handle.invokeExact(conn, isApp,
                     errorCode, reason, reasonLen);
@@ -1057,6 +1113,8 @@ public final class QuicheBindings {
      */
     static void quiche_conn_application_proto(MemorySegment conn, MemorySegment out,
             MemorySegment outLen) {
+        checkOutParam(out, 8, "out");
+        checkOutParam(outLen, 8, "outLen");
         try {
             quiche_conn_application_proto$handle.invokeExact(conn, out, outLen);
         } catch (Throwable t) {
@@ -1078,6 +1136,8 @@ public final class QuicheBindings {
      */
     static void quiche_conn_server_name(MemorySegment conn, MemorySegment out,
             MemorySegment outLen) {
+        checkOutParam(out, 8, "out");
+        checkOutParam(outLen, 8, "outLen");
         try {
             quiche_conn_server_name$handle.invokeExact(conn, out, outLen);
         } catch (Throwable t) {
@@ -1104,6 +1164,8 @@ public final class QuicheBindings {
      */
     static void quiche_conn_peer_cert(MemorySegment conn, MemorySegment out,
             MemorySegment outLen) {
+        checkOutParam(out, 8, "out");
+        checkOutParam(outLen, 8, "outLen");
         try {
             quiche_conn_peer_cert$handle.invokeExact(conn, out, outLen);
         } catch (Throwable t) {
@@ -1215,6 +1277,8 @@ public final class QuicheBindings {
      */
     static boolean quiche_connection_id_iter_next(MemorySegment iter,
             MemorySegment out, MemorySegment outLen) {
+        checkOutParam(out, 8, "out");
+        checkOutParam(outLen, 8, "outLen");
         try {
             return (boolean) quiche_connection_id_iter_next$handle.invokeExact(iter,
                     out, outLen);
@@ -1262,6 +1326,12 @@ public final class QuicheBindings {
      */
     static long quiche_conn_stream_recv(MemorySegment conn, long streamId,
             MemorySegment out, long bufLen, MemorySegment fin, MemorySegment errorCode) {
+        if (bufLen < 0 || bufLen > out.byteSize()) {
+            throw new IllegalArgumentException("bufLen " + bufLen +
+                    " is outside the buffer size " + out.byteSize());
+        }
+        checkOutParam(fin, 1, "fin");
+        checkOutParam(errorCode, 8, "errorCode");
         try {
             return (long) quiche_conn_stream_recv$handle.invokeExact(conn, streamId,
                     out, bufLen, fin, errorCode);
@@ -1287,6 +1357,11 @@ public final class QuicheBindings {
      */
     static long quiche_conn_stream_send(MemorySegment conn, long streamId,
             MemorySegment buf, long bufLen, boolean fin, MemorySegment errorCode) {
+        if (bufLen < 0 || bufLen > buf.byteSize()) {
+            throw new IllegalArgumentException("bufLen " + bufLen +
+                    " is outside the buffer size " + buf.byteSize());
+        }
+        checkOutParam(errorCode, 8, "errorCode");
         try {
             return (long) quiche_conn_stream_send$handle.invokeExact(conn, streamId,
                     buf, bufLen, fin, errorCode);
@@ -1909,6 +1984,13 @@ public final class QuicheBindings {
     static long recvDatagram(int fd, MemorySegment buf, int bufLen,
             MemorySegment scratch, MemorySegment from, MemorySegment to,
             MemorySegment toLenOut, int[] groSegOut) {
+        if (bufLen < 0 || bufLen > buf.byteSize()) {
+            // A negative length would be sign-extended into the unsigned iovec
+            // length (the kernel would write far past the caller's buffer),
+            // and a length beyond the segment is equally unsafe.
+            throw new IllegalArgumentException("bufLen " + bufLen +
+                    " is outside the buffer size " + buf.byteSize());
+        }
         MemorySegment msg = scratch.asSlice(SCRATCH_MSGHDR, MSGHDR_LAYOUT.byteSize());
         MemorySegment iov = scratch.asSlice(SCRATCH_IOV, IOVEC_LAYOUT.byteSize());
         MemorySegment cbuf = scratch.asSlice(SCRATCH_CMSG, CMSG_SPACE);
@@ -2059,6 +2141,13 @@ public final class QuicheBindings {
      */
     static long sendDatagram(int fd, MemorySegment buf, int bufLen,
             MemorySegment to, int toLen, MemorySegment from, MemorySegment scratch) {
+        if (bufLen < 0 || bufLen > buf.byteSize()) {
+            // A negative length would be sign-extended into the unsigned iovec
+            // length (a huge native read), and a length beyond the segment
+            // would read past the caller's buffer.
+            throw new IllegalArgumentException("bufLen " + bufLen +
+                    " is outside the buffer size " + buf.byteSize());
+        }
         MemorySegment msg = scratch.asSlice(SCRATCH_MSGHDR, MSGHDR_LAYOUT.byteSize());
         MemorySegment iov = scratch.asSlice(SCRATCH_IOV, IOVEC_LAYOUT.byteSize());
         MemorySegment cbuf = scratch.asSlice(SCRATCH_CMSG, CMSG_SPACE);
@@ -2189,6 +2278,18 @@ public final class QuicheBindings {
             if (len < 0 || slot + len > baseSize) {
                 throw new IllegalArgumentException("packet " + i +
                         " length " + len + " does not fit the staging region");
+            }
+            // A segmented batch is only valid when every packet except the
+            // final one is exactly segSize bytes: the kernel splits the whole
+            // iovec chain at segSize boundaries regardless of iovec
+            // boundaries, so a middle packet of a different length would put
+            // wire datagrams that do not correspond to the packets the caller
+            // generated. segSize is packet 0's length by definition; the last
+            // packet may be shorter.
+            if ((i == 0 || i < count - 1) && len != segSize) {
+                throw new IllegalArgumentException("packet " + i +
+                        " length " + len + " must be exactly segSize " +
+                        segSize + " for a segmented batch");
             }
             iovs.set(ValueLayout.ADDRESS, i * IOVEC_LAYOUT.byteSize() + IOVEC_BASE,
                     base.asSlice(slot));

@@ -97,19 +97,24 @@ final class QuicWakeup {
     private final int wakeFd;
     private final MemorySegment pollfds;
     /**
-     * Shared 8-byte scratch holding the value written to / read from the
-     * eventfd counter. {@link #kick()} writes the current content and
-     * {@link #consumeWake()} overwrites it with the value the kernel returns
-     * (the accumulated counter), so the value itself carries no meaning:
-     * eventfd wakes on any non-zero write. Concurrent kicks are serialized
-     * by this object's monitor. {@link #consumeWake()} (poll thread) reads
-     * and writes this segment without the monitor while {@link #kick()} (any
-     * thread) reads it: a kick landing between consumeWake's read and its
-     * restore of 1 adds the observed (always positive) count instead of 1,
-     * which only inflates the kernel counter - the wake invariant is not
-     * affected.
+     * Shared 8-byte scratch holding the constant value written by
+     * {@link #kick()} to the eventfd counter. The value itself carries no
+     * meaning: eventfd wakes on any non-zero write. Concurrent kicks are
+     * serialized by this object's monitor. The segment is never read back by
+     * the poll thread: {@link #consumeWake()} reads into its own
+     * {@link #wakeScratch} segment, so a kick landing concurrently with a
+     * consume can never alter the value being written (the OpenSSL delegate
+     * uses the same dedicated-scratch pattern).
      */
     private final MemorySegment counter;
+
+    /**
+     * Dedicated 8-byte read destination for {@link #consumeWake()} (the
+     * accumulated eventfd counter; the value is discarded). Keeping it
+     * separate from {@link #counter} removes the cross-thread data race
+     * between a concurrent {@link #kick()} write and the consume read.
+     */
+    private final MemorySegment wakeScratch;
 
     /**
      * Set by {@link #close()} so a racing {@link #kick()} (whose caller read
@@ -122,11 +127,10 @@ final class QuicWakeup {
     private volatile boolean closed;
 
     /**
-     * Set once {@code close(2)} has actually released the eventfd. A failed
-     * close leaves this false so a later {@link #close()} can retry the
-     * descriptor release even though {@link #closed} already stopped kicks.
-     * No current caller closes an instance twice (the endpoint nulls the
-     * wakeup field before closing), so the retry is defense-in-depth only.
+     * Whether the close(2) attempt has run for the eventfd. A failed close is
+     * deliberately not retried (see {@link #close()}): retrying could close a
+     * descriptor number the kernel already reused. No current caller closes
+     * an instance twice (the endpoint nulls the wakeup field before closing).
      */
     private boolean fdReleased;
 
@@ -153,7 +157,13 @@ final class QuicWakeup {
         }
         if (fd < 0) {
             arena.close();
-            throw new IOException(sm.getString("quicheEndpoint.wakeupCreateError"));
+            // Distinguish fd exhaustion (EMFILE/ENFILE) from other causes by
+            // surfacing the errno in the operator-facing diagnostic (the
+            // ngtcp2 twin does not include errno here).
+            int errno = QuicheBindings.errno();
+            throw new IOException(sm.getString(
+                    "quicheEndpoint.wakeupCreateErrnoError",
+                    Integer.valueOf(errno)));
         }
         this.wakeFd = fd;
         try {
@@ -166,6 +176,8 @@ final class QuicWakeup {
                     SLOT_WAKE * POLLFD_SIZE + EVENTS_OFFSET, POLLIN);
             this.counter = arena.allocate(ValueLayout.JAVA_LONG);
             counter.set(ValueLayout.JAVA_LONG, 0, 1L);
+            this.wakeScratch = arena.allocate(ValueLayout.JAVA_LONG);
+            wakeScratch.set(ValueLayout.JAVA_LONG, 0, 0L);
         } catch (RuntimeException | Error e) {
             // The wakeup object was never published, so the bind cleanup
             // cannot close the eventfd or the shared arena. Release both
@@ -261,6 +273,13 @@ final class QuicWakeup {
      *         caller can distinguish a wake kick from socket readiness.
      */
     int await(long timeoutMs) {
+        // The wake primitive is released only after the poll loop has stopped,
+        // but guard the native segments anyway: a violated close-after-loop
+        // contract must fail the wait (-1) instead of touching memory from a
+        // released arena (the OpenSSL twin has the same guard).
+        if (closed) {
+            return -1;
+        }
         // A very large finite timeout must not overflow the nanosecond
         // deadline: saturate instead, as the OpenSSL original does.
         long deadline = 0;
@@ -360,26 +379,24 @@ final class QuicWakeup {
      * {@link #await(long)} returns immediately.
      */
     void consumeWake() {
+        if (closed) {
+            // Released wake primitive: nothing can be legitimately pending.
+            return;
+        }
         try {
-            QuicheBindings.read(wakeFd, counter, Long.BYTES);
+            QuicheBindings.read(wakeFd, wakeScratch, Long.BYTES);
         } catch (Throwable t) {
-            // Restore the counter before propagating, but never let a restore
-            // failure mask the read failure: the endpoint's fatal-binding
-            // classifier walks the cause chain for the AssertionError that
-            // QuicheBindings.read() wraps a broken downcall in.
-            try {
-                counter.set(ValueLayout.JAVA_LONG, 0, 1L);
-            } catch (Throwable restoreFailure) {
-                t.addSuppressed(restoreFailure);
-            }
+            // Never let a failed read mask a binding failure: the endpoint's
+            // fatal-binding classifier walks the cause chain for the
+            // AssertionError that QuicheBindings.read() wraps a broken
+            // downcall in. The read destination is a dedicated scratch
+            // segment, so no state needs restoring here.
             ExceptionUtils.handleThrowable(t);
             throw new AssertionError("should not reach here", t);
         }
-        // eventfd read() overwrites the counter buffer with the accumulated
-        // count. kick() writes that buffer as the next increment, so leaving
-        // the observed count in place makes batches of kicks multiply the
-        // kernel counter. Restore the constant one used by every kick.
-        counter.set(ValueLayout.JAVA_LONG, 0, 1L);
+        // The read drained the accumulated eventfd counter into the dedicated
+        // scratch segment; the constant one written by kick() is untouched, so
+        // batches of kicks correctly add one each to the kernel counter.
     }
 
 
@@ -410,15 +427,22 @@ final class QuicWakeup {
             }
         }
         if (!fdReleased) {
-            // Do not mark the descriptor released unless close(2) actually
-            // succeeded: a failed close would otherwise leak the eventfd for
-            // the lifetime of the JVM (the old code set closed before the
-            // close and made the method non-retryable).
+            // A failed close(2) is deliberately not retried: Linux may
+            // already have released the descriptor when close reports failure
+            // (EINTR), and a retry could close an unrelated descriptor
+            // number the kernel reused. Mark the descriptor released and
+            // log; the bounded one-descriptor leak in this effectively
+            // impossible case is preferable to closing a reused descriptor.
+            fdReleased = true;
             try {
-                if (QuicheBindings.close(wakeFd) == 0) {
-                    fdReleased = true;
-                } else {
-                    log.warn(sm.getString("quicheEndpoint.wakeupCloseError"));
+                if (QuicheBindings.close(wakeFd) != 0) {
+                    // Capture errno before any other native call can overwrite
+                    // it (the ngtcp2 twin does the same), so fd exhaustion or
+                    // EINTR is diagnosable.
+                    int errno = QuicheBindings.errno();
+                    log.warn(sm.getString(
+                            "quicheEndpoint.wakeupFdCloseError",
+                            Integer.valueOf(errno)));
                 }
             } catch (Throwable t) {
                 ExceptionUtils.handleThrowable(t);
