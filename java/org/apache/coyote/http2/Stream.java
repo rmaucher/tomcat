@@ -22,6 +22,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -399,7 +400,8 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
         }
 
         if ("te".equals(name)) {
-            if (!"trailers".equals(value)) {
+            // "trailers" is an ABNF literal so it is case-insensitive (RFC 9110, section 10.1.4 and RFC 5234)
+            if (!"trailers".equalsIgnoreCase(value)) {
                 headerException =
                         new StreamException(sm.getString("stream.header.te", getConnectionId(), getIdAsString(), value),
                                 Http2Error.PROTOCOL_ERROR, getIdAsInt());
@@ -1499,7 +1501,8 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
         // them. Only modified while synchronized on inBuffer (or before inBuffer is published).
         private volatile int replayedBytes;
         private volatile boolean readInterest;
-        // If readInterest is true, data must be available to read no later than this time.
+        // If readInterest is true, data must be available to read no later than this time, measured with
+        // System.nanoTime().
         private volatile long readTimeoutExpiry;
         private volatile boolean closed;
         private volatile boolean resetReceived;
@@ -1536,6 +1539,8 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
                     return endOfInput();
                 }
                 boolean canRead = false;
+                final long readTimeout = handler.getProtocol().getStreamReadTimeout();
+                final long startNanos = System.nanoTime();
                 while (inBuffer.position() == 0 && (canRead = isActive() && !isInputFinished())) {
                     // Need to block until some data is written
                     try {
@@ -1543,24 +1548,26 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
                             log.trace(sm.getString("stream.inputBuffer.empty"));
                         }
 
-                        long readTimeout = handler.getProtocol().getStreamReadTimeout();
-                        if (readTimeout < 0) {
-                            inBuffer.wait();
+                        if (readTimeout > 0) {
+                            // Wake-ups without data (e.g. an empty DATA frame) must not be treated as a timeout
+                            long remainingMillis =
+                                    readTimeout - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                            if (remainingMillis <= 0) {
+                                String msg = sm.getString("stream.inputBuffer.readTimeout");
+                                StreamException se = new StreamException(msg, Http2Error.ENHANCE_YOUR_CALM,
+                                        getIdAsInt());
+                                // Trigger a reset once control returns to Tomcat
+                                coyoteResponse.setError();
+                                streamOutputBuffer.reset = se;
+                                throw new CloseNowException(msg, se);
+                            }
+                            inBuffer.wait(remainingMillis);
                         } else {
-                            inBuffer.wait(readTimeout);
+                            inBuffer.wait();
                         }
 
                         if (resetReceived) {
                             throw new IOException(sm.getString("stream.inputBuffer.reset"));
-                        }
-
-                        if (inBuffer.position() == 0 && isActive() && !isInputFinished()) {
-                            String msg = sm.getString("stream.inputBuffer.readTimeout");
-                            StreamException se = new StreamException(msg, Http2Error.ENHANCE_YOUR_CALM, getIdAsInt());
-                            // Trigger a reset once control returns to Tomcat
-                            coyoteResponse.setError();
-                            streamOutputBuffer.reset = se;
-                            throw new CloseNowException(msg, se);
                         }
                     } catch (InterruptedException e) {
                         // Possible shutdown / rst or similar. Use an
@@ -1633,13 +1640,15 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
                     if (available() > 0) {
                         return true;
                     }
-                    readInterest = true;
                     long readTimeout = handler.getProtocol().getStreamReadTimeout();
+                    // Set the deadline before the read interest, so that a concurrent timeout check that sees the
+                    // interest also sees the deadline that belongs to it rather than one left by an earlier read
                     if (readTimeout > 0) {
-                        readTimeoutExpiry = System.currentTimeMillis() + readTimeout;
+                        readTimeoutExpiry = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(readTimeout);
                     } else {
                         readTimeoutExpiry = Long.MAX_VALUE;
                     }
+                    readInterest = true;
                 }
 
                 return false;
@@ -1847,7 +1856,7 @@ class Stream extends AbstractNonZeroStream implements HeaderEmitter {
 
         @Override
         protected boolean timeoutRead(long now) {
-            return readInterest && now > readTimeoutExpiry;
+            return readInterest && readTimeoutExpiry != Long.MAX_VALUE && readTimeoutExpiry - now < 0;
         }
     }
 

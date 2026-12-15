@@ -222,11 +222,21 @@
       </fix>
       <!-- Entries for backport and removal before 12.0.0-M1 below this line -->
       <fix>
+        When a multi-range request contains at least one satisfiable range, skip
+        the unsatisfiable ranges and return a 206 response rather than a 416
+        response, as described in RFC 9110 section 14.2. (abernal)
+      </fix>
+      <fix>
         A depth 0 WebDAV lock on a collection now protects its internal members.
         Adding (including with a <code>LOCK</code> request), removing or
         renaming members requires the lock token, in addition to the token of
         the member if it is locked separately, as required by RFC 4918 section
         7.4. (abernal)
+      </fix>
+      <fix>
+        When the static resource cache is full and none of the cached entries
+        has expired, do not scan the whole cache for entries to evict on every
+        cache miss until the first entry expires. (abernal)
       </fix>
       <fix>
         When processing an SSI <code>exec</code> directive with a
@@ -349,7 +359,8 @@
         <code>DataSourceStore</code> session store operations now fail with an
         <code>IOException</code> instead of silently reporting success. This
         prevents sessions from being passivated out of memory and lost when the
-        database is temporarily unavailable. (remm)
+        database is temporarily unavailable. Release acquired connections if
+        checking whether they are closed fails. (remm)
       </fix>
       <fix>
         Fix the merging of web application fragments that declare identical
@@ -371,7 +382,9 @@
         Annotation processing only scanned the component class itself while the
         runtime injection engine injects inherited members, so applications
         using this common base-class pattern failed to deploy with a
-        <code>NameNotFoundException</code>. (remm)
+        <code>NameNotFoundException</code>. Resources declared by
+        <code>@Resource</code> and <code>@Resources</code> annotations on a
+        superclass are now also registered. (remm/markt)
       </fix>
       <fix>
         When stopping or reloading a web application, the wait for in-flight
@@ -434,6 +447,37 @@
         <code>MOVE</code> requests before the destination is deleted, and reject
         a <code>MOVE</code> of a collection with <code>Depth</code> 0. (abernal)
       </fix>
+      <fix>
+        <bug>70315</bug>: <code>NetMaskSet</code>, used for the CIDR
+        <code>internalProxies</code> and <code>trustedProxies</code> of the
+        <code>RemoteIpValve</code> and <code>RemoteIpFilter</code>, no longer
+        resolves host names. The <code>RemoteCIDRValve</code> and
+        <code>RemoteCIDRFilter</code> no longer resolve a remote address that
+        is not an IP address literal, and the <code>enableLookups</code> host
+        name lookup of the <code>RemoteIpValve</code> and
+        <code>RemoteIpFilter</code> no longer resolves names either. Only IP
+        address literals are matched. (abernal)
+      </fix>
+      <fix>
+        Improve robustness of the Catalina security and monitoring timers to
+        system clock jumps. The lock-out realm now resets the failure count as
+        soon as the lock-out time has elapsed rather than only after a further
+        second. The last failure time of <code>LockOutRealm.LockRecord</code>
+        is now a <code>System.nanoTime()</code> value. (dsoumis)
+      </fix>
+      <fix>
+        Improve robustness of the Catalina session expiry, deployment timing
+        and web resource caching to system clock jumps. The
+        <code>ManagerBase</code> session timing records and the
+        <code>CachedResource</code> next check time now hold
+        <code>System.nanoTime()</code> values. (dsoumis)
+      </fix>
+      <add>
+        Add a <code>removeValve(Valve, boolean)</code> method to
+        <code>Pipeline</code> that allows a valve to be removed from the
+        pipeline without being destroyed so that it can be added to a pipeline
+        again. (markt)
+      </add>
     </changelog>
   </subsection>
   <subsection name="Coyote">
@@ -464,6 +508,18 @@
         Remove support for HTTP 0.9. (markt)
       </update>
       <!-- Entries for backport and removal before 12.0.0-M1 below this line -->
+      <fix>
+        Fix a bug in HTTP/2 where a blocking read of the request body treated
+        any wake-up without data, such as the receipt of an empty
+        <code>DATA</code> frame, as a read timeout and reset the stream. The
+        stream read timeout is now measured from the start of the read.
+        (abernal)
+      </fix>
+      <fix>
+        Compare the value of the HTTP/2 <code>te</code> request header to
+        <code>trailers</code> case-insensitively, rather than resetting the
+        stream when the value is not in lower case. (abernal)
+      </fix>
       <fix>
         When using HTTP/2, a blocking read of the request body now fails if the
         stream has been reset because of a malformed request, rather than ending
@@ -693,6 +749,33 @@
         response has been committed so the client can see that the response is
         incomplete. (abernal)
       </fix>
+      <update>
+        <bug>70400</bug>: When <code>honorCipherOrder</code> is
+        <code>true</code> and TLSv1.3 is used, select the certificate in the
+        order the certificates are configured rather than in the client's order
+        of signature schemes. (abernal)
+      </update>
+      <fix>
+        Improve robustness of the HTTP/2 and asynchronous timeouts to system
+        clock jumps. The time passed to <code>Processor.timeoutAsync()</code>
+        and <code>InternalHttpUpgradeHandler.timeoutAsync()</code> is now a
+        <code>System.nanoTime()</code> value, and <code>Long.MIN_VALUE</code>
+        rather than any negative value forces the timeout. (dsoumis)
+      </fix>
+      <fix>
+        Improve robustness of the NIO endpoint and thread pool timers to
+        system clock jumps. The <code>NioSocketWrapper</code> last read and
+        last write times are now <code>System.nanoTime()</code> values.
+        (dsoumis)
+      </fix>
+      <fix>
+        When using OpenSSL, either via Tomcat Native or via FFM, use a different
+        TLS session ID context for each TLS virtual host so that a TLS session
+        established with one TLS virtual host can not be resumed with another.
+        With Tomcat Native, a TLS virtual host that is configured with
+        pre-shared keys continues to use the default TLS session ID context.
+        (markt)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Jasper">
@@ -758,6 +841,13 @@
         specification only requires the size to be expressed in kilobytes.
         (abernal)
       </fix>
+      <fix>
+        Improve robustness of the Jasper compile and idle timers to system
+        clock jumps. The <code>JspServletWrapper</code> last modification test
+        and last usage times and the <code>JspRuntimeContext</code> last JSP
+        queue update time are now <code>System.nanoTime()</code> values.
+        (dsoumis)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Cluster">
@@ -765,10 +855,26 @@
       <!-- Entries for backport and removal before 12.0.0-M1 below this line -->
       <fix>
         When a stopped <code>SimpleTcpCluster</code> is started again, the
-        default cluster valves are recreated. Stopping the cluster destroyed
-        the valves registered in the container pipeline and they were never
-        recreated on the subsequent start, leaving the cluster running without
-        session replication or jvmRoute binding. (remm)
+        cluster valves are added to the container pipeline again. Stopping the
+        cluster destroyed the valves registered in the container pipeline and
+        they were never recreated on the subsequent start, leaving the cluster
+        running without session replication or jvmRoute binding. Stopping the
+        cluster now removes the valves from the pipeline without destroying
+        them so that the same valves, including any configured valves and their
+        configuration, are used when the cluster is started again. The valves
+        are destroyed when the cluster is destroyed. A cluster that is replaced
+        on a container is now destroyed after it has been stopped. (remm/markt)
+      </fix>
+      <fix>
+        Improve robustness of the cluster session replication and
+        deployment to system clock jumps. The start times passed to the
+        <code>sendReplicationMessage()</code> and <code>updateStats()</code>
+        methods of <code>ReplicationValve</code> and to
+        <code>DeltaManager.waitForSendAllSessions()</code>, and the
+        <code>FileMessageFactory</code> last modified time, are now
+        <code>System.nanoTime()</code> values, and the total request and send
+        times that <code>ReplicationValve</code> accumulates are now in
+        nanoseconds. (dsoumis)
       </fix>
     </changelog>
   </subsection>
@@ -821,6 +927,16 @@
         report the failure through the <code>SendHandler</code> instead of
         throwing. (remm)
       </fix>
+      <fix>
+        Improve robustness of the WebSocket timeouts to system clock jumps.
+        The timeout expiry passed to
+        <code>WsRemoteEndpointImplBase.doWrite()</code> and
+        <code>WsRemoteEndpointImplBase.acquireMessagePartInProgressSemaphore()</code>,
+        and the one used by the <code>getTimeoutExpiry()</code> and
+        <code>onTimeout()</code> methods of
+        <code>WsRemoteEndpointImplServer</code>, is now a
+        <code>System.nanoTime()</code> value. (dsoumis)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Web applications">
@@ -855,6 +971,12 @@
         already done for the JSP examples, rather than using hand-written
         listings. (markt)
       </fix>
+      <fix>
+        Examples: Fix <code>isReady()</code> in the compression filter
+        example's <code>CompressionResponseStream</code> so that it returns
+        <code>true</code> for blocking IO rather than always returning
+        <code>false</code>. Pull request <pr>1311</pr> provided by hammad-16.
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Tribes">
@@ -887,16 +1009,51 @@
         no further recovery was ever attempted. The flag is now reset when
         scheduling fails. (remm)
       </fix>
+      <fix>
+        Improve robustness of the Tribes membership and transport code to
+        system clock jumps. The <code>ObjectReader</code> last access time,
+        the <code>NioReceiver</code> last check time and the
+        <code>TcpFailureDetector</code> suspect tables now hold
+        <code>System.nanoTime()</code> values, and the
+        <code>Membership.MbrEntry</code> last heard from field is renamed to
+        <code>lastHeardFromNanos</code>. (dsoumis)
+      </fix>
+      <fix>
+        Improve robustness of the Tribes interceptors to system clock jumps.
+        The arrival times that <code>TwoPhaseCommitInterceptor</code> keeps in
+        its <code>MapEntry</code> records and early confirmations are now
+        <code>System.nanoTime()</code> values. (dsoumis)
+      </fix>
+      <fix>
+        Improve robustness of the Tribes replicated maps to system clock
+        jumps. The access times in the <code>AbstractReplicatedMap</code>
+        <code>mapMembers</code> table are now <code>System.nanoTime()</code>
+        values. (dsoumis)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="jdbc-pool">
     <changelog>
       <!-- Entries for backport and removal before 12.0.0-M1 below this line -->
       <fix>
+        Restore the query timeout, maximum rows, fetch size, maximum field size
+        and fetch direction a statement was prepared with when the
+        <code>StatementCache</code> interceptor recycles it, rather than
+        resetting them to the JDBC defaults. The warning about listing
+        <code>StatementCache</code> before <code>QueryTimeoutInterceptor</code>
+        is no longer needed and has been removed. (abernal)
+      </fix>
+      <fix>
         Fix a <code>ClassCastException</code> from
         <code>ResultSet.getMetaData()</code> when the driver's result set is
         also its own metadata, as with sqlite-jdbc. Pull request
         <pr>1297</pr> provided by WebGENWorX. (abernal)
+      </fix>
+      <fix>
+        Improve robustness of the jdbc-pool connection tracking to system
+        clock jumps. The times passed to
+        <code>ConnectionPool.shouldReleaseIdle()</code> are now
+        <code>System.nanoTime()</code> values. (dsoumis)
       </fix>
     </changelog>
   </subsection>
@@ -934,6 +1091,18 @@
         discarded until the next date change for rotatable handlers, or
         permanently for non-rotatable handlers. (remm)
       </fix>
+      <fix>
+        Improve robustness of the user data log suppression and string
+        cache statistics to system clock jumps. (dsoumis)
+      </fix>
+      <update>
+        Exclude code that is not Tomcat's own production code from the code
+        coverage report: the code merged from other Apache projects (BCEL,
+        Commons DBCP, Commons FileUpload and Commons Pool), the build-time
+        tools, the minimal Jakarta Mail, Persistence and Transaction API
+        classes, the generic JavaCC parser classes and the OpenSSL bindings
+        generated by jextract. (dsoumis)
+      </update>
     </changelog>
   </subsection>
 </section>

@@ -1293,7 +1293,8 @@ public abstract class AbstractAccessLogValve extends ValveBase implements Access
                     // whether a pattern is valid or not does not depend on the locale so it
                     // doesn't matter which locale is used for the check.
                     try {
-                        new SimpleDateFormat(format, Locale.US);
+                        @SuppressWarnings("unused")
+                        SimpleDateFormat unused = new SimpleDateFormat(format, Locale.US);
                     } catch (IllegalArgumentException iae) {
                         throw new IllegalArgumentException(
                                 sm.getString("accessLogValve.invalidDateFormat", sdf, iae.getMessage()), iae);
