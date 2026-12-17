@@ -101,7 +101,7 @@ public final class JspRuntimeContext {
         // directory, start the background compilation thread
         String appBase = context.getRealPath("/");
         if (!options.getDevelopment() && appBase != null && options.getCheckInterval() > 0) {
-            lastCompileCheckNanos = System.nanoTime();
+            lastCompileCheckNanos = Long.valueOf(System.nanoTime());
         }
 
         if (options.getMaxLoadedJsps() > 0) {
@@ -126,8 +126,8 @@ public final class JspRuntimeContext {
     private final ClassLoader parentClassLoader;
     private final String classpath;
     /* Timestamp of the last background compile check, measured with System.nanoTime().
-       Long.MIN_VALUE means that background checking is disabled. */
-    private volatile long lastCompileCheckNanos = Long.MIN_VALUE;
+       null means that background checking is disabled. */
+    private volatile Long lastCompileCheckNanos = null;
     private volatile long lastJspQueueUpdateNanos = System.nanoTime();
     /* JSP idle timeout in milliseconds */
     private long jspIdleTimeout;
@@ -305,13 +305,14 @@ public final class JspRuntimeContext {
      */
     public void checkCompile() {
 
-        if (lastCompileCheckNanos == Long.MIN_VALUE) {
+        Long lastCompileCheckNanos = this.lastCompileCheckNanos;
+        if (lastCompileCheckNanos == null) {
             // Checking was disabled
             return;
         }
         long now = System.nanoTime();
-        if (now - lastCompileCheckNanos > TimeUnit.SECONDS.toNanos(options.getCheckInterval())) {
-            lastCompileCheckNanos = now;
+        if (now - lastCompileCheckNanos.longValue() > TimeUnit.SECONDS.toNanos(options.getCheckInterval())) {
+            this.lastCompileCheckNanos = Long.valueOf(now);
         } else {
             return;
         }
@@ -383,11 +384,22 @@ public final class JspRuntimeContext {
     }
 
     /**
-     * Returns the last time the update background task has run, measured with {@link System#nanoTime()}.
+     * Returns the last time the update background task has run.
      *
-     * @return last time the update background task has run
+     * @return last time the update background task has run in milliseconds since the epoch, derived from the current
+     *             value of {@link System#currentTimeMillis()} and the time elapsed since the task ran
      */
     public long getLastJspQueueUpdate() {
+        return System.currentTimeMillis() - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - lastJspQueueUpdateNanos);
+    }
+
+    /**
+     * Returns the last time the update background task has run for use in calculating elapsed time or identifying a
+     * run of the task.
+     *
+     * @return last time the update background task has run, measured with {@link System#nanoTime()}
+     */
+    public long getLastJspQueueUpdateNanos() {
         return lastJspQueueUpdateNanos;
     }
 
@@ -488,11 +500,11 @@ public final class JspRuntimeContext {
             for (Object wrapper : wrappers) {
                 JspServletWrapper jsw = (JspServletWrapper) wrapper;
                 synchronized (jsw) {
-                    if (now - jsw.getLastUsageTime() > jspIdleTimeoutNanos) {
+                    if (now - jsw.getLastUsageTimeNanos() > jspIdleTimeoutNanos) {
                         if (log.isTraceEnabled()) {
                             log.trace(Localizer.getMessage("jsp.message.jsp_removed_idle", jsw.getJspUri(),
                                     context.getContextPath(),
-                                    "" + TimeUnit.NANOSECONDS.toMillis(now - jsw.getLastUsageTime())));
+                                    "" + TimeUnit.NANOSECONDS.toMillis(now - jsw.getLastUsageTimeNanos())));
                         }
                         if (jspQueue != null) {
                             jspQueue.remove(jsw.getUnloadHandle());

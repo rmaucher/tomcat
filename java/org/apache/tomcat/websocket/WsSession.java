@@ -677,10 +677,11 @@ public class WsSession implements Session {
     /**
      * Closes the session without waiting for the remote endpoint to complete the closing handshake. This is used when
      * the connection could not be established, for example because the end point's onOpen method threw an exception.
-     * Such a session is not registered with the container so, unlike other sessions that are waiting for the closing
-     * handshake to complete, the session close timeout processing will never see this session. The close process has to
-     * be completed here instead, otherwise the resources associated with the session are never released - notably the
-     * end point instance and the encoders held by the instance manager.
+     * Unlike other sessions that are waiting for the closing handshake to complete, such a session is not left for the
+     * container's session close timeout processing. A session that was not yet registered with the container, for
+     * example because the frame used to process the WebSocket protocol could not be created, would never be seen by
+     * that processing. The close process has to be completed here, otherwise the resources associated with the session
+     * are never released - notably the end point instance and the encoders held by the instance manager.
      * <p>
      * If the close process has already been started, for example because the end point closed the session from its
      * onOpen method, the close reason provided here is ignored and the close process that was started is completed.
@@ -950,21 +951,24 @@ public class WsSession implements Session {
         // 125 is maximum size for the payload of a control message
         ByteBuffer msg = ByteBuffer.allocate(125);
         CloseCode closeCode = closeReason.getCloseCode();
-        // CLOSED_ABNORMALLY should not be put on the wire
-        if (closeCode == CloseCodes.CLOSED_ABNORMALLY) {
-            // PROTOCOL_ERROR is probably better than GOING_AWAY here
-            msg.putShort((short) CloseCodes.PROTOCOL_ERROR.getCode());
-        } else {
-            msg.putShort((short) closeCode.getCode());
-        }
+        // NO_STATUS_CODE must not be put on the wire, send an empty close frame body instead
+        if (closeCode != CloseCodes.NO_STATUS_CODE) {
+            // CLOSED_ABNORMALLY and TLS_HANDSHAKE_FAILURE should not be put on the wire
+            if (closeCode == CloseCodes.CLOSED_ABNORMALLY || closeCode == CloseCodes.TLS_HANDSHAKE_FAILURE) {
+                // PROTOCOL_ERROR is probably better than GOING_AWAY here
+                msg.putShort((short) CloseCodes.PROTOCOL_ERROR.getCode());
+            } else {
+                msg.putShort((short) closeCode.getCode());
+            }
 
-        String reason = closeReason.getReasonPhrase();
-        if (reason != null && !reason.isEmpty()) {
-            appendCloseReasonWithTruncation(msg, reason);
+            String reason = closeReason.getReasonPhrase();
+            if (reason != null && !reason.isEmpty()) {
+                appendCloseReasonWithTruncation(msg, reason);
+            }
         }
         msg.flip();
         try {
-            if (closeCode == CloseCodes.NORMAL_CLOSURE) {
+            if (closeCode == CloseCodes.NORMAL_CLOSURE || closeCode == CloseCodes.NO_STATUS_CODE) {
                 wsRemoteEndpoint.sendMessageBlock(Constants.OPCODE_CLOSE, msg, true);
             } else {
                 wsRemoteEndpoint.sendMessageBlock(Constants.OPCODE_CLOSE, msg, true,
@@ -1018,12 +1022,15 @@ public class WsSession implements Session {
             // Need to truncate
             int remaining = 123 - ELLIPSIS_BYTES_LEN;
             int pos = 0;
-            byte[] bytesNext = reason.substring(pos, pos + 1).getBytes(StandardCharsets.UTF_8);
+            // Work in code points so that surrogate pairs are not split
+            int codePoint = reason.codePointAt(pos);
+            byte[] bytesNext = new String(Character.toChars(codePoint)).getBytes(StandardCharsets.UTF_8);
             while (remaining >= bytesNext.length) {
                 msg.put(bytesNext);
                 remaining -= bytesNext.length;
-                pos++;
-                bytesNext = reason.substring(pos, pos + 1).getBytes(StandardCharsets.UTF_8);
+                pos += Character.charCount(codePoint);
+                codePoint = reason.codePointAt(pos);
+                bytesNext = new String(Character.toChars(codePoint)).getBytes(StandardCharsets.UTF_8);
             }
             msg.put(ELLIPSIS_BYTES);
         }

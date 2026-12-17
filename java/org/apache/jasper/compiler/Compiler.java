@@ -463,12 +463,13 @@ public abstract class Compiler {
     public boolean isOutDated(boolean checkClass) {
 
         if (jsw != null && (ctxt.getOptions().getModificationTestInterval() > 0)) {
-            long lastModificationTestNanos = jsw.getLastModificationTest();
-            if (lastModificationTestNanos != Long.MIN_VALUE && System.nanoTime() - lastModificationTestNanos <
+            // null if no test has been performed or the next test has been forced
+            Long lastModificationTestNanos = jsw.getLastModificationTestNanos();
+            if (lastModificationTestNanos != null && System.nanoTime() - lastModificationTestNanos.longValue() <
                     TimeUnit.SECONDS.toNanos(ctxt.getOptions().getModificationTestInterval())) {
                 return false;
             }
-            jsw.setLastModificationTest(System.nanoTime());
+            jsw.setLastModificationTestNanos(Long.valueOf(System.nanoTime()));
         }
 
         // Test the target file first. Unless there is an error checking the

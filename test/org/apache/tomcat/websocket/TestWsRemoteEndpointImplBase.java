@@ -193,6 +193,53 @@ public class TestWsRemoteEndpointImplBase {
     }
 
     @Test
+    public void testWriterSurrogatePairSplitAcrossBuffers() throws Exception {
+        TestEndpoint endpoint = newEndpoint();
+        // The 8192 char writer buffer ends between the high and the low surrogate
+        char[] prefix = new char[8191];
+        Arrays.fill(prefix, 'a');
+        String message = new String(prefix) + "\uD83D\uDE00" + "end";
+        try (Writer writer = endpoint.getSendWriter()) {
+            writer.write(message.substring(0, 8192));
+            writer.write(message.substring(8192));
+        }
+        Assert.assertEquals(message, writtenText(endpoint));
+    }
+
+    @Test
+    public void testWriterSurrogatePairSplitByFlush() throws Exception {
+        TestEndpoint endpoint = newEndpoint();
+        try (Writer writer = endpoint.getSendWriter()) {
+            writer.write("a\uD83D");
+            writer.flush();
+            writer.write("\uDE00b");
+        }
+        Assert.assertEquals("a\uD83D\uDE00b", writtenText(endpoint));
+    }
+
+    @Test
+    public void testWriterUnpairedSurrogateAcrossBuffersFails() throws Exception {
+        TestEndpoint endpoint = newEndpoint(newSessionExpectingClose());
+        Writer writer = endpoint.getSendWriter();
+        char[] prefix = new char[8191];
+        Arrays.fill(prefix, 'a');
+        Assert.assertThrows(IllegalArgumentException.class, () -> {
+            writer.write(new String(prefix) + "\uD83D");
+            writer.write("b");
+            writer.close();
+        });
+        EasyMock.verify(endpoint.getSession());
+    }
+
+    @Test
+    public void testWriterTrailingHighSurrogateFails() throws Exception {
+        TestEndpoint endpoint = newEndpoint();
+        Writer writer = endpoint.getSendWriter();
+        writer.write("a\uD83D");
+        Assert.assertThrows(IllegalArgumentException.class, writer::close);
+    }
+
+    @Test
     public void testAsyncSendThrowingHandlerExceptionNotMasked() throws Exception {
         TestEndpoint endpoint = newEndpoint();
         RuntimeException userException = new IllegalStateException("User handler exception");
@@ -738,6 +785,65 @@ public class TestWsRemoteEndpointImplBase {
         Assert.assertEquals(0, endpoint.failedBuffer.position());
         Assert.assertEquals(14, endpoint.failedBuffer.remaining());
         Assert.assertEquals(0, endpoint.wire.size());
+    }
+
+    private static String writtenText(TestEndpoint endpoint) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        for (byte[] bytes : endpoint.written) {
+            out.write(bytes, 0, bytes.length);
+        }
+        return new String(out.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    @Test
+    public void testAsyncSendBytesWithDeflateConsumesBuffer() throws Exception {
+        TestEndpoint endpoint = newDeflateEndpoint();
+        RecordingHandler handler = new RecordingHandler();
+        ByteBuffer data = newPayload();
+        endpoint.sendBytesByCompletion(data, handler);
+        Assert.assertTrue(handler.results.get(0).isOK());
+        Assert.assertEquals(4, data.limit());
+        Assert.assertEquals(4, data.position());
+    }
+
+    @Test
+    public void testAsyncSendConsumedBufferWithDeflate() throws Exception {
+        TestEndpoint endpoint = newDeflateEndpoint();
+        RecordingHandler handler = new RecordingHandler();
+        endpoint.sendBytesByCompletion(newPayload(), handler);
+        ByteBuffer data = newPayload();
+        data.position(data.limit());
+        endpoint.sendBytesByCompletion(data, handler);
+        Assert.assertTrue(handler.results.get(1).isOK());
+        // Nothing remains to be sent so an empty message is expected
+        Assert.assertEquals(2, endpoint.written.size());
+        Assert.assertEquals(0, endpoint.written.get(1).length);
+    }
+
+    @Test
+    public void testAsyncResendBytesWithDeflate() throws Exception {
+        TestEndpoint endpoint = newDeflateEndpoint();
+        RecordingHandler handler = new RecordingHandler();
+        ByteBuffer data = newPayload();
+        endpoint.sendBytesByCompletion(data, handler);
+        endpoint.sendBytesByCompletion(data, handler);
+        Assert.assertTrue(handler.results.get(1).isOK());
+        // The first send consumed the buffer so the second send is empty
+        Assert.assertEquals(2, endpoint.written.size());
+        Assert.assertEquals(0, endpoint.written.get(1).length);
+    }
+
+    private static ByteBuffer newPayload() {
+        ByteBuffer data = ByteBuffer.allocate(16);
+        data.put(new byte[] { 1, 2, 3, 4 });
+        data.flip();
+        return data;
+    }
+
+    private static TestEndpoint newDeflateEndpoint() {
+        TestEndpoint endpoint = newEndpoint();
+        endpoint.setTransformation(newDeflate());
+        return endpoint;
     }
 
     private static TestEndpoint newEndpoint() {
