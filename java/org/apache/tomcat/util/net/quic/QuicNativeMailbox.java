@@ -80,8 +80,11 @@ public class QuicNativeMailbox {
      * blocked here could invert the documented submitLock -&gt; native-access
      * lock order (discard listeners re-enter the endpoint's native-access
      * drains, which queue deferred work while holding that lock) and deadlock
-     * the endpoint stop/start. The in-lock check remains as the atomicity
-     * guarantee for submissions racing an open mailbox.
+     * the endpoint stop/start. The fast path also means a submission observing
+     * {@code closed == true} during {@link #open()} (while {@code open()} still
+     * holds this lock and runs {@link #discardPollTasks()} with {@code closed}
+     * true) is rejected without waiting for the reopen to finish. The in-lock
+     * check provides atomicity only for submissions that reach the lock.
      * <p>
      * The fast path is a mitigation, not an atomic guarantee: a submission
      * that reads a stale {@code closed == false} immediately before close()'s
@@ -150,6 +153,8 @@ public class QuicNativeMailbox {
      * @param confinementCheck applied at the start of every drain with the
      *                         operation name; asserts the poll-thread
      *                         (or stopped-poll-thread) confinement invariant
+     *
+     * @throws NullPointerException if {@code confinementCheck} is {@code null}
      */
     public QuicNativeMailbox(Consumer<String> confinementCheck) {
         this(confinementCheck, null);
@@ -164,6 +169,8 @@ public class QuicNativeMailbox {
      *                          (or stopped-poll-thread) confinement invariant
      * @param taskFailureHandler handles a task failure instead of the default
      *                          log-and-continue behaviour; may be {@code null}
+     *
+     * @throws NullPointerException if {@code confinementCheck} is {@code null}
      */
     public QuicNativeMailbox(Consumer<String> confinementCheck,
             Consumer<Throwable> taskFailureHandler) {
@@ -230,12 +237,16 @@ public class QuicNativeMailbox {
      * the poll loop has stopped, on the one thread the endpoint's confinement
      * policy permits - see the class documentation).
      * <p>
-     * Every submission kicks the endpoint's wake primitive so a task queued
-     * while the poll thread waits in {@code poll(2)} is executed on the next
-     * iteration instead of after the remaining wait timeout. The eventfd
-     * counter is drained by the poll loop at the top of each iteration before
-     * this queue, so a submission racing the drain cannot be lost: either the
-     * drain takes the task or the kick still wakes the wait.
+     * When a waker is installed, every accepted submission kicks the
+     * endpoint's wake primitive so a task queued while the poll thread waits
+     * in {@code poll(2)} is executed on the next iteration instead of after
+     * the remaining wait timeout; rejected submissions return {@code false}
+     * without kicking. The eventfd counter is drained by the poll loop at the
+     * top of each iteration before this queue, so a submission racing the
+     * drain cannot be lost: either the drain takes the task or the kick still
+     * wakes the wait. When no waker is installed (during endpoint startup or
+     * after {@link #setWaker(Runnable)} clears it), a queued task still runs
+     * on the next timed poll-loop iteration.
      *
      * <p>
      * The waker may run after a concurrent {@link #close()} has released the
@@ -293,9 +304,12 @@ public class QuicNativeMailbox {
             } catch (Throwable t) {
                 // The task is already queued; it will run on the poll loop's
                 // next iteration (a wake failure only delays it until the
-                // current timed wait expires). Propagating the exception
-                // would make the caller believe the task was not accepted and
-                // release accounting that the queued task still owns.
+                // current timed wait expires). Propagating a non-fatal wake
+                // failure would make the caller believe the task was not
+                // accepted and release accounting that the queued task still
+                // owns; fatal VM errors are rethrown by
+                // ExceptionUtils.handleThrowable() as documented (except
+                // StackOverflowError, which it swallows).
                 ExceptionUtils.handleThrowable(t);
                 log.warn(sm.getString("mailbox.wakerError"), t);
             }
@@ -309,9 +323,13 @@ public class QuicNativeMailbox {
      * discarded (their target connections are freed by the stop path) and
      * later submissions are rejected until {@link #open()}.
      *
-     * @throws Error if a discard listener or the task failure handler rethrows
-     *         a fatal failure; the queue has already been fully drained and
-     *         the mailbox remains closed
+     * @throws Error if a discard listener, the task failure handler, or the
+     *         confinement check rethrows a fatal failure; the queue has
+     *         already been fully drained and the mailbox remains closed
+     * @throws RuntimeException if a discard listener, the task failure
+     *         handler, or the confinement check rethrows a runtime exception;
+     *         the queue has already been fully drained and the mailbox remains
+     *         closed
      */
     public void close() {
         // Keep the discard and the closed=true write atomic against both
@@ -330,18 +348,29 @@ public class QuicNativeMailbox {
      * Re-opens the mailbox for a new endpoint start, discarding anything a
      * racing stop-path submission may have left behind.
      *
-     * @throws Error if a discard listener or the task failure handler rethrows
-     *         a fatal failure; the queue has already been fully drained and
-     *         the mailbox is left open
+     * @throws Error if a discard listener, the task failure handler, or the
+     *         confinement check rethrows a fatal failure; the queue has
+     *         already been fully drained and the mailbox is left open
+     * @throws RuntimeException if a discard listener, the task failure
+     *         handler, or the confinement check rethrows a runtime exception;
+     *         the queue has already been fully drained and the mailbox is left
+     *         open
      */
     public void open() {
-        // Keep the discard and the reopen atomic against submitPollTask();
-        // otherwise a worker that checks closed between the discard and the
-        // closed=false write sees "closed" and has its task rejected even
-        // though the mailbox is about to be usable again. discardPollTasks()
-        // must still run while closed is true so onDiscard notifications also
-        // cannot resubmit during the discard.
+        // Keep the discard and the reopen atomic against submissions that
+        // reach submitLock. A submission using the volatile fast path can still
+        // observe closed == true during the discard phase and be rejected even
+        // though the mailbox is about to be usable again; the lock prevents a
+        // submission that reaches the in-lock check from landing between the
+        // discard and the closed=false write. discardPollTasks() must still
+        // run while closed is true so onDiscard notifications also cannot
+        // resubmit during the discard.
         synchronized (submitLock) {
+            // Discard must run while closed even when open() is called on an
+            // already-open mailbox: otherwise a discard listener re-enters
+            // submitPollTask()/addDeferredWhileOpen() and its work is accepted
+            // while closed == false and then dropped by the discard loop.
+            closed = true;
             try {
                 discardPollTasks();
             } finally {
@@ -370,14 +399,28 @@ public class QuicNativeMailbox {
         // frees), so this drain must respect the same confinement invariant as
         // drainPollTasks(). All current close()/open() callers satisfy it
         // (the poll thread is stopped).
-        confinementCheck.accept("discardPollTasks");
+        Throwable confinementFailure = null;
+        try {
+            confinementCheck.accept("discardPollTasks");
+        } catch (Throwable t) {
+            confinementFailure = t;
+        }
         Runnable task;
         // A failure handler (or ExceptionUtils.handleThrowable() for a VM
         // error) may rethrow. Do not abort the remaining discards: remember
-        // the first rethrown failure and rethrow it once the queue has been
-        // drained, so close()/open() cannot leave tasks stranded.
-        Throwable rethrown = null;
+        // the first rethrown failure, preferring an Error over an earlier
+        // non-Error failure, and rethrow it once the queue has been drained,
+        // so close()/open() cannot leave tasks stranded.
+        Throwable rethrown = confinementFailure;
         while ((task = pollTasks.poll()) != null) {
+            if (confinementFailure != null) {
+                // The confinement check failed: drop the queued task to keep
+                // close()/open() from leaving stale tasks executable on a later
+                // drain, but do not run native onDiscard() work on an
+                // unpermitted thread. The confinement failure is rethrown
+                // after the queue has been emptied.
+                continue;
+            }
             if (task instanceof DiscardListener) {
                 try {
                     ((DiscardListener) task).onDiscard();
@@ -443,10 +486,12 @@ public class QuicNativeMailbox {
      * covers work queued before the wait, the second covers work queued by
      * handlers during the receive pass. The OpenSSL endpoint drains once per
      * iteration and relies on the wake kick plus the pending-task wait
-     * shortening to run mid-iteration submissions on the next iteration. If
-     * the task-failure handler rethrows (a
-     * fatal binding failure), the drain aborts and the remaining tasks stay
-     * queued until {@link #close()} or {@link #open()} discards them.
+     * shortening to run mid-iteration submissions on the next iteration. The
+     * drain aborts and the remaining tasks stay queued until {@link #close()}
+     * or {@link #open()} discards them if either the task-failure handler
+     * rethrows (a fatal binding failure) or, when no handler is configured,
+     * {@code ExceptionUtils.handleThrowable()} rethrows a
+     * {@code VirtualMachineError} other than {@code StackOverflowError}.
      *
      * @return {@code true} if at least one task ran
      */

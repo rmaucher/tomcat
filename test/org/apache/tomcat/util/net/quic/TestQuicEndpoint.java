@@ -16,11 +16,14 @@
  */
 package org.apache.tomcat.util.net.quic;
 
+import java.lang.reflect.Method;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 
 /**
@@ -56,8 +59,11 @@ public class TestQuicEndpoint {
         bytes[13] = 0;
         bytes[14] = 2;
         bytes[15] = 1;
+        // Construct an actual mapped Inet6Address (InetAddress.getByAddress()
+        // already unmaps on the scope-0 path), so the conversion branch is
+        // exercised rather than the pass-through branch.
         InetSocketAddress mapped = new InetSocketAddress(
-                InetAddress.getByAddress(bytes), PORT);
+                Inet6Address.getByAddress(null, bytes, -1), PORT);
         InetSocketAddress result = QuicEndpoint.unmapIpv4Mapped(mapped);
         Assert.assertEquals(
                 InetAddress.getByAddress(new byte[] { (byte) 192, 0, 2, 1 }),
@@ -93,6 +99,35 @@ public class TestQuicEndpoint {
                 InetAddress.getByAddress(bytes), PORT);
         Assert.assertEquals(compatible,
                 QuicEndpoint.unmapIpv4Mapped(compatible));
+    }
+
+
+    @Test
+    public void testPollZeroItemsNullArray() throws Exception {
+        Class<?> pollClass;
+        try {
+            pollClass = Class.forName(
+                    "org.apache.tomcat.util.net.quic.openssl.QuicPoll");
+        } catch (Throwable t) {
+            Assume.assumeTrue("OpenSSL QUIC bindings unavailable", false);
+            return;
+        }
+        Class<?> segmentClass = Class.forName("java.lang.foreign.MemorySegment");
+        Class<?> arenaClass = Class.forName("java.lang.foreign.Arena");
+        Object arena = arenaClass.getMethod("ofConfined").invoke(null);
+        try {
+            Object resultCount = arenaClass.getMethod("allocate", long.class)
+                    .invoke(arena, Long.valueOf(8L));
+            Method poll = pollClass.getMethod("poll", segmentClass,
+                    int.class, long.class, long.class, segmentClass);
+            int result = ((Integer) poll.invoke(null, null, Integer.valueOf(0),
+                    Long.valueOf(0L), Long.valueOf(0L), resultCount))
+                    .intValue();
+            Assert.assertEquals("Zero-item poll with a Java-null array must "
+                    + "succeed with result count 0", 1, result);
+        } finally {
+            ((AutoCloseable) arena).close();
+        }
     }
 
 

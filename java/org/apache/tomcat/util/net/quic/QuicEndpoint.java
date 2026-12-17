@@ -86,15 +86,25 @@ public abstract class QuicEndpoint<U> extends AbstractEndpoint<QuicStream, U> {
      */
     public void setQuicProtocol(QuicProtocol protocol) {
         this.quicProtocol = protocol;
+        // Transports that bake protocol parameters into a native configuration
+        // generation (quiche) must rebuild it; before bind the quiche hook is
+        // a no-op and bind builds from the new protocol, while the OpenSSL and
+        // ngtcp2 transports read the protocol live and keep the default no-op.
+        protocolConfigurationChanged();
     }
 
 
     /**
-     * Returns the per-stream read buffer size in bytes. The application
-     * protocol layer uses this value as the retention-window bound for
-     * partially re-assembled QPACK instructions and frames.
+     * Returns the effective maximum per-stream client-unidirectional retention
+     * and re-assembly window in bytes. The application protocol layer uses
+     * this value as the bound for partially re-assembled QPACK instructions
+     * and frames, so it must include any transport allocation floor rather
+     * than only the configured property. Transports that start with a smaller
+     * initial buffer may grow it up to this window; the value is snapshotted
+     * for HTTP/3 connection settings and lowering it at runtime is fail-closed
+     * for established connections.
      *
-     * @return The read buffer size in bytes
+     * @return The effective read buffer size in bytes
      */
     public abstract int getReadBufferSize();
 
@@ -137,11 +147,12 @@ public abstract class QuicEndpoint<U> extends AbstractEndpoint<QuicStream, U> {
      * dual-stack socket with v4-mapped sockaddr values; java.net-backed display
      * paths (getRemoteAddr()/getLocalAddr(), access logs, valves) expect the
      * dotted-IPv4 form java.net itself would report, so they convert the
-     * native value through this helper. This is a defensive display-path
-     * normaliser retained for callers that may hand it an {@link Inet6Address}
-     * directly: {@link InetAddress#getByAddress(byte[])} already unmaps
-     * v4-mapped addresses, so the common production path never reaches the
-     * conversion. Native sockaddr consumers must keep
+     * native value through this helper. Java's
+     * {@link InetAddress#getByAddress(byte[])} usually unmaps v4-mapped
+     * addresses on the common scope-0 path, but scoped address parsing and
+     * future callers can hand this helper an {@link Inet6Address} directly, so
+     * the conversion is retained as a display-path normaliser. Native sockaddr
+     * consumers must keep
      * the original value: the family has to match the bound socket for
      * sendmsg/recvmsg purposes.
      *

@@ -31,9 +31,14 @@ public interface QuicProtocol {
     /**
      * Returns the idle timeout to request for accepted connections
      * (RFC 9000 Section 10.1).
+     * <p>
+     * {@code 0} or less delegates to the transport's default; implementations
+     * may define their own default. For the bundled transports, OpenSSL and
+     * ngtcp2 default to 30,000 ms, while quiche leaves its default of no idle
+     * timeout in place.
      *
-     * @return The idle timeout in milliseconds; {@code 0} or less to leave
-     *         the transport default in place
+     * @return The idle timeout in milliseconds; {@code 0} or less delegates to
+     *         the transport default
      */
     long getIdleTimeoutMs();
 
@@ -58,11 +63,13 @@ public interface QuicProtocol {
      * implementation the parameter is likewise configurable (through the
      * accept-time custom callback) and ngtcp2's own default is zero
      * bidirectional streams, so the same one-stream floor applies as with
-     * quiche. With ngtcp2 the value is only raised for new connections: the
+     * quiche. With ngtcp2, runtime configuration changes apply only to
+     * connections accepted after the change (existing connections retain the
+     * limit captured when they were accepted). For new connections the
      * advertised limit is the maximum of the bind-time value and the current
-     * configuration, so a runtime decrease is enforced by the endpoint
-     * (streams past the limit are rejected with its stream-reject error) but
-     * is not re-advertised to the peer.
+     * configuration, so a runtime decrease is enforced by the endpoint on new
+     * connections (streams past the limit are rejected with its stream-reject
+     * error) but is not re-advertised to the peer.
      *
      * @return The configured maximum number of concurrent streams.
      *         Implementations may interpret {@code 0} or less as "use the
@@ -110,9 +117,10 @@ public interface QuicProtocol {
      * {@code "h3-29"} is not served by RFC 9114 implementations and must not
      * be advertised unless the draft wire format is supported).
      * <p>
-     * ALPN identifiers are wire byte strings (RFC 7301). Implementations must
-     * return ASCII-only identifiers, one byte per character, no longer than
-     * 255 bytes. quiche rejects a non-conforming identifier when the native
+     * ALPN identifiers are wire byte strings (RFC 7301 Section 3.1).
+     * Implementations must return a non-null array with non-null entries; each
+     * identifier must be non-empty (1 to 255 bytes), ASCII-only, one byte per
+     * character. quiche rejects a non-conforming identifier when the native
      * configuration is built, so the connector fails to start. OpenSSL (and
      * ngtcp2, which shares the OpenSSL certificate manager) validates per
      * handshake in the ALPN select callback: a non-conforming identifier is
@@ -177,10 +185,14 @@ public interface QuicProtocol {
 
     /**
      * Returns the application protocol error code the transport carries in
-     * the {@code CONNECTION_CLOSE} (RFC 9000 Section 19.19) when it must
-     * reject a connection on its own initiative, most commonly because the
-     * server is at its connection capacity (for HTTP/3:
-     * {@code H3_EXCESSIVE_LOAD}, RFC 9114 Section 8.1).
+     * the {@code CONNECTION_CLOSE} (RFC 9000 Section 19.19) when it fails an
+     * established connection on its own initiative (for HTTP/3:
+     * {@code H3_EXCESSIVE_LOAD}, RFC 9114 Section 8.1). Transports that can
+     * only send a transport-level {@code CONNECTION_CLOSE} before handshake
+     * establishment (quiche and ngtcp2) instead signal
+     * {@code CONNECTION_REFUSED} when rejecting a pending connection at
+     * connection capacity, so the application code is not carried on that
+     * path.
      *
      * @return The connection rejection error code for the application
      *         protocol

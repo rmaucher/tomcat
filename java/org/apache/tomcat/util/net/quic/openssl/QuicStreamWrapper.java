@@ -19,6 +19,7 @@ package org.apache.tomcat.util.net.quic.openssl;
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Cleaner;
 import java.nio.ByteBuffer;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -248,10 +249,14 @@ public class QuicStreamWrapper implements QuicStream {
 
     /**
      * Whether the endpoint has removed this stream from its bookkeeping
-     * (stream map, poll set and wrapper map). Set on the poll thread by
-     * {@code QuicOpenSSLEndpoint.deregisterStream()}. A worker thread that is
-     * still processing the stream when deregistration happens defers the SSL
-     * free until it stops touching the native object.
+     * (stream map, poll set and wrapper map). Normally set on the poll thread
+     * by {@code QuicOpenSSLEndpoint.deregisterStream()} and close/reject paths,
+     * but also set by {@code stopInternal()} on the stop thread after
+     * poll-thread join and by {@code QuicConnectionWrapper.closeAllStreams()}
+     * (poll thread, stop/start thread after poll stop, or the last completing
+     * worker), which is why it is volatile. A worker thread that is still
+     * processing the stream when deregistration happens defers the SSL free
+     * until it stops touching the native object.
      */
     private volatile boolean deregistered;
 
@@ -375,8 +380,9 @@ public class QuicStreamWrapper implements QuicStream {
      * deferred drain when it first claims the stream (which may be long after
      * the enqueue, and always after the owning handler has released the
      * claim), so the bound starts at claim release and cannot be extended by
-     * later re-queues. The atomic compare-and-set makes concurrent/repeated
-     * claims keep the earliest deadline rather than overwriting it.
+     * later re-queues. The atomic compare-and-set keeps the first deadline
+     * armed (first CAS wins), so concurrent/repeated claims cannot overwrite
+     * or extend it; it does not compare deadline magnitudes.
      *
      * @param deadline The absolute {@link System#nanoTime()} deadline
      */
@@ -468,8 +474,9 @@ public class QuicStreamWrapper implements QuicStream {
      *
      * @param capacity The requested capacity; ignored when not smaller than
      *                 the current capacity. Throws {@link IllegalStateException}
-     *                 when the buffer holds unconsumed bytes (see the method
-     *                 summary).
+     *                 when a smaller replacement would discard unconsumed bytes
+     *                 (the buffer must be an empty put-mode buffer with
+     *                 position 0 and limit equal to capacity).
      */
     public void shrinkReadBuffer(int capacity) {
         ByteBuffer current = readBuffer;
@@ -477,12 +484,15 @@ public class QuicStreamWrapper implements QuicStream {
                 capacity >= current.capacity()) {
             return;
         }
-        if (current.position() != 0) {
-            // A caller that hands over a non-empty buffer would silently lose
-            // the unconsumed bytes; fail instead of discarding them.
+        if (current.position() != 0 || current.limit() != current.capacity()) {
+            // Require an empty put-mode buffer: position==0 and limit==capacity.
+            // A read-mode/flipped buffer with unconsumed bytes in
+            // [position, limit) must not be silently discarded.
             throw new IllegalStateException(
-                    "shrinkReadBuffer requires an empty buffer, position=" +
-                            current.position());
+                    "shrinkReadBuffer requires an empty put-mode buffer: "
+                            + "position=" + current.position() +
+                            ", limit=" + current.limit() +
+                            ", capacity=" + current.capacity());
         }
         readBuffer = ByteBuffer.allocate(capacity);
     }
@@ -492,10 +502,10 @@ public class QuicStreamWrapper implements QuicStream {
      * Moves buffered bytes from a put-mode source buffer into a destination
      * buffer, restoring the source's put-mode protocol
      * ({@code [0, position)} occupied, limit == capacity) on the way out.
-     * This is the single implementation of the pre-read hand-over; the body
-     * used to exist in duplicate (the endpoint's prefetch and the wrapper's
-     * pre-read branch) and the {@code drainStreamInto} javadoc identifies
-     * that body as the historical divergence spot.
+     * This is the single implementation of the pre-read hand-over used by
+     * {@code prefetchStreamData()}, {@code fillReadBufferDirect()} and
+     * {@code growReadBuffer()}; the copy restores the source's put-mode
+     * invariant on both success and failure.
      * <p>
      * The copy is bound to the destination's remaining space; bytes that do
      * not fit stay buffered at the head of the source, ready for the next
@@ -552,9 +562,11 @@ public class QuicStreamWrapper implements QuicStream {
      * mapped from the native stream state.
      *
      * @param state The read state
+     *
+     * @throws NullPointerException if {@code state} is {@code null}
      */
     public void setReadState(ReadState state) {
-        this.readState = state;
+        this.readState = Objects.requireNonNull(state, "state");
     }
 
 
@@ -675,14 +687,18 @@ public class QuicStreamWrapper implements QuicStream {
     }
 
     /**
-     * Frees the native stream SSL object exactly once, atomically. Explicit
-     * cleanup paths (closeStream/closeStreamByHandler) call this; the
-     * Cleaner's {@link DeferredStreamFree} uses the same shared
-     * {@link AtomicBoolean} and {@code SSL_free} guard instead of calling this
-     * method, so {@code SSL_free} still runs at most once even if they race. A
-     * stream SSL holds a reference on the owning connection, so it must be
-     * freed before the connection SSL (per SSL_new_stream(3)); {@code SSL_free}
-     * on the connection does not free its streams.
+     * Frees the native stream SSL object exactly once, atomically. The
+     * instance method is called by {@code freeSslIfIdle()} and by the
+     * mailbox's {@code drainPendingStreamDrains()}; {@code closeStream()} and
+     * {@code closeStreamByHandler()} reach it indirectly through
+     * {@code queueStreamDrain()}. The Cleaner's {@link DeferredStreamFree} and
+     * {@code freeSslIfIdle()} both route through the shared static
+     * {@code freeSslOnce(MemorySegment, AtomicBoolean, AtomicBoolean)} guard,
+     * so {@code SSL_free} still runs at most once even if explicit cleanup and
+     * the Cleaner race. A stream SSL holds a reference on the owning
+     * connection, so it must be freed before the connection SSL (per
+     * SSL_new_stream(3)); {@code SSL_free} on the connection does not free its
+     * streams.
      */
     public void freeSslOnce() {
         freeSslOnce(ssl, freed,

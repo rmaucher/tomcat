@@ -44,9 +44,10 @@ import org.apache.tomcat.util.res.StringManager;
  * loop materialises the current ready subset into the native array via
  * {@link #writePollItems()}, rewriting every selected slot's struct (including
  * revents) on each pass; {@code SSL_poll()} therefore never sees the full
- * membership array, only the subset. Removal is O(1) (swap-remove of the
- * membership slot). Add is amortized O(1): capacity doubles on growth and
- * halves when the set falls to a quarter of its capacity, with the native
+ * membership array, only the subset. Removal is amortized O(1): swap-remove
+ * is O(1), with an occasional O(capacity) shrink resize when the set falls to
+ * a quarter of its capacity. Add is amortized O(1): capacity doubles on growth
+ * and halves when the set falls to a quarter of its capacity, with the native
  * array, slots array and poll-subset array reallocated together (the subset is
  * sized {@code max(newCapacity, pollCount)} so a shrink during event dispatch
  * cannot lose subset entries).
@@ -63,15 +64,15 @@ import org.apache.tomcat.util.res.StringManager;
  * revents are read back from the compact subset slots via
  * {@link #syncPollRevents()}.
  * <p>
- * All mutation of this class (add, remove, clear and the want_events
- * updates made through the items) happens on the QUIC poll thread:
- * {@code bind()} adds the listener item before the poll thread starts,
- * worker threads hop poll-set mutations to the poll thread, and the set is
- * cleared by {@code stopInternal()}, and cleared and closed again by
- * {@code unbind()}'s bind-resource release, all only after the poll thread
- * has stopped. The mutation entry points perform no locking
- * of their own; the lookup map is a ConcurrentHashMap purely as a defensive
- * measure - all access is poll-thread-confined as stated above.
+ * While the poll loop runs, membership/poll-subset/want-events state is owned
+ * by the QUIC poll thread (worker mutations hop to it via the mailbox).
+ * Before the poll thread starts ({@code bind()} adds the listener item) and
+ * after the poll thread has been joined/stopped (stop-thread drained poll
+ * tasks, shutdown drain, {@code pollSet.clear()}/{@code closeAllStreams()},
+ * and {@code unbind()} bind-resource release), the bind/stop/unbind thread
+ * accesses the same state sequentially on a single thread. There is no
+ * concurrent access, so the mutation entry points perform no locking of their
+ * own; the lookup map is a ConcurrentHashMap purely as a defensive measure.
  */
 public class QuicPollSet {
 
@@ -167,7 +168,9 @@ public class QuicPollSet {
     /**
      * Items selected for the current poll pass. This is a compact subset of
      * the set and is rewritten into the beginning of the native array before
-     * each {@code SSL_poll()} call. Poll-thread confined.
+     * each {@code SSL_poll()} call. Owned by the poll thread while the loop
+     * runs; after the poll thread has joined/stopped the stop/lifecycle thread
+     * accesses it sequentially during clear()/resize(), never concurrently.
      */
     private QuicPollItem[] pollItems;
 
@@ -188,9 +191,12 @@ public class QuicPollSet {
 
 
     /**
-     * Creates the poll set with a confinement check applied to every mutating
-     * entry point under {@code -ea}. The endpoint supplies its
-     * {@code assertNativeAccess()} checker.
+     * Creates the poll set with a confinement check applied to the membership
+     * mutators {@link #add(QuicPollItem)}, {@link #remove(long)} and
+     * {@link #clear()} under {@code -ea}. The endpoint supplies its
+     * {@code assertNativeAccess()} checker; poll-subset mutators such as
+     * {@link #beginPoll()} and {@link #addPollItem(QuicPollItem)} are
+     * poll-thread-only by caller contract and do not invoke the checker.
      *
      * @param confinementCheck The confinement check, called with the
      *                         operation name
@@ -780,7 +786,8 @@ public class QuicPollSet {
         } catch (Throwable t) {
             ExceptionUtils.handleThrowable(t);
             if (log.isDebugEnabled()) {
-                log.debug(sm.getString("quicPollSet.closeArenaError", "old native array"), t);
+                log.debug(sm.getString("quicPollSet.resizeArenaCloseError",
+                        "old native array"), t);
             }
         }
     }

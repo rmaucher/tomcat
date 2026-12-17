@@ -51,9 +51,12 @@ final class QpackHuffman {
      * errors as failures and failing the connection is this
      * implementation's conservative choice: RFC 9204 does not mandate the
      * scoping. The error code is context-specific: field-section failures use
-     * H3_QPACK_DECOMPRESSION_FAILED (RFC 9204 Section 7.2.4.2), while
-     * failures inside encoder/decoder-stream instructions use the
-     * stream-specific QPACK error (Section 6). HTTP message-level
+     * H3_QPACK_DECOMPRESSION_FAILED (RFC 9204 Section 6, registered in Section
+     * 8.3), while encoder-stream instruction literal failures use
+     * H3_QPACK_ENCODER_STREAM_ERROR (RFC 9204 Sections 6 and 8.3). Huffman
+     * coding itself is defined by RFC 9204 Section 4.1.2 and RFC 7541
+     * Section 5.2; decoder-stream instructions contain no string literals.
+     * HTTP message-level
      * syntax of the decoded characters is deliberately not checked here:
      * field lines are classified as malformed messages (stream error of
      * type H3_MESSAGE_ERROR) by the message layer
@@ -85,7 +88,8 @@ final class QpackHuffman {
             // matching the incomplete-input rewind contract of the QPACK
             // decoder.
             data.position(start);
-            throw new QpackException(e.getMessage(), e);
+            throw new QpackException(sm.getString("qpack.huffmanDecodingFailed",
+                    e.getMessage()), e);
         }
     }
 }

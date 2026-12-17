@@ -237,6 +237,31 @@ public class TestRfc9218 extends Http3TestBase {
 
 
     @Test
+    public void testPriorityUpdateBufferEvictsDownToLoweredLimit()
+            throws Exception {
+        Http3ConnectionManager.ConnectionState state =
+                new Http3ConnectionManager.ConnectionState(null);
+        state.setMaxConcurrentStreams(64);
+        for (long id = 0; id < 64; id++) {
+            state.applyPriorityUpdate(id * 4, new Priority());
+        }
+        state.setMaxConcurrentStreams(16);
+        state.applyPriorityUpdate(1000, new Priority());
+
+        java.lang.reflect.Field field = Http3ConnectionManager
+                .ConnectionState.class.getDeclaredField(
+                        "pendingPriorityUpdates");
+        field.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        java.util.Map<Long,Priority> pending =
+                (java.util.Map<Long,Priority>) field.get(state);
+        Assert.assertEquals("Lowering maxConcurrentStreams must bring the "
+                + "pending buffer down to the new bound immediately",
+                16, pending.size());
+    }
+
+
+    @Test
     public void testPriorityUpdateBufferHasIndependentCap() throws Exception {
         Http3ConnectionManager.ConnectionState state =
                 new Http3ConnectionManager.ConnectionState(null);

@@ -58,9 +58,9 @@ import org.apache.tomcat.util.ExceptionUtils;
  * </pre>
  * <p>
  * The native layouts and the {@code struct timeval} used by the poll loop come
- * from {@link QuicPlatformSupport.Abi}. The platform selector rejects an ABI
- * that cannot represent them, rather than silently passing a mismatched struct
- * to {@code SSL_poll()}.
+ * from {@link QuicPlatformSupport.Abi}. The endpoint/availability gate rejects
+ * an unavailable platform or unsupported ABI before {@code SSL_poll()} can be
+ * invoked, rather than silently passing a mismatched struct.
  */
 public final class QuicPoll {
 
@@ -72,12 +72,13 @@ public final class QuicPoll {
     /**
      * Largest positive timeout accepted by
      * {@link #poll(MemorySegment, int, long, long, MemorySegment)}. Larger
-     * values are treated as an infinite wait. The ceiling is conservative:
-     * OpenSSL computes {@code deadline = monotonic_now + tv_sec * 1e9 +
-     * tv_usec * 1e3} in a signed 64-bit nanosecond {@code OSSL_TIME}, so the
-     * safe value depends on the host's monotonic uptime; 4e12 ms keeps the sum
-     * below {@code Long.MAX_VALUE} for any plausible uptime (the old 9e12 ms
-     * ceiling could wrap once uptime exceeded roughly 7 years).
+     * values are treated as an infinite wait. OpenSSL's {@code OSSL_TIME} is an
+     * unsigned 64-bit tick count since the epoch ({@code gettimeofday()} wall
+     * clock on non-Windows, ~584-year range), and {@code ossl_time_add()}
+     * saturates overflowing deadlines to infinity; the 4e12 ms ceiling
+     * ({@code 4e18 ns}) is a conservative finite bound well below overflow for
+     * both the unsigned OpenSSL arithmetic and Java's signed {@code long}
+     * representation.
      */
     private static final long MAX_TIMEOUT_MS = 4_000_000_000_000L;
 
@@ -87,7 +88,7 @@ public final class QuicPoll {
     public static final int BIO_POLL_DESCRIPTOR_TYPE_SSL = 2;
 
     /*
-     * SSL_POLL_EVENT constants - values of the SSL_POLL_EVENT_* enum in
+     * SSL_POLL_EVENT constants - values of the SSL_POLL_EVENT_* macros in
      * OpenSSL's ssl.h (not exposed by the generated openssl_h bindings).
      */
     /**
@@ -154,11 +155,12 @@ public final class QuicPoll {
 
     /**
      * Flag corresponding to OpenSSL's {@code SSL_POLL_FLAG_NO_HANDLE_EVENTS}.
-     * {@code SSL_poll()} must not drive the QUIC engine itself (no tick); the
-     * endpoint ticks explicitly with {@code SSL_handle_events()} so one tick
-     * per loop iteration services the whole shared engine (all connections of
-     * the listener ticked per the OpenSSL 4.x reactor model) instead of one
-     * full-engine tick per poll item.
+     * In non-blocking mode {@code SSL_poll()} does not drive the QUIC engine
+     * itself (no tick); if a blocking call actually blocks, OpenSSL may still
+     * tick despite this flag. The endpoint uses timeout 0 (non-blocking) and
+     * ticks explicitly with {@code SSL_handle_events()} so one tick per loop
+     * iteration services the whole shared engine instead of one full-engine
+     * tick per poll item.
      */
     public static final long SSL_POLL_FLAG_NO_HANDLE_EVENTS = 1L << 0;
     /**
@@ -229,9 +231,11 @@ public final class QuicPoll {
     public static final long SSL_ACCEPT_STREAM_BIDI = 4L;
 
     /*
-     * SSL_STREAM_STATE_* values from ssl.h; SSL_STREAM_STATE_NONE (0, the
-     * "not a stream" sentinel) is never reported through the read/write state
-     * getters and stays undefined.
+     * SSL_STREAM_STATE_* values from ssl.h. SSL_STREAM_STATE_NONE (0) is
+     * returned for non-stream/non-QUIC objects or when the state query fails;
+     * it is not one of the values handled by the write-state predicates, so
+     * callers must query only live stream SSL objects and treat unexpected
+     * NONE as a programming/error condition.
      */
     /**
      * Stream state is OK.
@@ -306,13 +310,20 @@ public final class QuicPoll {
      *
      * @param nativeArray The native array of SSL_POLL_ITEM structs
      * @param count       The number of items
-     * @param timeoutMs   Timeout in milliseconds (0 = non-blocking, any negative value = infinite)
-     *                    Values above {@link #MAX_TIMEOUT_MS} are also treated
-     *                    as infinite: OpenSSL converts the timeval to signed
-     *                    64-bit nanoseconds, which overflows above ~292 years.
+     * @param timeoutMs   Timeout in milliseconds (0 = non-blocking, any
+     *                    negative value = infinite). Values above
+     *                    {@link #MAX_TIMEOUT_MS} are also treated as infinite:
+     *                    OpenSSL's unsigned 64-bit nanosecond {@code OSSL_TIME}
+     *                    saturates rather than wrapping, but the ceiling keeps
+     *                    the timeout safely finite in both unsigned and signed
+     *                    64-bit arithmetic.
      * @param flags       {@code SSL_POLL_*} flags, 0 or
      *                    {@link #SSL_POLL_FLAG_NO_HANDLE_EVENTS}
      * @param resultCount Output parameter for number of items with events
+     *     A non-negative timeout uses the calling thread's confined scratch
+     *     arena (timeval); callers that terminate the thread must invoke
+     *     {@link #releaseThreadScratch()} (or keep the thread long-lived and
+     *     release it at loop shutdown).
      *
      * @return Per {@code SSL_poll(3)} (OpenSSL 3.5+): return 1 with
      *         {@code resultCount == 0} means timeout; return 1 with
@@ -334,8 +345,17 @@ public final class QuicPoll {
             throw new IllegalArgumentException(
                     "count must be >= 0: " + count);
         }
-        if (count > 0 && (nativeArray == null ||
-                nativeArray.equals(MemorySegment.NULL))) {
+        if (nativeArray == null) {
+            if (count > 0) {
+                throw new IllegalArgumentException(
+                        "nativeArray must not be NULL when count > 0");
+            }
+            // Native SSL_poll() never dereferences items when num_items == 0;
+            // Java null is not a valid FFM MemorySegment carrier, so normalize
+            // it to the native NULL pointer for the zero-item case.
+            nativeArray = MemorySegment.NULL;
+        }
+        if (count > 0 && nativeArray.equals(MemorySegment.NULL)) {
             throw new IllegalArgumentException(
                     "nativeArray must not be NULL when count > 0");
         }
@@ -354,13 +374,11 @@ public final class QuicPoll {
         }
         MemorySegment timeoutPtr;
         if (timeoutMs < 0 || timeoutMs > MAX_TIMEOUT_MS) {
-            // Infinite timeout. A positive value above the safe ceiling is
-            // treated as infinite because SSL_poll() computes
-            // deadline = monotonic_now + tv_sec*1e9 + tv_usec*1e3 in a signed
-            // 64-bit nanosecond OSSL_TIME; a value near the ceiling could wrap
-            // once the host's monotonic uptime is large enough (see
-            // MAX_TIMEOUT_MS). The current sole caller passes 0, which takes
-            // the native immediate-readout path.
+            // Infinite timeout. Positive values above the conservative ceiling
+            // are treated as infinite; see MAX_TIMEOUT_MS for the unsigned
+            // OSSL_TIME ticks-since-epoch saturation semantics. The current
+            // sole caller passes 0, which takes the native immediate-readout
+            // path.
             timeoutPtr = MemorySegment.NULL;
         } else {
             // The poll loop calls this once per iteration; keep the confined

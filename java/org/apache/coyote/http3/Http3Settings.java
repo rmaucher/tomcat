@@ -128,11 +128,11 @@ final class Http3Settings {
 
 
     /*
-     * Returns whether the identifier was defined in HTTP/2 but has no
-     * corresponding HTTP/3 setting (RFC 9114 Section 7.2.4.1; the reserved
-     * identifiers are registered in Table 3, Section 11.2.2).
-     * Genuinely unknown identifiers are not reserved and MUST be ignored
-     * (RFC 9114 Section 7.2.4).
+     * Returns whether the identifier is reserved by RFC 9114 Table 3
+     * (HTTP/2-derived 0x02-0x05, whose receipt Section 7.2.4.1 requires to be
+     * H3_SETTINGS_ERROR, plus 0x00, which this implementation rejects
+     * conservatively with the same error). Genuinely unknown identifiers are
+     * not reserved and MUST be ignored (RFC 9114 Section 7.2.4).
      */
     private static boolean isReservedSettingIdentifier(long identifier) {
         for (long reserved : RESERVED_SETTING_IDENTIFIERS) {
@@ -186,13 +186,13 @@ final class Http3Settings {
      * @param buffer The buffer to write to
      * @param qpackMaxTableCapacity QPACK max table capacity
      * @param qpackBlockedStreams Maximum number of streams the local QPACK
-     *        decoder may block; advertised only when non-zero (the RFC 9204
-     *        Section 5 default)
+     *        decoder may block; advertised only when positive (omitted for 0
+     *        and negative values; the RFC 9204 Section 5 default is 0)
      * @param maxFieldSectionSize The maximum field section size to advertise;
      *        the value is clamped to [0, Integer.MAX_VALUE] so that zero and
      *        negative values advertise the zero-byte limit the decoder
-     *        actually enforces (RFC 9114 Section 4.2.2 uses the absence of
-     *        the setting to mean unlimited)
+     *        actually enforces (RFC 9114 Section 7.2.4.1 and Section 11.2.2
+     *        Table 3 define the absent setting as unlimited)
      * @param enableConnectProtocol Whether to enable extended CONNECT (RFC 9220)
      * @param h2CompatibleIdentity Whether to advertise the unregistered
      *        local extension identifier 0x22 (no specification defines it or
@@ -205,10 +205,10 @@ final class Http3Settings {
         Qpack.encodeQuicInteger(buffer, Constants.H3_SETTINGS_QPACK_MAX_TABLE_CAPACITY);
         // Clamp the configured capacity with the shared bound the decoder
         // construction also applies (Constants.clampToNonNegativeInt): a
-        // negative value would otherwise be written as its two's-complement
-        // byte, which for -64..-1 a conformant peer reads as the start of an
-        // 8-byte varint (swallowing the following SETTINGS bytes) and for
-        // other negatives as a silently different value.
+        // negative value would otherwise be written as its low byte, whose
+        // two-bit length prefix can announce a multi-byte varint (swallowing
+        // following SETTINGS bytes) or decode as a different value, depending
+        // on the byte.
         Qpack.encodeQuicInteger(buffer,
                 Constants.clampToNonNegativeInt(qpackMaxTableCapacity));
         // QPACK_BLOCKED_STREAMS (0x07, RFC 9204 Section 5) states how many

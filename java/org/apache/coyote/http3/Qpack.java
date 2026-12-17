@@ -300,15 +300,14 @@ final class Qpack {
      * <p>
      * The value MUST be within the encodable domain of the format,
      * {@code 0} to {@code 2^62 - 1} inclusive: this method performs no
-     * range check and silently mis-encodes anything outside it (any negative
-     * value falls into the one-byte branch because it compares less than 64,
-     * writing only the low byte of a value whose encoded length and prefix
-     * do not match; for example {@code -1} writes {@code 0xFF}, whose
-     * two-bit prefix announces an eight-byte encoding that is not present,
-     * desynchronising any reader; a value of {@code 2^62} or greater
-     * overlays the two-bit prefix), so
-     * bounding the input is the caller's contract (the current callers
-     * clamp or use known-bounded values).
+     * range check and silently mis-encodes anything outside it. Negative
+     * values take the one-byte branch and write only their low byte, which
+     * either decodes as an unrelated one-byte value or announces missing
+     * continuation bytes and desynchronises the reader. Values of
+     * {@code 2^62} or greater take the eight-byte branch and are silently
+     * truncated modulo {@code 2^62}. Bounding the input is therefore the
+     * caller's contract (the current callers clamp or use known-bounded
+     * values).
      *
      * @param target The buffer to write to
      * @param value The integer to encode, in the range {@code 0} to
@@ -398,8 +397,10 @@ final class Qpack {
                 // RFC 9204 Section 7.4: scope depends on the stream class,
                 // decided by the consumer - see QpackValueTooLargeException.
                 throw new QpackValueTooLargeException(
-                        sm.getString("qpack.integerOverflow"), value,
-                        MAX_IRP_VALUE);
+                        sm.getString("qpack.integerPrefixOverflow",
+                                Long.valueOf(value),
+                                Long.valueOf(MAX_IRP_VALUE)),
+                        value, MAX_IRP_VALUE);
             }
             value += (long) (b & 0x7F) << shift;
             shift += 7;
@@ -467,12 +468,14 @@ final class Qpack {
      * <p>
      * The value MUST be within the iRP domain of RFC 9204 Section 4.1.1,
      * {@code 0} to {@link #MAX_IRP_VALUE} inclusive. This method performs no
-     * range check: a negative value falls into the in-prefix branch and
-     * produces a byte whose high bits are set (the peer then reads it as an
-     * unterminated continuation), and a value above {@code MAX_IRP_VALUE}
-     * cannot be represented in the 62-bit family. Bounding the input is the
-     * caller's contract; the production callers pass stream IDs, table
-     * indexes, lengths and insert counts that are already bounded.
+     * range check: negative values fall into the in-prefix branch and are
+     * truncated to one byte after OR-ing with {@code upper}, so the resulting
+     * prefix may be all ones (making the peer expect continuation bytes that
+     * were not written) or an arbitrary in-range value, silently corrupting the
+     * integer; a value above {@code MAX_IRP_VALUE} cannot be represented in
+     * the 62-bit family. Bounding the input is the caller's contract; the
+     * production callers pass stream IDs, table indexes, lengths and insert
+     * counts that are already bounded.
      *
      * @param target The buffer to write to
      * @param upper  Bits occupying the top (8-n) positions of the first byte
@@ -538,13 +541,17 @@ final class Qpack {
      * use the same accounting - 32 bytes of overhead plus the byte lengths
      * of the name and the value (a null name or value counts as zero).
      * <p>
-     * Tomcat represents header values as ISO-8859-1 characters and the
-     * decoder produces one character per wire byte, so the byte length is
-     * the Java string length. Counting UTF-8 bytes here would overstate
-     * entries containing obs-text and reject field sections that fit the
-     * configured limit. Shared by the dynamic table / field section limit
-     * accounting in QpackDecoder and the response field section size
-     * accounting in Http3Processor so the two cannot drift.
+     * Tomcat represents QPACK-decoded and encoder-validated header values as
+     * ISO-8859-1 characters and the decoder produces one character per wire
+     * byte, so for those validated strings the byte length is the Java string
+     * length. Counting UTF-8 bytes here would overstate entries containing
+     * obs-text and reject field sections that fit the configured limit. Shared
+     * by the dynamic table / field section limit accounting in QpackDecoder and
+     * the response field section size accounting in Http3Processor; callers
+     * applying the size to raw application headers must filter/validate fields
+     * (for example via {@code QpackEncoder.isEncodableValue}) and convert to
+     * wire bytes first, because such strings can contain non-Latin-1 or invalid
+     * characters that will not be encoded.
      *
      * @param name  Field line name, possibly null
      * @param value Field line value, possibly null
@@ -628,8 +635,10 @@ final class Qpack {
         if (lengthValue > Integer.MAX_VALUE) {
             // RFC 9204 Section 7.4 - see QpackValueTooLargeException.
             throw new QpackValueTooLargeException(
-                    sm.getString("qpack.integerOverflow"), lengthValue,
-                    Integer.MAX_VALUE);
+                    sm.getString("qpack.integerOverflow",
+                            Long.valueOf(lengthValue),
+                            Long.valueOf(Integer.MAX_VALUE)),
+                    lengthValue, Integer.MAX_VALUE);
         }
         int length = (int) lengthValue;
         if (length > maxEncodedLength) {

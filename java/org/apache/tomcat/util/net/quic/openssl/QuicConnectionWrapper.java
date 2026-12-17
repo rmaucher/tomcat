@@ -290,9 +290,10 @@ public class QuicConnectionWrapper implements QuicConnection {
      * peer chain - the X.509 parsing are performed once per connection instead
      * of once per stream. All values are resolved on the poll thread; the fields
      * are volatile so the cached result is visible to the worker threads that
-     * read them. Concurrent resolution of the same value is idempotent (the
-     * values are connection-invariant), so the check-then-populate is left
-     * unsynchronized and simply converges on the same result.
+     * read them. Successful peer-certificate publication uses
+     * {@link #cachePeerCertsIfUnresolved(X509Certificate[])} so concurrent
+     * resolvers converge atomically on the first valid chain and a failed/null
+     * resolution is never published as resolved.
      */
     private volatile String cachedCipherSuite;
     private volatile X509Certificate[] cachedPeerCerts;
@@ -350,6 +351,30 @@ public class QuicConnectionWrapper implements QuicConnection {
 
     void setPeerCertsResolved(boolean resolved) {
         this.peerCertsResolved = resolved;
+    }
+
+
+    /**
+     * Atomically publishes the first valid peer-certificate chain. Concurrent
+     * first callers race on this method; a later resolution returns false and
+     * cannot overwrite the already-published chain. A {@code null} failure
+     * result is not a resolvable chain and is ignored so the cache remains
+     * unresolved for a retry.
+     *
+     * @param peerCerts The resolved chain (empty array for "no peer cert"),
+     *                  or {@code null} for a failure result
+     *
+     * @return {@code true} if this call published the chain, {@code false}
+     *         if already resolved or the result was null
+     */
+    synchronized boolean cachePeerCertsIfUnresolved(
+            X509Certificate[] peerCerts) {
+        if (peerCertsResolved || peerCerts == null) {
+            return false;
+        }
+        cachedPeerCerts = peerCerts.clone();
+        peerCertsResolved = true;
+        return true;
     }
 
 
@@ -592,10 +617,16 @@ public class QuicConnectionWrapper implements QuicConnection {
      */
     @Override
     public String getSniHostName() {
+        // Read the resolved flag before the host name: a volatile read of
+        // sniResolved == true synchronizes with the writer's prior
+        // sniHostName publication, so a resolved non-empty value cannot be
+        // paired with a stale empty host name.
+        boolean resolved = sniResolved;
         String result = sniHostName;
-        if (result == null || (result.isEmpty() && !sniResolved)) {
+        if (result == null || (result.isEmpty() && !resolved)) {
             QuicOpenSSLEndpoint endpoint = this.endpoint;
-            if (endpoint == null || isClosed() || isFreed()) {
+            if (endpoint == null || isClosed() || isFreed() ||
+                    hasConnectionFreeFailure()) {
                 // No poll thread to hop the native call to (endpoint not
                 // wired in yet), or the native connection is already gone.
                 // Calling SSL_get_servername here would race the poll loop
@@ -647,7 +678,7 @@ public class QuicConnectionWrapper implements QuicConnection {
      * called on the QUIC poll thread.
      */
     private String readSniHostNameCached() {
-        if (isClosed() || isFreed()) {
+        if (isClosed() || isFreed() || hasConnectionFreeFailure()) {
             // The connection was torn down between queueing this hop and its
             // execution (the free is poll-thread-confined too, so this check
             // is race-free). The native connection may already be freed;
@@ -696,10 +727,8 @@ public class QuicConnectionWrapper implements QuicConnection {
         if (namePtr.equals(MemorySegment.NULL)) {
             return null;
         }
-        // Host names are case-insensitive and the endpoint's SSL host config
-        // look-ups are keyed by lower-cased names. Normalise at the source.
-        String name = namePtr.getString(0).toLowerCase(Locale.ENGLISH);
-        if (name.isEmpty()) {
+        String raw = namePtr.getString(0);
+        if (raw.isEmpty()) {
             // OpenSSL accepts a present but zero-length SNI host name (it
             // rejects only embedded NUL bytes and names longer than 255).
             // Distinguish that malformed name from the NULL pointer above
@@ -708,15 +737,12 @@ public class QuicConnectionWrapper implements QuicConnection {
             // identity.
             return INVALID_SNI;
         }
-        // OpenSSL accepts control bytes in the name. The name is logged by the
-        // certificate manager and the HTTP/3 processor, so a client could
-        // otherwise inject CR/LF or Unicode bidi controls into the log. Report
-        // malformed names with a sentinel so the certificate manager rejects
-        // them fail-closed, while the connection's cached SNI
-        // (readSniHostName()) maps the sentinel to an empty string and never
-        // logs the raw bytes.
-        for (int i = 0; i < name.length(); i++) {
-            char c = name.charAt(i);
+        // Validate the raw decoded string BEFORE case folding. Unicode case
+        // folding is not ASCII-closed (for example U+212A KELVIN SIGN folds
+        // to ASCII "k"), so validating only after toLowerCase() would let a
+        // non-ASCII SNI bypass the fail-closed rejection policy.
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
             int type = Character.getType(c);
             // Reject non-ASCII as well as control/format characters: the
             // QuicConnection contract treats non-ASCII names like a missing
@@ -730,7 +756,9 @@ public class QuicConnectionWrapper implements QuicConnection {
                 return INVALID_SNI;
             }
         }
-        return name;
+        // All validated characters are ASCII; lower-case only after validation
+        // so the endpoint's lower-cased host lookups remain consistent.
+        return raw.toLowerCase(Locale.ENGLISH);
     }
 
 
@@ -741,8 +769,10 @@ public class QuicConnectionWrapper implements QuicConnection {
      * does not call it for an already-cached empty value.
      *
      * @return the SNI host name, in lower case, or an empty string if the
-     *         client sent no SNI, sent a malformed name, or the read failed.
-     *         Malformed names are never returned or logged through this path.
+     *         client sent no SNI or sent a malformed name. Malformed names are
+     *         never returned or logged through this path. A native binding
+     *         failure propagates unwrapped (only {@link #getSniHostName()}
+     *         converts hop failures to an empty string).
      */
     String readSniHostName() {
         String name = readSniHostNameNative(ssl);
@@ -1029,11 +1059,13 @@ public class QuicConnectionWrapper implements QuicConnection {
      * they race.
      *
      * @return {@code true} only if this call performed the native
-     *         {@code SSL_free}; {@code false} if the SSL was already freed or
-     *         the free was skipped because a stream SSL free failed. Callers
-     *         must keep the connection retained (and its deferred socket open)
-     *         unless the result is {@code true} or {@link #isFreed()} is
-     *         already {@code true}.
+     *         {@code SSL_free}; {@code false} if the SSL was already freed, if
+     *         the free was skipped because a stream SSL free failed, or if it
+     *         was skipped because a previous connection {@code SSL_free()}
+     *         failed (sticky {@code connectionFreeFailed} flag, including the
+     *         post-CAS sticky re-check). Callers must keep the connection
+     *         retained (and its deferred socket open) unless the result is
+     *         {@code true} or {@link #isFreed()} is already {@code true}.
      */
     public boolean freeSslOnce() {
         return freeSslOnce(ssl, freed, streamFreeFailed, connectionFreeFailed);
@@ -1157,10 +1189,11 @@ public class QuicConnectionWrapper implements QuicConnection {
     }
 
     /**
-     * Checks whether any executor worker is currently running the HTTP handler
-     * for a stream on this connection.
+     * Checks whether any active-handler reference is outstanding on this
+     * connection: a running HTTP handler thread, an executor-queued dispatch
+     * task, or a parked claim-retry scheduling reference.
      *
-     * @return {@code true} if at least one handler is active
+     * @return {@code true} if at least one handler reference is active
      */
     public boolean hasActiveHandlers() {
         return activeHandlers.get() > 0;

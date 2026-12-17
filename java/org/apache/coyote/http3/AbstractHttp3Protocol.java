@@ -187,17 +187,19 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
     private volatile int maxSwallowSize = 2 * 1024 * 1024;
 
     /**
-     * Whether to enable CONNECT protocol (RFC 9220).
+     * Whether to enable Extended CONNECT (RFC 9220).
      */
     private volatile boolean enableConnectProtocol = false;
 
     /**
      * The {@code :protocol} values this connector supports for extended
-     * CONNECT (RFC 9220 Section 3), as a comma-separated list. The
-     * connector itself implements no extended-CONNECT protocol, so the
-     * default (empty) answers every extended CONNECT with 501 Not
-     * Implemented. An application that handles a tunnel registers the
-     * value(s) it supports here.
+     * CONNECT (RFC 9220 Section 3), as a comma-separated list. With
+     * {@link #enableConnectProtocol} enabled, an extended CONNECT whose
+     * {@code :protocol} value is not registered here receives 501 Not
+     * Implemented; with it disabled (the default), a request carrying
+     * {@code :protocol} is rejected as malformed ({@code H3_MESSAGE_ERROR})
+     * per RFC 9220 Section 3.2. An application that handles a tunnel registers
+     * the value(s) it supports here.
      */
     private volatile Set<String> connectProtocols = Set.of();
 
@@ -487,13 +489,17 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      * advertises the same clamped value, so the peer sees the zero-byte
      * limit instead of the RFC 9114 Section 4.2.2 "unlimited" default.
      * The decoder's negative "unlimited" sentinel is deliberately not
-     * reachable through this method.
+     * reachable through this method. Values above the frame-limit clamp are
+     * also limited to {@link Constants#MAX_FIELD_SECTION_SIZE_FOR_FRAME_LIMIT}
+     * so decoder instance/fallback limits cannot drift from the effective
+     * connection-manager limit.
      *
      * @return the decoder header size limit, clamped to [0,
-     *         Integer.MAX_VALUE]
+     *         Constants.MAX_FIELD_SECTION_SIZE_FOR_FRAME_LIMIT]
      */
     int getMaxFieldSectionSizeInt() {
-        return Constants.clampToNonNegativeInt(maxFieldSectionSize);
+        return Math.min((int) Constants.MAX_FIELD_SECTION_SIZE_FOR_FRAME_LIMIT,
+                Constants.clampToNonNegativeInt(maxFieldSectionSize));
     }
 
 
@@ -631,9 +637,12 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
     /**
      * Sets the extended-CONNECT {@code :protocol} values that this connector
      * supports (RFC 9220 Section 3). Values are comma-separated; whitespace
-     * around each value is ignored. The default is empty: the connector
-     * implements no extended-CONNECT protocol itself and responds to every
-     * extended CONNECT with 501 Not Implemented.
+     * around each value is ignored. The default is empty: with Extended
+     * CONNECT enabled, the connector implements no extended-CONNECT protocol
+     * itself and responds to every extended CONNECT with 501 Not Implemented;
+     * with Extended CONNECT disabled (the default), requests carrying
+     * {@code :protocol} are rejected as malformed ({@code H3_MESSAGE_ERROR})
+     * per RFC 9220 Section 3.2.
      *
      * @param connectProtocols The supported values, or {@code null}/empty to
      *                         support none
@@ -754,11 +763,12 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
 
 
     /**
-     * Sets the QUIC connection idle timeout. Zero or a negative value leaves
-     * the transport default in place. Values above
+     * Sets the QUIC connection idle timeout. Zero or a negative value delegates
+     * to the transport's default: 30 seconds for the OpenSSL and ngtcp2
+     * transports, and no idle timeout for quiche. Values above
      * {@link #MAX_IDLE_TIMEOUT_MS} are rejected because the ngtcp2 transport
-     * multiplies the millisecond value by 1,000,000 to obtain nanoseconds;
-     * a larger value would overflow that conversion and produce an invalid
+     * multiplies the millisecond value by 1,000,000 to obtain nanoseconds; a
+     * larger value would overflow that conversion and produce an invalid
      * transport parameter.
      *
      * @param idleTimeoutMs The idle timeout in milliseconds
@@ -887,9 +897,12 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
 
     /**
      * Set the names of incoming request trailer headers that this connector
-     * exposes to the application. The list does not affect outgoing response
-     * trailers; those are filtered by the fixed rules in
-     * {@code HeaderUtil.isHeaderDisallowedInTrailers()}.
+     * exposes to the application. Incoming trailers are filtered against the
+     * fixed trailer prohibitions first ({@code Http3Processor.isTrailerFieldDisallowed()}
+     * combines {@code HeaderUtil.isHeaderDisallowedInTrailers()} with the
+     * HTTP/3-specific prohibited fields); the allow-list cannot override a
+     * field prohibited in trailers (RFC 9110 Section 6.5.1). Outgoing response
+     * trailers are filtered by the same fixed rules, not by this list.
      *
      * @param commaSeparatedHeaders Comma separated list of header names
      */
@@ -1292,9 +1305,10 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
     /**
      * {@inheritDoc}
      * <p>
-     * Rejects connections the transport refuses while at connection
-     * capacity with {@code H3_EXCESSIVE_LOAD} (RFC 9114 Section 8.1): the
-     * server is too busy to handle the connection.
+     * Uses {@code H3_EXCESSIVE_LOAD} (RFC 9114 Section 8.1) when failing an
+     * established connection because the server is too busy; quiche and
+     * ngtcp2 signal transport-level {@code CONNECTION_REFUSED} instead when
+     * rejecting a pending connection at capacity before handshake completion.
      */
     @Override
     public long getConnectionRejectErrorCode() {
@@ -1402,9 +1416,10 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
     @Override
     protected UpgradeProtocol getNegotiatedProtocol(String name) {
         // HTTP/3 is not an upgrade of another protocol. The "h3" ALPN
-        // identifier is negotiated by the QUIC endpoint (see
-        // QuicOpenSSLEndpoint), which checks it against
-        // getAlpnIdentifiers() and dispatches streams directly. There is
+        // identifier is negotiated by the QUIC endpoint, and the QUIC
+        // endpoints (e.g. QuicOpenSSLEndpoint, QuicheEndpoint, Ngtcp2Endpoint)
+        // check it via QuicProtocol.isServedIdentifier() against
+        // getAlpnIdentifiers() and dispatch streams directly. There is
         // therefore no protocol to look up here, and stream socket
         // wrappers do not report a negotiated protocol.
         return null;
@@ -1524,13 +1539,14 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
 
     /**
      * Matches the SNI host name with the host name from the protocol (the
-     * {@code :authority} pseudo-header) if required (i.e. when
-     * {@code strictSni} is enabled). Delegates to the endpoint, which applies
-     * the same rules as the other protocols.
+     * request authority, taken from the {@code :authority} pseudo-header or,
+     * when absent, the {@code Host} header per RFC 9114 Section 4.3.1) if
+     * required (i.e. when {@code strictSni} is enabled). Delegates to the
+     * endpoint, which applies the same rules as the other protocols.
      *
      * @param sniHostName      The SNI host name sent by the client
-     * @param protocolHostName The host name from the {@code :authority}
-     *                         pseudo-header
+     * @param protocolHostName The request authority/server name from
+     *                         {@code :authority} or {@code Host}
      *
      * @return {@code true} if the names match (or the check is not
      *         required), {@code false} otherwise

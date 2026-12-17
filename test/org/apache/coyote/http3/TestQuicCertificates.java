@@ -23,11 +23,16 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 import org.junit.Assert;
 import org.junit.Assume;
@@ -172,6 +177,201 @@ public class TestQuicCertificates extends Http3TestBase {
         Assert.assertEquals("CN=localhost", result.fields.get("PEER_SUBJECT"));
         Assert.assertEquals("RSAPublicKey", result.fields.get("PEER_PUBKEY"));
         Assert.assertEquals("200", result.fields.get("STATUS"));
+    }
+
+
+    @Test
+    public void testRepeatedSniCallbackRejectsHostChange() throws Exception {
+        Assume.assumeTrue("OpenSSL certificate manager test",
+                !endpointIsQuiche() && !endpointIsNgtcp2());
+        SSLHostConfig defaultHost = pemHost(null, "quic-default-cert.pem",
+                "quic-default-key.pem");
+        SSLHostConfig sniHost = pemHost("quic-sni.test",
+                "quic-sni-ec-cert.pem", "quic-sni-ec-key.pem");
+
+        // Resolve the FFM-backed classes reflectively so this test remains
+        // compilable against the Java 21 API.
+        Class<?> configClass = Class.forName(
+                "org.apache.tomcat.util.net.quic.openssl.QuicCertConfig");
+        Method build = configClass.getMethod("buildCertConfig",
+                SSLHostConfig.class, SSLHostConfig[].class);
+        Object config = build.invoke(null, defaultHost,
+                new SSLHostConfig[] { defaultHost, sniHost });
+        Assert.assertNotNull(config);
+
+        Class<?> managerClass = Class.forName(
+                "org.apache.tomcat.util.net.quic.openssl.QuicCertificateManager");
+        Class<?> segmentClass = Class.forName("java.lang.foreign.MemorySegment");
+        Class<?> opensslH = Class.forName(
+                "org.apache.tomcat.util.openssl.openssl_h");
+        Object serverMethod = opensslH.getMethod("TLS_server_method")
+                .invoke(null);
+        Constructor<?> constructor = managerClass.getConstructor(
+                Supplier.class, Supplier.class, Function.class,
+                segmentClass);
+        Supplier<String> nameSupplier = () -> "test";
+        Supplier<Object> protocolSupplier = () -> null;
+        Function<String, SSLHostConfig> hostResolver = host -> null;
+        Object manager = constructor.newInstance(nameSupplier,
+                protocolSupplier, hostResolver, serverMethod);
+        try {
+            managerClass.getMethod("initialize", configClass)
+                    .invoke(manager, config);
+            Object sslCtx = managerClass.getMethod("getSslCtx")
+                    .invoke(manager);
+
+            Class<?> bindingsClass = Class.forName(
+                    "org.apache.tomcat.util.net.quic.openssl.QuicBindings");
+            Method sslCtrl = bindingsClass.getMethod("SSL_ctrl",
+                    segmentClass, int.class, long.class, segmentClass);
+            Method sslNew = opensslH.getMethod("SSL_new", segmentClass);
+            Method sslFree = opensslH.getMethod("SSL_free", segmentClass);
+            Method sniCallback = managerClass.getDeclaredMethod(
+                    "sniCallback", segmentClass, segmentClass, segmentClass);
+            sniCallback.setAccessible(true);
+            Object nullSegment = segmentClass.getField("NULL").get(null);
+
+            Class<?> arenaClass = Class.forName("java.lang.foreign.Arena");
+            Method arenaOfConfined = arenaClass.getMethod("ofConfined");
+            Method allocateFrom = arenaClass.getMethod("allocateFrom",
+                    String.class);
+
+            Object ssl = sslNew.invoke(null, sslCtx);
+            Assert.assertNotNull(ssl);
+            try {
+                setSniHostName(sslCtrl, ssl, "quic-sni.test", arenaOfConfined,
+                        allocateFrom);
+                Assert.assertEquals("First SNI callback must succeed",
+                        0, ((Integer) sniCallback.invoke(manager, ssl,
+                                nullSegment, nullSegment)).intValue());
+                Assert.assertEquals(
+                        "Repeated callback with the same SNI host must succeed",
+                        0, ((Integer) sniCallback.invoke(manager, ssl,
+                                nullSegment, nullSegment)).intValue());
+
+                setSniHostName(sslCtrl, ssl, "unknown.example",
+                        arenaOfConfined, allocateFrom);
+                Assert.assertEquals(
+                        "Repeated SNI callback must reject a changed host",
+                        2, ((Integer) sniCallback.invoke(manager, ssl,
+                                nullSegment, nullSegment)).intValue());
+            } finally {
+                sslFree.invoke(null, ssl);
+            }
+
+            Object nonAsciiSniSsl = sslNew.invoke(null, sslCtx);
+            Assert.assertNotNull(nonAsciiSniSsl);
+            try {
+                setSniHostName(sslCtrl, nonAsciiSniSsl, "\u212A",
+                        arenaOfConfined, allocateFrom);
+                Assert.assertEquals(
+                        "Non-ASCII SNI must be rejected fail-closed",
+                        2, ((Integer) sniCallback.invoke(manager,
+                                nonAsciiSniSsl, nullSegment,
+                                nullSegment)).intValue());
+            } finally {
+                sslFree.invoke(null, nonAsciiSniSsl);
+            }
+        } finally {
+            managerClass.getMethod("release").invoke(manager);
+        }
+    }
+
+
+    private static void setSniHostName(Method sslCtrl, Object ssl,
+            String hostName, Method arenaOfConfined, Method allocateFrom)
+            throws Exception {
+        Object arena = arenaOfConfined.invoke(null);
+        try {
+            Object name = allocateFrom.invoke(arena, hostName);
+            long rc = ((Long) sslCtrl.invoke(null, ssl, Integer.valueOf(55),
+                    Long.valueOf(0L), name)).longValue();
+            Assert.assertEquals("Failed to set native SNI host name", 1L, rc);
+        } finally {
+            ((AutoCloseable) arena).close();
+        }
+    }
+
+
+    @Test
+    public void testApplyCertEntriesClearsStaleSlots() throws Exception {
+        Assume.assumeTrue("OpenSSL certificate manager test",
+                !endpointIsQuiche() && !endpointIsNgtcp2());
+        SSLHostConfig host = pemHost("quic-sni.test", "quic-sni-ec-cert.pem",
+                "quic-sni-ec-key.pem");
+
+        Class<?> configClass = Class.forName(
+                "org.apache.tomcat.util.net.quic.openssl.QuicCertConfig");
+        Method build = configClass.getMethod("buildCertConfig",
+                SSLHostConfig.class, SSLHostConfig[].class);
+        Object config = build.invoke(null, host,
+                new SSLHostConfig[] { host });
+        Assert.assertNotNull(config);
+
+        Class<?> managerClass = Class.forName(
+                "org.apache.tomcat.util.net.quic.openssl.QuicCertificateManager");
+        Class<?> segmentClass = Class.forName("java.lang.foreign.MemorySegment");
+        Class<?> opensslH = Class.forName(
+                "org.apache.tomcat.util.openssl.openssl_h");
+        Object serverMethod = opensslH.getMethod("TLS_server_method")
+                .invoke(null);
+        Constructor<?> constructor = managerClass.getConstructor(
+                Supplier.class, Supplier.class, Function.class,
+                segmentClass);
+        Supplier<String> nameSupplier = () -> "test";
+        Supplier<Object> protocolSupplier = () -> null;
+        Function<String, SSLHostConfig> hostResolver = hostName -> null;
+        Object manager = constructor.newInstance(nameSupplier,
+                protocolSupplier, hostResolver, serverMethod);
+        try {
+            managerClass.getMethod("initialize", configClass)
+                    .invoke(manager, config);
+            Object sslCtx = managerClass.getMethod("getSslCtx")
+                    .invoke(manager);
+
+            Class<?> bindingsClass = Class.forName(
+                    "org.apache.tomcat.util.net.quic.openssl.QuicBindings");
+            Method sslCtrl = bindingsClass.getMethod("SSL_ctrl",
+                    segmentClass, int.class, long.class, segmentClass);
+            Method sslNew = opensslH.getMethod("SSL_new", segmentClass);
+            Method sslFree = opensslH.getMethod("SSL_free", segmentClass);
+            Method getPrivateKey = opensslH.getMethod("SSL_get_privatekey",
+                    segmentClass);
+            Method sniCallback = managerClass.getDeclaredMethod(
+                    "sniCallback", segmentClass, segmentClass, segmentClass);
+            sniCallback.setAccessible(true);
+            Method applyCertEntries = managerClass.getDeclaredMethod(
+                    "applyCertEntries", segmentClass, List.class);
+            applyCertEntries.setAccessible(true);
+            Object nullSegment = segmentClass.getField("NULL").get(null);
+            Class<?> arenaClass = Class.forName("java.lang.foreign.Arena");
+            Method arenaOfConfined = arenaClass.getMethod("ofConfined");
+            Method allocateFrom = arenaClass.getMethod("allocateFrom",
+                    String.class);
+
+            Object ssl = sslNew.invoke(null, sslCtx);
+            Assert.assertNotNull(ssl);
+            try {
+                setSniHostName(sslCtrl, ssl, "quic-sni.test", arenaOfConfined,
+                        allocateFrom);
+                Assert.assertEquals("SNI callback must succeed",
+                        0, ((Integer) sniCallback.invoke(manager, ssl,
+                                nullSegment, nullSegment)).intValue());
+                Assert.assertFalse("Certificate slot must be populated",
+                        getPrivateKey.invoke(null, ssl).equals(nullSegment));
+
+                Assert.assertTrue("Empty entry list must succeed",
+                        ((Boolean) applyCertEntries.invoke(manager, ssl,
+                                Collections.emptyList())).booleanValue());
+                Assert.assertTrue(
+                        "Stale certificate/key slot must have been cleared",
+                        getPrivateKey.invoke(null, ssl).equals(nullSegment));
+            } finally {
+                sslFree.invoke(null, ssl);
+            }
+        } finally {
+            managerClass.getMethod("release").invoke(manager);
+        }
     }
 
 

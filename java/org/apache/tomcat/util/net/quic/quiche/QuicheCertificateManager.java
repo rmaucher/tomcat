@@ -64,13 +64,19 @@ import org.apache.tomcat.util.res.StringManager;
  * Client-certificate authentication supports {@code NONE} and
  * {@code OPTIONAL} only. For {@code OPTIONAL} the config loads the supported
  * native CA file/directory and enables {@code quiche_config_verify_peer(true)}:
- * a client certificate is requested, a presented certificate must verify, and
- * a client that presents none is still accepted (the quiche/BoringSSL server
+ * a client certificate is requested, a presented certificate must verify, and a
+ * client that presents none is still accepted (the quiche/BoringSSL server
  * {@code SSL_VERIFY_PEER} semantics). {@code OPTIONAL_NO_CA}, {@code REQUIRED},
- * Java truststores/custom trust managers and CRL/revocation configuration are
- * rejected at bind/reload time instead of being silently downgraded; OCSP is
- * rejected for QUIC because no synchronous OCSP request may be made during the
- * handshake.
+ * Java truststores/custom trust managers, CRL/revocation configuration and a
+ * configured verification depth are rejected at bind/reload time instead of
+ * being silently downgraded. With {@code NONE}, configured trust/CRL/revocation
+ * material is ignored with a warning because no client certificate is requested
+ * or verified. One corner case is accepted deliberately: an inherited
+ * JVM-default {@code javax.net.ssl.trustStore} combined with an in-memory
+ * {@code KeyStore} is treated as no Java trust source (the inherited file is
+ * irrelevant to the host and quiche cannot use the KeyStore); {@code OPTIONAL}
+ * still requires a native CA location. OCSP is rejected for QUIC because no
+ * synchronous OCSP request may be made during the handshake.
  * <p>
  * Note that quiche's {@code Config::new()} always loads the system default CA
  * store into its TLS context (there is no C API to suppress it), and the
@@ -89,13 +95,19 @@ import org.apache.tomcat.util.res.StringManager;
  * {@code certificateFile} must contain certificate(s) only; a combined
  * certificate+private-key file fails the build with a certificate-parse
  * error (fail-closed). Supply the private key via
- * {@code certificateKeyFile}.
+ * {@code certificateKeyFile}; the key must be an unencrypted PEM because
+ * quiche 0.30.1 exposes no password callback for its PEM key loader. A
+ * configured {@code certificateKeyPassword} or
+ * {@code certificateKeyPasswordFile} is rejected fail-closed at build time.
  * <p>
  * Relative {@code certificateFile}, {@code certificateKeyFile},
  * {@code certificateChainFile} and {@code caCertificateFile} values resolve
- * through {@code ConfigFileLoader} (JVM working directory, with URI support),
- * while a relative {@code caCertificatePath} resolves relative to
- * {@code CATALINA_BASE}; see the HTTP/3 configuration documentation.
+ * through the configured {@code ConfigFileLoader} source (normally
+ * {@code CATALINA_BASE} in Tomcat, JVM working directory with the default
+ * {@code ConfigurationSource}, and with URI/classpath support), while a
+ * relative {@code caCertificatePath} is adjusted by
+ * {@code SSLHostConfig.adjustRelativePath()} against {@code CATALINA_BASE};
+ * see the HTTP/3 configuration documentation.
  * <p>
  * The config swap/free is serialized by this manager's monitor (like the
  * OpenSSL transport's {@code QuicCertificateManager.swapConfig}); when the
@@ -362,11 +374,30 @@ class QuicheCertificateManager {
             throw new IOException(sm.getString("quicheEndpoint.pskUnsupported",
                     hostName));
         }
+        String cipherSuites = sslHostConfig.getCipherSuites();
+        if (cipherSuites != null &&
+                !SSLHostConfig.DEFAULT_TLS_CIPHERS_13.equals(cipherSuites)) {
+            // quiche 0.30.1 exposes no cipher-list control; silently serving
+            // the fixed built-in TLS 1.3 suites would ignore an explicit
+            // administrator restriction. Follow the fail-closed policy used
+            // for the other unsupported TLS settings.
+            throw new IOException(sm.getString(
+                    "quicheEndpoint.cipherSuitesUnsupported", hostName));
+        }
         SSLHostConfig.CertificateVerification verification =
                 sslHostConfig.getCertificateVerification();
         String caFile = trimToNull(sslHostConfig.getCaCertificateFile());
         String caPath = trimToNull(sslHostConfig.getCaCertificatePath());
-        String truststoreFile = trimToNull(sslHostConfig.getTruststoreFile());
+        String rawTruststoreFile = sslHostConfig.getTruststoreFile();
+        String truststoreFile = trimToNull(rawTruststoreFile);
+        if (rawTruststoreFile != null && truststoreFile == null) {
+            // A whitespace-only truststoreFile is treated as unset by the trim
+            // convention, but SSLHostConfig.getTruststore() inspects the raw
+            // field and would perform I/O on the blank path. Reject it with an
+            // accurate diagnostic before any raw-field probe.
+            throw new IOException(sm.getString(
+                    "quicheEndpoint.blankTruststoreFile", hostName));
+        }
         String trustManagerClassName =
                 trimToNull(sslHostConfig.getTrustManagerClassName());
         // A truststoreFile inherited from the javax.net.ssl.trustStore JVM
@@ -499,10 +530,25 @@ class QuicheCertificateManager {
         File materializedKey = null;
         String certPath;
         String keyPath;
+        String certFile = null;
+        String keyFile = null;
         try {
             SSLHostConfigCertificate certificate = resolveCertificate(sslHostConfig);
-            String certFile = trimToNull(certificate.getCertificateFile());
-            String keyFile = trimToNull(certificate.getCertificateKeyFile());
+            String keyPassword = certificate.getCertificateKeyPassword();
+            String keyPasswordFile =
+                    trimToNull(certificate.getCertificateKeyPasswordFile());
+            if ((keyPassword != null && !keyPassword.isEmpty()) ||
+                    keyPasswordFile != null) {
+                // quiche 0.30.1 loads the private key with no password
+                // callback, so an encrypted PEM key cannot work. Reject the
+                // configuration fail-closed instead of silently ignoring the
+                // configured password and failing later with a generic native
+                // TLS error.
+                throw new IOException(sm.getString(
+                        "quicheEndpoint.encryptedKeyUnsupported", hostName));
+            }
+            certFile = trimToNull(certificate.getCertificateFile());
+            keyFile = trimToNull(certificate.getCertificateKeyFile());
             if (certFile == null || certFile.length() == 0) {
                 throw new IOException(sm.getString(
                         "quicheEndpoint.certificateLoadFailed",
@@ -565,7 +611,7 @@ class QuicheCertificateManager {
             }
         } catch (IOException | RuntimeException | Error e) {
             deleteQuietly(materializedPem);
-            deleteQuietly(materializedKey);
+            deleteKeyMaterial(materializedKey);
             deleteQuietly(materializedCa);
             throw e;
         }
@@ -580,7 +626,7 @@ class QuicheCertificateManager {
             // propagating (a binding Error is wrapped in an AssertionError by
             // the quiche bindings, and OOM is possible here too).
             deleteQuietly(materializedPem);
-            deleteQuietly(materializedKey);
+            deleteKeyMaterial(materializedKey);
             deleteQuietly(materializedCa);
             throw e;
         }
@@ -590,7 +636,7 @@ class QuicheCertificateManager {
             // The config never existed to own the materialized files: delete
             // them here, or they leak on the restart-per-reload failure path.
             deleteQuietly(materializedPem);
-            deleteQuietly(materializedKey);
+            deleteKeyMaterial(materializedKey);
             deleteQuietly(materializedCa);
             throw ioe;
         }
@@ -601,16 +647,18 @@ class QuicheCertificateManager {
             if (rc < 0) {
                 throw new IOException(sm.getString("quicheEndpoint.certificateLoadFailed",
                         sslHostConfig.getHostName(),
-                        "quiche_config_load_cert_chain_from_pem_file(" + certPath +
-                        ") failed: " + quicheErrorName(rc)));
+                        "quiche_config_load_cert_chain_from_pem_file failed for configured " +
+                        "certificateFile [" + certFile + "] (loaded path [" + certPath +
+                        "]): " + quicheErrorName(rc)));
             }
             rc = QuicheBindings.quiche_config_load_priv_key_from_pem_file(cfg,
                     localArena.allocateFrom(keyPath));
             if (rc < 0) {
                 throw new IOException(sm.getString("quicheEndpoint.certificateLoadFailed",
                         sslHostConfig.getHostName(),
-                        "quiche_config_load_priv_key_from_pem_file(" + keyPath +
-                        ") failed: " + quicheErrorName(rc)));
+                        "quiche_config_load_priv_key_from_pem_file failed for configured " +
+                        "certificateKeyFile [" + keyFile + "] (loaded path [" + keyPath +
+                        "]): " + quicheErrorName(rc)));
             }
             if (materializedKey != null) {
                 // The native loader has copied the key into the config; the
@@ -629,7 +677,8 @@ class QuicheCertificateManager {
                     if (rc < 0) {
                         throw new IOException(sm.getString(
                                 "quicheEndpoint.caLoadFailed", hostName,
-                                caFilePath + ": " + quicheErrorName(rc)));
+                                caFilePath + (caFile != null ? " [configured caCertificateFile [" +
+                                        caFile + "]]" : "") + ": " + quicheErrorName(rc)));
                     }
                 }
                 if (caDirPath != null) {
@@ -639,7 +688,8 @@ class QuicheCertificateManager {
                     if (rc < 0) {
                         throw new IOException(sm.getString(
                                 "quicheEndpoint.caLoadFailed", hostName,
-                                caDirPath + ": " + quicheErrorName(rc)));
+                                caDirPath + " [configured caCertificatePath [" + caPath +
+                                "]]: " + quicheErrorName(rc)));
                     }
                 }
                 // Server-side SSL_VERIFY_PEER: request a client certificate
@@ -725,32 +775,54 @@ class QuicheCertificateManager {
                     cfg, INITIAL_MAX_STREAM_DATA);
             QuicheBindings.quiche_config_set_initial_max_stream_data_uni(cfg,
                     INITIAL_MAX_STREAM_DATA);
+            // Construct inside the guarded region so an allocation Error or an
+            // Arena close failure is cleaned up with the native config and
+            // materialized files below instead of leaking them.
+            return new Config(cfg, materializedPem, materializedCa,
+                    gen, reason);
         } catch (IOException | RuntimeException | Error e) {
             // Errors (OOM and friends) included: the native config and the
-            // materialized PEM would otherwise leak on the way out. The
-            // throwable is re-thrown unchanged (same propagation an
-            // ExceptionUtils.handleThrowable pass-through would give).
-            QuicheBindings.quiche_config_free(cfg);
-            deleteQuietly(materializedPem);
-            deleteQuietly(materializedKey);
-            deleteQuietly(materializedCa);
+            // materialized PEM would otherwise leak on the way out. Cleanup is
+            // guaranteed even when quiche_config_free() itself throws; a fatal
+            // free Error is propagated with the original failure suppressed so
+            // the endpoint's fatal-binding policy can record it.
+            Throwable freeFailure = null;
+            try {
+                QuicheBindings.quiche_config_free(cfg);
+            } catch (Throwable t) {
+                freeFailure = t;
+            } finally {
+                deleteQuietly(materializedPem);
+                deleteKeyMaterial(materializedKey);
+                deleteQuietly(materializedCa);
+            }
+            if (freeFailure != null) {
+                if (freeFailure instanceof Error error) {
+                    error.addSuppressed(e);
+                    throw error;
+                }
+                if (freeFailure instanceof RuntimeException re) {
+                    re.addSuppressed(e);
+                    throw re;
+                }
+                e.addSuppressed(freeFailure);
+            }
             throw e;
         }
-        return new Config(cfg, materializedPem, materializedCa,
-                gen, reason);
     }
 
 
     /**
-     * Picks the single certificate entry the quiche config will carry: the
-     * RSA entry when several are configured (widest client support),
-     * otherwise the only entry.
+     * Picks the single certificate entry the quiche config will carry: the RSA
+     * entry when several are configured (widest client support), otherwise the
+     * first configured entry.
      */
     private SSLHostConfigCertificate resolveCertificate(SSLHostConfig sslHostConfig)
             throws IOException {
-        // Snapshot the live host set: an admin certificate change during a
-        // reload could otherwise raise ConcurrentModificationException and
-        // bypass the caller's temp-file cleanup.
+        // Best-effort snapshot of the live host set: an admin certificate
+        // change during a reload could race the copy (ConcurrentModificationException
+        // or an inconsistent snapshot); buildConfig()'s broad
+        // RuntimeException/Error cleanup releases materialized files on failure.
         Collection<SSLHostConfigCertificate> certificates =
                 new ArrayList<>(sslHostConfig.getCertificates());
         if (certificates.isEmpty()) {
@@ -860,9 +932,16 @@ class QuicheCertificateManager {
                 // whichever name the bytes ended up. After a completed
                 // rename the temp name is gone, so deleting both names is
                 // exact: one of the two deletes is a no-op.
-                deleteQuietly(tmp);
-                if (target != null) {
-                    deleteQuietly(target);
+                if (sensitive) {
+                    deleteKeyMaterial(tmp);
+                    if (target != null) {
+                        deleteKeyMaterial(target);
+                    }
+                } else {
+                    deleteQuietly(tmp);
+                    if (target != null) {
+                        deleteQuietly(target);
+                    }
                 }
             }
         }
@@ -889,15 +968,28 @@ class QuicheCertificateManager {
 
     private static List<X509Certificate> readCertificates(String path)
             throws IOException {
-        try (InputStream in = ConfigFileLoader.getSource()
-                .getResource(path).getInputStream()) {
+        InputStream in;
+        try {
+            in = ConfigFileLoader.getSource().getResource(path).getInputStream();
+        } catch (IOException e) {
+            throw new IOException(sm.getString(
+                    "quicheEndpoint.certReadError", path), e);
+        }
+        try (InputStream inClose = in) {
             java.security.cert.CertificateFactory cf =
                     java.security.cert.CertificateFactory.getInstance("X.509");
             List<X509Certificate> certificates = new ArrayList<>();
-            for (Certificate certificate : cf.generateCertificates(in)) {
+            for (Certificate certificate : cf.generateCertificates(inClose)) {
                 if (certificate instanceof X509Certificate x509) {
                     certificates.add(x509);
                 }
+            }
+            if (certificates.isEmpty()) {
+                // CertificateFactory returns an empty collection for an empty
+                // file. Fail closed so an empty certificate or chain file is
+                // rejected consistently by buildConfig() and parseChain().
+                throw new IOException(sm.getString(
+                        "quicheEndpoint.certParseError", path));
             }
             return certificates;
         } catch (CertificateException e) {
@@ -931,7 +1023,7 @@ class QuicheCertificateManager {
             Files.deleteIfExists(f.toPath());
         } catch (IOException e) {
             if (log.isDebugEnabled()) {
-                log.debug("Error deleting certificate file " + f, e);
+                log.debug("Error deleting QUIC materialized file " + f, e);
             }
         }
     }
@@ -1041,7 +1133,8 @@ class QuicheCertificateManager {
         try {
             chain = readCertificates(certFile);
         } catch (IOException e) {
-            log.warn(sm.getString("quicheEndpoint.certParseError", certFile), e);
+            log.warn(sm.getString("quicheEndpoint.certChainLoadError",
+                    certFile, e.getMessage()), e);
             return null;
         }
         String chainFile = trimToNull(certificate.getCertificateChainFile());
@@ -1049,7 +1142,8 @@ class QuicheCertificateManager {
             try {
                 chain.addAll(readCertificates(chainFile));
             } catch (IOException e) {
-                log.warn(sm.getString("quicheEndpoint.certParseError", chainFile), e);
+                log.warn(sm.getString("quicheEndpoint.certChainLoadError",
+                        chainFile, e.getMessage()), e);
                 return null;
             }
         }

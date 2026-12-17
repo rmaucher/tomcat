@@ -34,13 +34,12 @@ import org.apache.tomcat.util.res.StringManager;
  * surface; the platform implementation owns the native wake primitive,
  * {@code poll} call and error handling.
  * <p>
- * {@link #kick()} may be called from any thread. {@link #await(long)},
- * {@link #consumeWake()} and {@link #close()} are called only from the poll
- * thread. {@link #close()} itself runs from unbind/re-bind (via
- * {@code releaseBindResources()}) and bind-failure cleanup, after the poll
- * loop has stopped or was never started for the generation; {@code stopInternal()}
- * does not close the wake primitive (it kicks and joins the poll thread, then
- * defers native release to unbind).
+ * {@link #kick()} may be called from any thread. {@link #await(long)} and
+ * {@link #consumeWake()} are called only from the poll thread. {@link #close()}
+ * is not called from the poll thread or {@code stopInternal()}; it runs only
+ * from unbind/re-bind (via {@code releaseBindResources()}) and bind-failure
+ * cleanup, after the poll loop has stopped or was never started for the
+ * generation.
  */
 final class QuicWakeup {
 
@@ -73,8 +72,11 @@ final class QuicWakeup {
      *         symbol) propagate unwrapped. The missing-symbol case is
      *         unreachable in production because construction runs behind the
      *         QUIC platform availability gate; allocation failure and a custom
-     *         {@code platformClass} can still throw unchecked. A failed bind
-     *         is released by {@code AbstractEndpoint.bindWithCleanup()}.
+     *         {@code platformClass} can still throw unchecked. For non-fatal
+     *         bind failures {@code AbstractEndpoint.bindWithCleanup()} invokes
+     *         {@code unbind()}; fatal {@code VirtualMachineError}s are rethrown
+     *         by {@code ExceptionUtils.handleThrowable()} before {@code unbind()},
+     *         so bind cleanup is not attempted on that path.
      */
     QuicWakeup(QuicPlatformSupport.SocketHandle socket) throws IOException {
         try {
@@ -99,9 +101,10 @@ final class QuicWakeup {
         try {
             delegate.kick();
         } catch (Throwable t) {
-            // A lost kick only delays queued work until the next timed wait,
-            // which the mailbox design already tolerates; keep it out of the
-            // caller (matches the ngtcp2 and quiche twins).
+            // Non-fatal wake failures are contained here (the mailbox tolerates
+            // a lost kick); fatal VirtualMachineErrors propagate via
+            // ExceptionUtils.handleThrowable() as documented by
+            // QuicNativeMailbox.submitPollTask().
             ExceptionUtils.handleThrowable(t);
             if (log.isDebugEnabled()) {
                 log.debug(sm.getString("quicEndpoint.wakeupKickFailed"), t);

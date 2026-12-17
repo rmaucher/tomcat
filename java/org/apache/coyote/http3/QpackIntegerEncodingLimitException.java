@@ -25,17 +25,19 @@ import java.io.Serial;
  * RFC 9204 Section 7.4).
  * <p>
  * RFC 9204 Section 7.4 requires an implementation limit on encoded integer
- * values and encoded lengths; the literal MUST in that section addresses
- * values larger than an implementation can decode. This implementation scopes
- * hitting the encoded-length limit on a request stream as a stream error of
- * type {@code QPACK_DECOMPRESSION_FAILED}, mirroring Section 7.4's treatment of
- * oversized values. That scoping is an interpretation, not a literal
- * requirement (and the alternative connection-scoped reading would also be
- * safe). An encoder can represent a valid value with redundant continuation
- * groups; the decoder aborts on the length before it knows the value, so the
- * condition must not be classified as an invalid reference or an impossible
- * count. On the encoder or decoder stream the limit is still a connection
- * error (mapped by {@code Http3ConnectionManager}).
+ * values and encoded lengths and mandates a stream error of type
+ * {@code QPACK_DECOMPRESSION_FAILED} when the limit is exceeded on a request
+ * stream (and a connection error of the appropriate type on the encoder or
+ * decoder stream). RFC 9204 Section 4.1.1 reuses RFC 7541 Section 5.1's
+ * prefixed-integer format, and RFC 7541 Section 5.1 requires integer
+ * encodings exceeding implementation limits in value or octet length to be
+ * treated as decoding errors. This implementation therefore scopes the
+ * encoded-length limit on a request stream as the RFC-mandated stream error,
+ * not an optional interpretation. An encoder can represent a valid value with
+ * redundant continuation groups; the decoder aborts on the length before it
+ * knows the value, so the condition must not be classified as an invalid
+ * reference or an impossible count. On the encoder or decoder stream the limit
+ * is still a connection error (mapped by {@code Http3ConnectionManager}).
  */
 public class QpackIntegerEncodingLimitException extends QpackValueTooLargeException {
 

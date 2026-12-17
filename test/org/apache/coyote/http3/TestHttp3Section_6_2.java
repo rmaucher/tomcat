@@ -195,9 +195,10 @@ public class TestHttp3Section_6_2 extends Http3TestBase {
     public void testClientQpackEncoderStreamTruncatedFin() throws Exception {
         startHttp3Server();
 
-        // A clean FIN in the middle of a QPACK encoder instruction is the
-        // QPACK encoder stream error (RFC 9204 Section 6), not the generic
-        // critical-stream closure error.
+        // RFC 9204 Section 4.2 requires closure of either QPACK
+        // unidirectional stream to be treated as a connection error of type
+        // H3_CLOSED_CRITICAL_STREAM, with no truncated-instruction
+        // exception analogous to RFC 9114 Section 7.1's frame truncation.
         byte[] encoderPayload = new byte[] {
                 0x20, (byte) 0x80 };
         ClientOutput output = runClient(rawCommandWith(
@@ -207,7 +208,7 @@ public class TestHttp3Section_6_2 extends Http3TestBase {
                 "--no-request", "--timeout", "3"),
                 CLIENT_TIMEOUT_SECONDS);
 
-        assertConnectionError(output, H3_QPACK_ENCODER_STREAM_ERROR);
+        assertConnectionError(output, H3_CLOSED_CRITICAL_STREAM);
     }
 
 

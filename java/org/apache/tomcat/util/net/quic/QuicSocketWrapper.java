@@ -124,10 +124,14 @@ public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
 
 
     /**
-     * Drives the transport state machine for the bound stream's connection:
-     * processes any transport events that are due (expired timers, pending
-     * acknowledgments, newly arrived datagrams). Call this before deciding
-     * on end-of-stream or error reporting based on the stream state.
+     * Requests that the transport process connection-level events that are
+     * due (expired timers, pending acknowledgments, newly arrived datagrams).
+     * Implementations may process them synchronously (the OpenSSL transport
+     * hops to its poll thread) or only wake the transport poll loop (ngtcp2
+     * and quiche); in the latter case the call may return before the events
+     * are processed. Callers must not assume stream/connection state is
+     * refreshed on return; use {@link #awaitReadableData(long)} or a
+     * poll-thread operation when the updated state must be observed.
      */
     public abstract void pumpConnectionEvents();
 
@@ -257,9 +261,11 @@ public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
     // ------------------------------------- Addresses
 
     /**
-     * Returns the local address.
+     * Returns the local address inherited from the bound connection.
      *
-     * @return The local address
+     * @return The local address, or {@code null} if this wrapper is not bound
+     *         to a connection/address (for example a defensively constructed
+     *         wrapper or a test double)
      */
     public InetSocketAddress getLocalAddress() {
         return localAddress;
@@ -276,7 +282,9 @@ public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
      * the current peer address while an already-running request keeps the
      * address its stream was accepted from.
      *
-     * @return The remote address
+     * @return The remote address, or {@code null} if this wrapper is not bound
+     *         to a connection/address (for example a defensively constructed
+     *         wrapper or a test double)
      */
     public InetSocketAddress getRemoteAddress() {
         return remoteAddress;

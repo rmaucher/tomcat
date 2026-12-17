@@ -28,6 +28,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 
 import org.apache.juli.logging.Log;
@@ -113,6 +114,14 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
      * blocking a reader behind a long blocking write.
      */
     private final ReentrantLock readLock = new ReentrantLock();
+
+    /*
+     * Bytes accepted by an abandoned read hop into its staging buffer after
+     * the poll task already completed are retained here (read mode) so the
+     * next read delivers them instead of losing prefetched/native bytes.
+     * Guarded by readLock.
+     */
+    private volatile ByteBuffer pendingReadBytes;
 
     /**
      * Number of trailing bytes of stream output held back so the stream FIN
@@ -206,6 +215,9 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
         if (super.hasBufferedReadData()) {
             return true;
         }
+        if (pendingReadBytes != null) {
+            return true;
+        }
         // The stream's prefetch buffer is a second, wrapper-owned read buffer
         // that the endpoint fills on the poll thread; bytes left there are
         // served by the next read from this wrapper and must count for the
@@ -258,13 +270,19 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
      * caller already is the poll thread the task runs directly, otherwise it
      * is queued and the caller blocks until the poll loop has executed it.
      *
-     * <p>The task must be a single fast operation (one native call) and
-     * must never block: the poll thread is the only thread that drains the
-     * queue, so a blocking task would deadlock. The one deliberate carve-out
-     * is {@code concludeStream()}, whose task performs a bounded connection
-     * flush (up to the send-loop packet budget) so the concluding FIN reaches
-     * the wire before the loop can process a peer ACK that might collect the
-     * stream with the FIN still queued.</p>
+     * <p>The task must be short and non-blocking: the poll thread is the only
+     * thread that drains the queue, so a blocking task would deadlock. Native
+     * and buffer work must stay bounded; several current tasks perform more
+     * than one native call or bounded copy (read/write staging,
+     * {@code closeStreamByHandler()}, and peer-certificate DER extraction).
+     * The peer-certificate hop iterates the certificate chain and copies DER
+     * bytes, bounded by OpenSSL's certificate-list limit and
+     * {@link #MAX_PEER_CERT_BYTES}, while X.509 parsing is deliberately kept on
+     * the calling thread. {@code concludeStream()} is the larger bounded
+     * carve-out: its task performs a connection flush up to the send-loop
+     * packet budget so the concluding FIN reaches the wire before the loop can
+     * process a peer ACK that might collect the stream with the FIN still
+     * queued.</p>
      *
      * @param task The native operation to run on the poll thread
      * @return The task's result
@@ -277,7 +295,14 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
         // that prefer the raw Exception surface use callOnPollThread). The
         // connection is named so the woken loop sweeps this connection only
         // rather than the whole fleet.
-        return endpoint.callOnPollThreadChecked(getConnection(), task);
+        try {
+            return endpoint.callOnPollThreadChecked(getConnection(), task);
+        } catch (Error e) {
+            // Route hop Errors through the fatal-binding policy so a broken
+            // native OpenSSL binding fails the generation closed.
+            endpoint.recordFatalBindingFailure("native hop", e);
+            throw e;
+        }
     }
 
 
@@ -323,10 +348,14 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
         SocketBufferHandler handler = socketBufferHandler;
         // This probe reads the handler field without the write lock;
         // doClose()'s clear (taken under writeLock and readLock) can race this
-        // unsynchronized load, which is benign because the field is volatile
-        // and null-checked here.
+        // unsynchronized load. A cleared handler means the stream is closed:
+        // nothing can be written any more, even though nonBlockingWriteBuffer
+        // is not cleared by doClose(), so report no buffered writes.
+        if (handler == null) {
+            return false;
+        }
         return finTail != null ||
-                (handler != null && !handler.isWriteBufferEmpty()) ||
+                !handler.isWriteBufferEmpty() ||
                 !nonBlockingWriteBuffer.isEmpty();
     }
 
@@ -478,6 +507,9 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
      */
     boolean hasLocalReadReady() {
         if (isClosed()) {
+            return true;
+        }
+        if (pendingReadBytes != null) {
             return true;
         }
         Ngtcp2StreamWrapper stream = getSocket();
@@ -658,15 +690,29 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
     private int fillReadBuffer() throws IOException {
         socketBufferHandler.configureReadBufferForWrite();
         ByteBuffer handlerBuf = socketBufferHandler.getReadBuffer();
+        if (pendingReadBytes != null) {
+            return drainPendingReadBytes(handlerBuf);
+        }
         // The hop task must never hold the handler buffer (see
         // fillReadBufferDirectCopy): fill a fresh staging buffer in the task
         // and copy into the handler buffer on this thread after the hop
-        // returns, so an abandoned hop can only discard bytes into the
-        // staging buffer rather than mutating a buffer whose owner has given
-        // up without holding readLock.
+        // returns. If the hop is abandoned after the poll task has accepted
+        // bytes, those bytes are retained in pendingReadBytes rather than
+        // lost with the staging buffer.
         ByteBuffer staging = ByteBuffer.allocate(
                 Math.min(handlerBuf.remaining(), DIRECT_READ_STAGING_LIMIT));
-        int nRead = onPollThread(() -> fillReadBufferDirect0(staging));
+        AtomicInteger completedRead = new AtomicInteger(DIRECT_READ_NOT_RUN);
+        int nRead;
+        try {
+            nRead = onPollThread(() -> {
+                int r = fillReadBufferDirect0(staging);
+                completedRead.set(r);
+                return r;
+            });
+        } catch (IOException ioe) {
+            retainAbandonedHopBytes(staging, completedRead);
+            throw ioe;
+        }
         if (nRead > 0) {
             staging.flip();
             handlerBuf.put(staging);
@@ -684,8 +730,8 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
      * same hazard with an immutable snapshot, and the OpenSSL transport fills
      * a staging buffer instead of the caller's buffer. Fill a fresh staging
      * buffer in the task and copy into the caller's buffer on this thread
-     * after the hop returns, so bytes landing after an abandoned wait are
-     * simply discarded with the staging buffer.
+     * after the hop returns; if the hop is abandoned after the task accepted
+     * bytes, retain them in pendingReadBytes so the next read delivers them.
      *
      * @param to The caller's destination buffer
      *
@@ -694,17 +740,65 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
      * @throws IOException If the hop fails or the read fails
      */
     private int fillReadBufferDirectCopy(ByteBuffer to) throws IOException {
+        if (pendingReadBytes != null) {
+            return drainPendingReadBytes(to);
+        }
         // Bound the staging allocation: one native read returns at most a
         // prefetch-buffer or STREAM-frame chunk, not the caller's whole
         // remaining space (see DIRECT_READ_STAGING_LIMIT).
         ByteBuffer staging = ByteBuffer.allocate(
                 Math.min(to.remaining(), DIRECT_READ_STAGING_LIMIT));
-        int nRead = onPollThread(() -> fillReadBufferDirect0(staging));
+        AtomicInteger completedRead = new AtomicInteger(DIRECT_READ_NOT_RUN);
+        int nRead;
+        try {
+            nRead = onPollThread(() -> {
+                int r = fillReadBufferDirect0(staging);
+                completedRead.set(r);
+                return r;
+            });
+        } catch (IOException ioe) {
+            retainAbandonedHopBytes(staging, completedRead);
+            throw ioe;
+        }
         if (nRead > 0) {
             staging.flip();
             to.put(staging);
         }
         return nRead;
+    }
+
+
+    private static final int DIRECT_READ_NOT_RUN = -2;
+
+
+    private void retainAbandonedHopBytes(ByteBuffer staging,
+            AtomicInteger completedRead) {
+        if (completedRead.get() > 0 && staging.position() > 0 &&
+                pendingReadBytes == null) {
+            staging.flip();
+            pendingReadBytes = staging;
+        }
+    }
+
+
+    private int drainPendingReadBytes(ByteBuffer destination) {
+        ByteBuffer pending = pendingReadBytes;
+        if (pending == null || !pending.hasRemaining()) {
+            pendingReadBytes = null;
+            return 0;
+        }
+        int toCopy = Math.min(pending.remaining(), destination.remaining());
+        if (toCopy == 0) {
+            return 0;
+        }
+        ByteBuffer src = pending.duplicate();
+        src.limit(src.position() + toCopy);
+        destination.put(src);
+        pending.position(pending.position() + toCopy);
+        if (!pending.hasRemaining()) {
+            pendingReadBytes = null;
+        }
+        return toCopy;
     }
 
 
@@ -1172,10 +1266,12 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
         int total = endLimit - startPos;
         byte[] newTail = null;
         // Copied once per doWrite() call, not once per retry iteration: every
-        // retry sends a slice of this immutable snapshot. Copying the whole
-        // remaining buffer on each iteration made repeated flow-control
-        // retries of a large write O(n^2) in heap copying. An abandoned hop
-        // still reads stable bytes from this snapshot.
+        // retry within this call sends a slice of this immutable snapshot,
+        // avoiding O(n^2) heap copying inside the loop. A non-blocking flush
+        // retry re-enters doWrite() on a later poll sweep and copies the
+        // remaining buffer again; HTTP/3's bounded frame/handler staging sizes
+        // cap that per-frame work. An abandoned hop still reads stable bytes
+        // from this snapshot.
         byte[] snapshot = null;
         if (total > 0 && !stream.isConcluded()) {
             int keep = Math.min(FIN_TAIL_SIZE, total);
@@ -1308,6 +1404,11 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
             }
             if (written < 0) {
                 if (!block) {
+                    // The held FIN tail could not be forwarded because of
+                    // peer flow control: arm write interest so the poll sweep
+                    // retries the tail once credit returns, instead of leaving
+                    // it stranded after a non-blocking flush.
+                    registerWriteInterest();
                     return false;
                 }
                 if (!awaitWritable(deadline)) {
@@ -1357,17 +1458,20 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
             long capacity = Ngtcp2Bindings.ngtcp2_conn_stream_capacity(connPtr,
                     live.getStreamId());
             if (Ngtcp2Bindings.isTerminalWriteCapacity(capacity)) {
-                // Any negative ngtcp2_conn_stream_capacity - ngtcp2 1.16
-                // returns StreamStopped (peer STOP_SENDING) or
-                // InvalidStreamState (stream collected / never created), and
-                // a future ngtcp2 could add others - means the stream can
-                // never accept the write: terminal write state. (A
-                // per-code list would only pin the reachable subset; here
-                // the whole negative range shares one outcome. The twin
-                // server-uni path, Ngtcp2ConnectionWrapper.writeToStream(),
-                // applies the same whole-negative-range rule - when a
-                // ngtcp2 update adds a capacity error, revisit both
-                // together.)
+                // Any negative ngtcp2_conn_stream_capacity comes from the
+                // binding facade's terminal state (local reset/closed,
+                // including peer STOP_SENDING mirrored on ngtcp2 1.26 by the
+                // recv_stop_sending callback or set after a native
+                // STREAM_SHUT_WR, or a collected stream; on ngtcp2 1.16 peer
+                // STOP_SENDING is only observed after a native send attempt
+                // reports STREAM_SHUT_WR), and a future ngtcp2 could add
+                // others to the negative range. It means the stream can never
+                // accept the write: terminal write state. (A per-code list
+                // would only pin the reachable subset; here the whole negative
+                // range shares one outcome. The twin server-uni path,
+                // Ngtcp2ConnectionWrapper.writeToStream(), applies the same
+                // whole-negative-range rule - when a ngtcp2 update adds a
+                // capacity error, revisit both together.)
                 return WRITE_TERMINAL;
             }
             if (Ngtcp2Bindings.isWriteBlockedCapacity(capacity)) {
@@ -1517,9 +1621,9 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
 
     @Override
     public boolean hasAsyncIO() {
-        // HTTP/3 never initiates vectored I/O on QUIC streams, and the sibling
-        // transports reject the capability explicitly. Do not advertise an
-        // untested surface (see the wrapper's vectored-I/O hooks).
+        // HTTP/3 never initiates vectored I/O on QUIC streams, and like the
+        // sibling transports the operation state rejects the surface
+        // explicitly. Do not advertise the capability.
         return false;
     }
 
@@ -1549,31 +1653,6 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                     ep.kickPollLoop(conn);
                 }
             }
-        }
-    }
-
-
-    /**
-     * Re-runs a vectored read operation that parked on would-block. Called
-     * from the poll-thread readable sweep when the stream is readable again;
-     * the operation state guards against concurrent runs.
-     */
-    void runPendingReadOperation() {
-        OperationState<?> op = readOperation;
-        if (op != null) {
-            op.run();
-        }
-    }
-
-
-    /**
-     * Re-runs a vectored write operation that parked on would-block. Called
-     * from the poll-thread writable sweep when capacity returns.
-     */
-    void runPendingWriteOperation() {
-        OperationState<?> op = writeOperation;
-        if (op != null) {
-            op.run();
         }
     }
 
@@ -1817,38 +1896,25 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
 
     @Override
     public boolean needSemaphores() {
+        // The semaphores are created when this returns true, keeping direct
+        // vectored-I/O calls well formed so they can fail cleanly below.
         return true;
     }
 
 
     /**
-     * Operation state for QUIC vectored I/O.
+     * Failing operation state for the unsupported QUIC vectored-I/O surface.
+     * The ngtcp2 endpoint does not resume vectored operations after a
+     * would-block (see hasAsyncIO()), so the operation fails explicitly
+     * instead of leaving it PENDING forever and holding its semaphore.
      *
      * @param <A> The attachment type
      */
     private class QuicOperationState<A> extends OperationState<A> {
 
-        /**
-         * True while the operation still executes on the original caller
-         * thread. Set false before registering I/O interest, matching
-         * {@code NioOperationState}, so the completion handler sees DONE
-         * rather than INLINE for a poll-driven continuation.
-         */
-        private volatile boolean inline = true;
-
-
         @Override
         protected boolean isInline() {
-            return inline;
-        }
-
-
-        @Override
-        protected boolean hasOutboundRemaining() {
-            SocketBufferHandler handler = socketBufferHandler;
-            return finTail != null ||
-                    (handler != null && !handler.isWriteBufferEmpty()) ||
-                    !nonBlockingWriteBuffer.isEmpty();
+            return true;
         }
 
 
@@ -1863,140 +1929,8 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
 
         @Override
         public void run() {
-            long nBytes = 0;
-            synchronized (this) {
-                if (!completionDone) {
-                    if (log.isTraceEnabled()) {
-                        log.trace("Skip concurrent " + (read ? "read" : "write") + " notification");
-                    }
-                    return;
-                }
-                // Claim the operation for the duration of this run. A
-                // concurrent poll/notification that observes false skips
-                // instead of processing the same buffers twice.
-                completionDone = false;
-            }
-            try {
-                if (getError() == null) {
-                    try {
-                        if (read) {
-                            // Like the write branch below, the poll thread must
-                            // not block on readLock: a worker can hold it
-                            // across a blocking poll-thread hop
-                            // (fillReadBuffer/fillReadBufferDirectCopy), and
-                            // blocking here would invert the lock order and
-                            // stall the poll loop until that hop times out.
-                            if (!readLock.tryLock()) {
-                                inline = false;
-                                registerReadInterest();
-                                return;
-                            }
-                            try {
-                                for (int i = 0; i < length; i++) {
-                                    ByteBuffer buffer = buffers[offset + i];
-                                    if (!buffer.hasRemaining()) {
-                                        // A zero-length destination returns 0 without
-                                        // touching the stream; that is not a
-                                        // would-block signal. Skip it and continue
-                                        // with the later buffers.
-                                        continue;
-                                    }
-                                    int bytes = read(false, buffer);
-                                    if (bytes < 0) {
-                                        // EOF: if earlier buffers already contributed
-                                        // bytes, complete the operation with that
-                                        // partial count (matching NioOperationState)
-                                        // and let the next read report EOF. Only a
-                                        // zero-byte operation fails with EOF here.
-                                        if (nBytes == 0) {
-                                            completion.failed(new EOFException(), this);
-                                            return;
-                                        }
-                                        break;
-                                    }
-                                    if (bytes > 0) {
-                                        nBytes += bytes;
-                                    } else {
-                                        // Only a non-empty buffer that returns 0 is
-                                        // would-block.
-                                        break;
-                                    }
-                                }
-                            } finally {
-                                readLock.unlock();
-                            }
-                        } else {
-                            // The vectored loop mutates the same staging buffers
-                            // and finTail/finTailPos conclusion bookkeeping as
-                            // every other writer. Take writeLock for the whole
-                            // loop: the poll thread's opportunistic
-                            // flushNonBlocking() uses tryLock(), so it cannot
-                            // block here, and the NIO2 machinery keeps at most one
-                            // operation state per wrapper in flight.
-                            if (!writeLock.tryLock()) {
-                                // doClose() holds writeLock across its blocking
-                                // poll-thread hop. Blocking here would stall the
-                                // poll loop until that hop times out; defer the
-                                // operation and let the writable sweep re-run it
-                                // once the lock is free.
-                                inline = false;
-                                registerWriteInterest();
-                                return;
-                            }
-                            try {
-                                for (int i = 0; i < length; i++) {
-                                    int start = buffers[offset + i].position();
-                                    doWrite(false, buffers[offset + i]);
-                                    nBytes += buffers[offset + i].position() - start;
-                                    if (buffers[offset + i].hasRemaining()) {
-                                        // Non-blocking would-block: stop here.
-                                        // Writing the next buffer now would append
-                                        // its bytes ahead of the undelivered
-                                        // remainder and corrupt the byte order.
-                                        break;
-                                    }
-                                }
-                            } finally {
-                                writeLock.unlock();
-                            }
-                        }
-                    } catch (IOException ioe) {
-                        if (nBytes > 0) {
-                            // Keep the partial-progress contract: the caller
-                            // receives the bytes already placed in its buffers;
-                            // the next operation reports the I/O failure.
-                            completion.completed(Long.valueOf(nBytes), this);
-                        } else {
-                            completion.failed(ioe, this);
-                        }
-                        return;
-                    }
-                }
-                boolean allDone = !buffersArrayHasRemaining(buffers, offset, length);
-                if (nBytes > 0 || (nBytes == 0 && allDone &&
-                        (read || !hasOutboundRemaining()))) {
-                    completion.completed(Long.valueOf(nBytes), this);
-                } else if (getError() != null) {
-                    completion.failed(getError(), this);
-                } else {
-                    // As soon as the operation relies on the poll loop, it is no
-                    // longer inline: register the matching interest and let the
-                    // poll thread re-run the operation when the stream becomes
-                    // ready. Do not complete a zero-progress would-block result:
-                    // CompletionCheck.READ_DATA returns NONE for an inline state,
-                    // which would silently end the operation without a handler.
-                    inline = false;
-                    if (read) {
-                        registerReadInterest();
-                    } else {
-                        registerWriteInterest();
-                    }
-                }
-            } finally {
-                synchronized (this) {
-                    completionDone = true;
-                }
-            }
+            completion.failed(new UnsupportedOperationException(
+                    sm.getString("socketWrapper.quicAsyncIOUnsupported")), this);
         }
     }
 
@@ -2039,6 +1973,13 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
          */
         @Override
         public String getCipherSuite() throws IOException {
+            Ngtcp2ConnectionWrapper conn = wrapper.getConnection();
+            if (conn != null) {
+                String cached = conn.getCachedCipherSuite();
+                if (cached != null) {
+                    return cached;
+                }
+            }
             return wrapper.onPollThread(() -> {
                 MemorySegment ssl = ssl();
                 if (ssl.equals(MemorySegment.NULL)) {
@@ -2049,8 +1990,12 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                     return null;
                 }
                 MemorySegment name = openssl_h.SSL_CIPHER_get_name(cipher);
-                return name.equals(MemorySegment.NULL) ? null :
+                String result = name.equals(MemorySegment.NULL) ? null :
                         name.reinterpret(128).getString(0);
+                if (result != null && conn != null) {
+                    conn.setCachedCipherSuite(result);
+                }
+                return result;
             });
         }
 
@@ -2094,16 +2039,19 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                                         "socketWrapper.quicPeerCertSkipped", "NULL"));
                                 continue;
                             }
-                            byte[] derBytes = certificateDer(localArena, x509);
+                            boolean[] tooLarge = new boolean[1];
+                            byte[] derBytes = certificateDer(localArena, x509,
+                                    tooLarge);
                             if (derBytes == null) {
-                                log.warn(sm.getString(
-                                        "socketWrapper.quicPeerCertSkipped", "i2d_X509"));
-                                continue;
-                            }
-                            if (derBytes.length > MAX_PEER_CERT_BYTES) {
-                                log.warn(sm.getString(
-                                        "socketWrapper.quicPeerCertTooLarge",
-                                        Integer.valueOf(MAX_PEER_CERT_BYTES)));
+                                if (tooLarge[0]) {
+                                    log.warn(sm.getString(
+                                            "socketWrapper.quicPeerCertTooLarge",
+                                            Integer.valueOf(MAX_PEER_CERT_BYTES)));
+                                } else {
+                                    log.warn(sm.getString(
+                                            "socketWrapper.quicPeerCertSkipped",
+                                            "i2d_X509"));
+                                }
                                 continue;
                             }
                             der.add(derBytes);
@@ -2117,12 +2065,13 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                     // DER encoding, which is already available here.
                     MemorySegment leaf = openssl_h.SSL_get0_peer_certificate(ssl);
                     if (!leaf.equals(MemorySegment.NULL)) {
-                        byte[] leafDer = certificateDer(localArena, leaf);
-                        if (leafDer != null && leafDer.length > MAX_PEER_CERT_BYTES) {
+                        boolean[] leafTooLarge = new boolean[1];
+                        byte[] leafDer = certificateDer(localArena, leaf,
+                                leafTooLarge);
+                        if (leafDer == null && leafTooLarge[0]) {
                             log.warn(sm.getString(
                                     "socketWrapper.quicPeerCertTooLarge",
                                     Integer.valueOf(MAX_PEER_CERT_BYTES)));
-                            leafDer = null;
                         }
                         if (leafDer != null) {
                             boolean present = false;
@@ -2156,6 +2105,10 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                                         new java.io.ByteArrayInputStream(derChain.get(i)));
                     }
                 } catch (Throwable t) {
+                    ExceptionUtils.handleThrowable(t);
+                    if (t instanceof Error e) {
+                        throw e;
+                    }
                     if (log.isDebugEnabled()) {
                         log.debug("Failed to parse the QUIC peer certificate chain", t);
                     }
@@ -2175,17 +2128,24 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
 
         /**
          * Serializes one native X.509 certificate to DER into a Java byte
-         * array. The buffer allocated by {@code i2d_X509} is freed here.
+         * array. The buffer allocated by {@code i2d_X509} is freed here. The
+         * length is checked against {@link #MAX_PEER_CERT_BYTES} before the
+         * Java copy is allocated, so the defensive ceiling bounds the copy.
          *
          * @param localArena The confined arena for the out-pointer
          * @param x509       The native certificate
+         * @param tooLarge   One-element out flag set when the native DER length
+         *                   exceeds the defensive ceiling
          *
          * @return The DER bytes, or {@code null} when {@code i2d_X509} failed
+         *         or the certificate exceeded the ceiling
          */
-        private static byte[] certificateDer(Arena localArena, MemorySegment x509) {
+        private static byte[] certificateDer(Arena localArena, MemorySegment x509,
+                boolean[] tooLarge) {
             MemorySegment outPointer = localArena.allocate(ValueLayout.ADDRESS);
             outPointer.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
             int length = openssl_h.i2d_X509(x509, outPointer);
+            MemorySegment buffer = outPointer.get(ValueLayout.ADDRESS, 0);
             if (length <= 0) {
                 // Clear the error-queue entry left by the failed i2d_X509 so it
                 // cannot be misattributed in a later diagnostic dump (matches
@@ -2195,13 +2155,16 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                 } catch (Throwable t) {
                     // Diagnostics only; never mask the certificate failure.
                 }
-                MemorySegment buffer = outPointer.get(ValueLayout.ADDRESS, 0);
                 if (!buffer.equals(MemorySegment.NULL)) {
                     openssl_h.CRYPTO_free(buffer, MemorySegment.NULL, 0);
                 }
                 return null;
             }
-            MemorySegment buffer = outPointer.get(ValueLayout.ADDRESS, 0);
+            if (length > MAX_PEER_CERT_BYTES) {
+                openssl_h.CRYPTO_free(buffer, MemorySegment.NULL, 0);
+                tooLarge[0] = true;
+                return null;
+            }
             try {
                 return buffer.reinterpret(length, localArena, null)
                         .toArray(ValueLayout.JAVA_BYTE);
@@ -2212,6 +2175,13 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
 
         @Override
         public String getSessionId() throws IOException {
+            Ngtcp2ConnectionWrapper conn = wrapper.getConnection();
+            if (conn != null) {
+                String cached = conn.getCachedSessionId();
+                if (cached != null) {
+                    return cached;
+                }
+            }
             return wrapper.onPollThread(() -> {
                 MemorySegment ssl = ssl();
                 if (ssl.equals(MemorySegment.NULL)) {
@@ -2226,15 +2196,21 @@ public class Ngtcp2SocketWrapper extends QuicSocketWrapper
                     len.set(ValueLayout.JAVA_INT, 0, 0);
                     MemorySegment id = openssl_h.SSL_SESSION_get_id(session, len);
                     int n = len.get(ValueLayout.JAVA_INT, 0);
+                    String result;
                     if (id.equals(MemorySegment.NULL) || n <= 0) {
-                        return "";
+                        result = "";
+                    } else {
+                        byte[] bytes = id.reinterpret(n).toArray(ValueLayout.JAVA_BYTE);
+                        StringBuilder sb = new StringBuilder(n * 2);
+                        for (byte b : bytes) {
+                            sb.append(String.format("%02X", Byte.valueOf(b)));
+                        }
+                        result = sb.toString();
                     }
-                    byte[] bytes = id.reinterpret(n).toArray(ValueLayout.JAVA_BYTE);
-                    StringBuilder sb = new StringBuilder(n * 2);
-                    for (byte b : bytes) {
-                        sb.append(String.format("%02X", Byte.valueOf(b)));
+                    if (conn != null) {
+                        conn.setCachedSessionId(result);
                     }
-                    return sb.toString();
+                    return result;
                 }
             });
         }

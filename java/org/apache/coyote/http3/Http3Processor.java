@@ -608,10 +608,11 @@ class Http3Processor extends AbstractProcessor
      * Additional trailer fields that RFC 9110 Section 6.5.1 requires senders
      * to omit unless the field definition explicitly permits trailer use.
      * These are the authentication, request-modifier/conditional and
-     * payload-metadata fields not already covered by the shared
-     * HeaderUtil.isHeaderDisallowedInTrailers() list. The HTTP/3 connector
-     * keeps this list locally rather than extending the shared helper, so
-     * the HTTP/1.1 and HTTP/2 trailer behaviour remains unchanged.
+     * payload-metadata fields added for HTTP/3; the set may retain defensive
+     * overlap with the shared HeaderUtil.isHeaderDisallowedInTrailers() list
+     * (for example www-authenticate is in both). The HTTP/3 connector keeps
+     * this list locally rather than extending the shared helper, so the
+     * HTTP/1.1 and HTTP/2 trailer behaviour remains unchanged.
      */
     private static final Set<String> HTTP3_DISALLOWED_TRAILER_FIELDS = Set.of(
             "authorization", "proxy-authorization", "set-cookie",
@@ -836,7 +837,8 @@ class Http3Processor extends AbstractProcessor
         // application, so reject it as unprocessed with H3_REQUEST_REJECTED
         // (RFC 9114 Section 4.1.1); in-flight requests continue. Resume()
         // clears the endpoint pause flag and new streams are accepted again.
-        if (!headersReceived && protocol.isPaused()) {
+        if (!headersReceived && !isLateDuplicateRequestStream(socketWrapper) &&
+                protocol.isPaused()) {
             if (log.isDebugEnabled()) {
                 log.debug("Stream [" + streamId + "] rejected: connector is paused");
             }
@@ -1163,14 +1165,15 @@ class Http3Processor extends AbstractProcessor
                 // The response has already been written completely. A read
                 // failure while consuming the request tail must not discard
                 // it with a RESET_STREAM (RFC 9000 Section 3.5 / RFC 9114
-                // Section 8): record the failure and conclude the response
-                // normally (FIN). dispatchEndRequest() handles the identical
-                // failure without rethrowing; this keeps the two completion
-                // paths consistent.
+                // Section 8): record the failure, release the abandoned
+                // request/QPACK state, and conclude the response normally
+                // (FIN). dispatchEndRequest() uses the same shared behavior.
                 if (log.isDebugEnabled()) {
                     log.debug(sm.getString("http3Processor.error",
                             Long.valueOf(streamId)), ioe);
                 }
+                noteStreamAbandoned();
+                abandonRequestReadIfNeeded(socketWrapper);
             }
 
             // Conclude the response stream after the request-stream scans.
@@ -1776,7 +1779,11 @@ class Http3Processor extends AbstractProcessor
                     continue;
                 }
                 String value = headers.getValue(i).toString();
-                long entrySize = Qpack.entrySize(name, value);
+                // Fields dropped by QpackEncoder.encode contribute no bytes to
+                // the encoded field section; do not let them consume the
+                // peer's advisory limit and displace valid headers.
+                long entrySize = QpackEncoder.isEncodableHeader(name, value) ?
+                        Qpack.entrySize(name, value) : 0L;
                 if (pass == 1 && size + entrySize > limit) {
                     continue;
                 }
@@ -1808,12 +1815,11 @@ class Http3Processor extends AbstractProcessor
         long size = 0;
         for (int i = 0; i < headers.size(); i++) {
             String name = headers.getName(i).toString();
-            // A null-named field is dropped by the encoder and by
-            // applyPeerFieldSectionLimit(), so it contributes nothing to the
+            String value = headers.getValue(i).toString();
+            // A field dropped by QpackEncoder.encode contributes nothing to the
             // size of the field section that will actually be sent.
-            if (name != null) {
-                size += Qpack.entrySize(name,
-                        headers.getValue(i).toString());
+            if (name != null && QpackEncoder.isEncodableHeader(name, value)) {
+                size += Qpack.entrySize(name, value);
             }
         }
         return size;
@@ -1931,7 +1937,8 @@ class Http3Processor extends AbstractProcessor
     private long fieldSectionWireLimit() {
         Http3ConnectionManager manager = getConnectionManager();
         long limit = manager != null ? manager.getMaxFieldSectionSize() :
-                protocol.getMaxFieldSectionSize();
+                Math.min(Constants.MAX_FIELD_SECTION_SIZE_FOR_FRAME_LIMIT,
+                        protocol.getMaxFieldSectionSize());
         return Constants.fieldSectionWireLimit(limit);
     }
 
@@ -3381,18 +3388,20 @@ class Http3Processor extends AbstractProcessor
         try {
             scanRequestStreamAfterResponse(socketWrapper);
         } catch (IOException ioe) {
-            // The request stream could not be drained after the response was
-            // completed. Mark the failure so the processor is not reused, and
-            // reset the stream explicitly: leaving an unconcluded stream to
-            // the endpoint's close path signals the transport's neutral
-            // application error 0 (which is not H3_NO_ERROR), hiding the
-            // truncation.
-            if (socketWrapper != null) {
-                setErrorState(ErrorState.CLOSE_NOW, ioe);
-                resetStream(socketWrapper, Http3Error.H3_INTERNAL_ERROR);
+            // The response has already been written completely. A read failure
+            // while consuming the request tail must not discard it with a
+            // RESET_STREAM (RFC 9000 Section 3.5 / RFC 9114 Section 8):
+            // record the failure, release the abandoned request/QPACK state,
+            // and let the final flush/conclude below finish the response
+            // normally, matching the synchronous service() completion path.
+            if (log.isDebugEnabled()) {
+                log.debug(sm.getString("http3Processor.error",
+                        Long.valueOf(streamId)), ioe);
             }
             noteStreamAbandoned();
-            return SocketState.CLOSED;
+            if (socketWrapper != null) {
+                abandonRequestReadIfNeeded(socketWrapper);
+            }
         }
         try {
             if (flushBufferedWrite()) {
@@ -8401,23 +8410,21 @@ class Http3Processor extends AbstractProcessor
 
         /**
          * Completes and decodes an in-progress trailer section: reads the
-         * payload bytes still missing from the stream (pumping the QUIC state
-         * machine) and, once complete, decodes them via
-         * {@link #finishTrailerSection}. Used both to resume a section that a
-         * previous call (or the pre-dispatch read) left partially read and to
-         * finish a section immediately after its frame header was parsed.
+         * payload bytes still missing from the stream and, once complete,
+         * decodes them via {@link #finishTrailerSection}. Used both to resume a
+         * section that a previous call (or the pre-dispatch read) left partially
+         * read and to finish a section immediately after its frame header was
+         * parsed.
+         *
+         * @param socketWrapper The stream socket wrapper
+         * @param pump          Whether to pump the QUIC state machine while
+         *                      waiting for missing payload bytes
          *
          * @return {@code 1} once the section has been decoded, {@code 0} if
          *         the read would-block (the section stays staged for the next
          *         call), or {@code -1} if the section was truncated by FIN or
          *         failed to decode (the stream has already been reset)
          */
-        private int completeTrailerSection(SocketWrapperBase<?> socketWrapper)
-                throws IOException {
-            return completeTrailerSection(socketWrapper, true);
-        }
-
-
         private int completeTrailerSection(SocketWrapperBase<?> socketWrapper,
                 boolean pump) throws IOException {
             int targetLength = trailerPayloadLength >= 0 ?

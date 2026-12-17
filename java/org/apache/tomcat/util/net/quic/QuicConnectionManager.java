@@ -34,9 +34,14 @@ public interface QuicConnectionManager {
     /**
      * Called when a new QUIC connection is established.
      * <p>
-     * Called exactly once per connection (paired with
-     * {@link #connectionClose(QuicConnection)}) and before any stream or data
-     * for the connection is dispatched. The transports invoke it on their
+     * Called once per connection on the explicit endpoint teardown/bootstrap
+     * paths, paired with {@link #connectionClose(QuicConnection)}, and before
+     * any stream or data for the connection is dispatched. A Cleaner-only
+     * native release bypasses both hooks, as documented on
+     * {@link #connectionClose(QuicConnection)}; implementations must
+     * tolerate their state becoming unreachable without the close callback
+     * and must not rely on {@code connectionClose()} for correctness of
+     * externally reachable state. The transports invoke this hook on their
      * poll thread during connection bootstrap, after registering this manager
      * on the connection wrapper (the registration order is load-bearing: the
      * teardown path reaches {@link #connectionClose(QuicConnection)} through
@@ -57,13 +62,16 @@ public interface QuicConnectionManager {
     /**
      * Called when a QUIC connection is closed.
      * <p>
-     * Called exactly once per connection (paired with
+     * Called once per connection (paired with
      * {@link #connectionOpen(QuicConnection)}) when the connection is torn
-     * down, possibly after the native connection is no longer usable and from
-     * the thread performing the teardown (poll thread or stop thread). The
-     * Cleaner-based native-release paths never invoke this hook.
-     * Implementations must only release protocol state here
-     * and must not touch the native QUIC connection.
+     * down on an explicit endpoint teardown/failure/stop path, possibly after
+     * the native connection is no longer usable and from the thread performing
+     * the teardown (poll thread or stop thread). The Cleaner-based
+     * native-release paths bypass both hooks, so an implementation must
+     * tolerate connection state becoming unreachable without a close callback
+     * and must not rely on this hook to release externally reachable state.
+     * Implementations must only release protocol state here and must not
+     * touch the native QUIC connection.
      *
      * @param connection The QUIC connection wrapper
      */
@@ -103,7 +111,10 @@ public interface QuicConnectionManager {
      * protocol-specific decoder/encoder (whose own monitor serialises them
      * against worker threads). Any side effect that reaches the wire (for
      * HTTP/3, emitting QPACK decoder instructions) is queued here and flushed
-     * by the caller on the poll thread.
+     * by the caller on the poll thread, or on the stop thread during the
+     * shutdown drain after poll-thread join (the OpenSSL drain invokes
+     * {@link #flushPendingProtocolData(QuicConnection)} directly on the stop
+     * thread).
      *
      * @param connection The QUIC connection
      * @param streamId   The stream ID
@@ -125,11 +136,12 @@ public interface QuicConnectionManager {
      * identified as an unknown type whose payload is being read and discarded
      * (RFC 9114 Section 9). The OpenSSL and quiche endpoints use this to keep
      * such a stream on a small read buffer: its data is not retained, so the
-     * full re-assembly window is not needed (quiche gates its buffer growth
-     * on it; OpenSSL additionally shrinks the buffer back after
+     * full re-assembly window is not needed (quiche consults it before growing
+     * its initial buffer; OpenSSL additionally shrinks the buffer back after
      * identification). The ngtcp2 endpoint ignores the hook and allocates its
-     * normal read buffer; the default {@code false} keeps that path fully
-     * functional.
+     * minimum client-uni read buffer (at least 16 KiB or the configured
+     * {@code readBufferSize}, whichever is larger); the default {@code false}
+     * keeps that path fully functional.
      *
      * @param connection The QUIC connection
      * @param streamId   The client unidirectional stream identifier
@@ -236,12 +248,12 @@ public interface QuicConnectionManager {
      * index 1/2 the QPACK encoder/decoder stream type bytes).
      * <p>
      * The returned buffer is in <em>read mode</em>: the bytes to write are
-     * {@code [position, limit)}. The endpoint consumes them with relative
-     * {@code get} operations and must not modify the buffer otherwise (the
-     * protocol may return the same instance for a retried write). The
-     * endpoint may write the bytes in several calls; it must not assume the
-     * buffer is retained after {@link #serverUniStreamCreated} reports the
-     * stream.
+     * {@code [position, limit)}. The protocol must return a fresh read-ready
+     * buffer on every call; the endpoint consumes it with relative {@code get}
+     * operations and must not modify it otherwise, so a retried call cannot
+     * observe a consumed buffer position. The endpoint may write the bytes in
+     * several calls; it must not assume the buffer is retained after
+     * {@link #serverUniStreamCreated} reports the stream.
      *
      * @param index The server unidirectional stream index as returned by
      *              {@link #nextServerUniStream(QuicConnection)}
@@ -460,19 +472,16 @@ public interface QuicConnectionManager {
 
         /**
          * Sets the maximum number of concurrent application protocol streams
-         * to enforce for this connection. The endpoint calls this once per
-         * connection after the transport stream limits are known, with a
-         * value derived from the configured application protocol limit that
-         * does not exceed what the QUIC transport advertises to the peer
-         * ({@code initial_max_streams_bidi}), so transport and application
-         * protocol enforcement cannot diverge.
-         * <p>
-         * A later call (a runtime configuration change) updates the local
-         * enforcement limit but cannot re-advertise a new transport limit to
-         * the peer for the existing connection; the advertisement and
-         * enforcement guarantees described above therefore hold for the
-         * initial call, and the value is clamped by the endpoint to the
-         * transport limit obtained at connection setup.
+         * to enforce for this connection. The manager initializes the limit
+         * in {@code connectionOpen()}; the endpoint may call it again after
+         * the transport stream limits are known, with a value derived from the
+         * configured application protocol limit that is clamped so it does not
+         * normally exceed what the QUIC transport advertises to the peer
+         * ({@code initial_max_streams_bidi}). The transport itself also caps
+         * stream creation; the bundled endpoints do not propagate runtime
+         * protocol limit changes to existing connections, so such changes
+         * affect only new connections unless an endpoint explicitly updates
+         * existing state.
          *
          * @param max The maximum number of concurrent streams
          */
@@ -527,20 +536,21 @@ public interface QuicConnectionManager {
 
 
         /**
-         * Returns the identifier carried by the most recent stream
-         * retirement notification ({@link #getStreamLimitFrame}) sent on
-         * this connection, or -1 if none was sent. Subsequent
+         * Returns the identifier most recently generated/recorded for GOAWAY
+         * clamping ({@link #getStreamLimitFrame}), including a provisional
+         * identifier that has not yet reached the wire (or may have been
+         * rolled back), or -1 if none has been recorded. Subsequent
          * notifications MUST NOT carry a greater identifier
          * (RFC 9114 Section 5.2).
          *
-         * @return The last GOAWAY identifier sent, or -1 if none
+         * @return The last recorded/provisional GOAWAY identifier, or -1
          */
         long getLastSentGoawayId();
 
 
         /**
-         * Records the identifier carried by a stream retirement
-         * notification sent on this connection.
+         * Records a provisional or sent GOAWAY identifier for monotonic
+         * clamping on this connection.
          *
          * @param goawayId The identifier the frame carries
          */

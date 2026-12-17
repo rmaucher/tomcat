@@ -231,8 +231,10 @@ public class QuicheConnectionWrapper implements QuicConnection {
     /**
      * Set when the poll thread wants to free this connection but must wait
      * for {@link #activeHandlers} to reach zero. The worker that decrements
-     * the count to zero clears this flag and schedules the free on the poll
-     * thread.
+     * the count to zero clears this flag and submits the free to the poll
+     * thread; when the mailbox is closed and no poll thread is alive, the last
+     * worker performs the free directly through
+     * {@code finishStreamDispatch()}/{@code freeRetainedConnection()}.
      */
     private final AtomicBoolean pendingFree = new AtomicBoolean(false);
 
@@ -494,12 +496,35 @@ public class QuicheConnectionWrapper implements QuicConnection {
 
 
     /**
+     * Atomically publishes the first authoritative peer-certificate result.
+     * Concurrent first callers race on this method; a later failure/unavailable
+     * result cannot overwrite an already-resolved valid chain.
+     *
+     * @param peerCerts the resolved chain (may be null when authoritatively
+     *                  unavailable)
+     * @return {@code true} if this call published the result, {@code false}
+     *         if another caller already resolved the cache
+     */
+    synchronized boolean cachePeerCertsIfUnresolved(
+            X509Certificate[] peerCerts) {
+        if (peerCertsResolved) {
+            return false;
+        }
+        cachedPeerCerts = peerCerts == null ? null : peerCerts.clone();
+        peerCertsResolved = true;
+        return true;
+    }
+
+
+    /**
      * Returns the SNI host name sent by the client.
      * <p>
      * The value is normally read on the poll thread during connection setup
      * and cached, so this method does not make a native call on the calling
-     * (worker) thread. Only if the setup-time read did not populate the
-     * cache is the native read hopped to the poll thread once and cached.
+     * (worker) thread. Only if the cache is still {@code null} (the setup-time
+     * read did not populate it) is the native read hopped to the poll thread;
+     * a successful hop caches the result, while a failed hop returns an empty
+     * string without caching it, so a later call may retry.
      * <p>
      * An empty string is returned both when the client sent no SNI and when
      * the value could not be obtained; callers must treat an empty result
@@ -552,8 +577,9 @@ public class QuicheConnectionWrapper implements QuicConnection {
 
 
     /**
-     * Reads the SNI host name from the native connection and caches it.
-     * Must only be called on the QUIC poll thread.
+     * Reads the SNI host name from the native connection and caches it when
+     * the connection is live. Deliberately does not cache the closed/freed
+     * "unknown" result. Must only be called on the QUIC poll thread.
      */
     private String readSniHostNameCached() {
         if (isClosed() || isFreed()) {
@@ -577,7 +603,9 @@ public class QuicheConnectionWrapper implements QuicConnection {
      * lazily when the accept-time read did not populate the cache.
      *
      * @return the SNI host name, in lower case, or an empty string if the
-     *         client sent no SNI or the read failed
+     *         client sent no SNI or sent a malformed name. A native binding
+     *         failure propagates unwrapped (only {@link #getSniHostName()}
+     *         converts non-fatal hop failures to an empty string).
      */
     public String readSniHostName() {
         try (Arena localArena = Arena.ofConfined()) {
@@ -608,8 +636,11 @@ public class QuicheConnectionWrapper implements QuicConnection {
             // used by the certificate manager, so a client could otherwise
             // inject CR/LF into the log; US_ASCII decoding maps every byte
             // >= 0x80 to U+FFFD, which is also rejected. RFC 6066 host names
-            // are ASCII. Treat a malformed name like a missing one; the
-            // OpenSSL transport rejects it the same way.
+            // are ASCII. This transport treats a malformed name like a missing
+            // one (allowed by the QuicConnection contract and harmless because
+            // quiche serves one TLS host); the OpenSSL transport's SNI callback
+            // instead rejects a malformed name and fails the handshake closed.
+            // Only the outward empty-string value is shared.
             for (int i = 0; i < name.length(); i++) {
                 char c = name.charAt(i);
                 if (c > 0x7F || Character.isISOControl(c)) {
@@ -901,9 +932,10 @@ public class QuicheConnectionWrapper implements QuicConnection {
      * (a GSO batch is atomic: when it fails, all of it is still unsent).
      * Drained by the next send flush, in order, before anything newer is
      * pulled from quiche, so wire order survives a full socket buffer.
-     * Poll-thread confined while the loop runs; {@code closeAllStreams()} also
-     * drains it, but only after the send loop has stopped
-     * (shutdown/deferred-free paths), so a plain deque suffices. Bounded by
+     * Poll-thread confined while the loop runs; the stop thread's shutdown
+     * flush drains it after the poll loop has stopped, and {@code closeAllStreams()}
+     * clears it during shutdown/deferred-free paths, so a plain deque suffices.
+     * Bounded by
      * {@link #MAX_PENDING_SENDS} with oldest-first
      * loss - the queue merely moves the kernel's drop point into the heap.
      */
@@ -922,7 +954,10 @@ public class QuicheConnectionWrapper implements QuicConnection {
 
     /**
      * The connection's unsent-packet queue (see {@link #pendingSends}). The
-     * returned deque is the live object; only the poll thread may mutate it.
+     * returned deque is the live object; only the poll thread may mutate it
+     * while the loop runs, the stop thread may drain it during the shutdown
+     * flush after the poll loop has stopped, and {@code closeAllStreams()} may
+     * clear it during teardown/free.
      */
     ArrayDeque<PendingSend> pendingSends() {
         return pendingSends;
@@ -1363,7 +1398,8 @@ public class QuicheConnectionWrapper implements QuicConnection {
         // native write failures.
         QuicheStreamWrapper s = (QuicheStreamWrapper) stream;
         data.get(bytes, 0, len);
-        if (isClosed() || isFreed() || s.isFreed() || s.isDeregistered()) {
+        if (isClosed() || isFreed() || isClosing() ||
+                s.isFreed() || s.isDeregistered()) {
             // The connection/stream went away while the caller held the data:
             // consume the buffer so the protocol stops retrying it, rather
             // than handing a freed quiche_conn pointer to the native calls.
@@ -1437,10 +1473,14 @@ public class QuicheConnectionWrapper implements QuicConnection {
                         written == QuicheBindings.QUICHE_ERR_FINAL_SIZE) {
                     // Terminal send error: consume the whole caller buffer so the
                     // protocol drops its pending state rather than retrying bytes
-                    // the stream can never accept. Notify the protocol manager
-                    // so a critical server-uni stream (the QPACK decoder
-                    // stream) fails the connection instead of silently losing
-                    // its instructions.
+                    // the stream can never accept. Tombstone the stream wrapper
+                    // like the DONE+collected branch and the endpoint's server-uni
+                    // write path, then notify the protocol manager so a critical
+                    // server-uni stream (the QPACK decoder stream) fails the
+                    // connection instead of silently losing its instructions.
+                    s.setWriteBuffer(null);
+                    s.setDeregistered();
+                    s.setFreed();
                     notifyServerUniStreamClosed(s);
                     data.position(startPos + len);
                     return len;
@@ -1637,6 +1677,16 @@ public class QuicheConnectionWrapper implements QuicConnection {
             stream.setDeregistered();
             stream.setFreed();
         }
+        // Public registerServerUniStream() can register a wrapper only in the
+        // serverUniStreams map. Mark those wrappers too; duplicate entries
+        // already handled above are idempotent and have no remaining waiters.
+        for (QuicheStreamWrapper stream : serverUniStreams.values()) {
+            while (stream.pollClaimWaiter() != null) {
+                discardedWaiters++;
+            }
+            stream.setDeregistered();
+            stream.setFreed();
+        }
         // A parked claim-retry waiter owns one active-handler reference. The
         // connection is going away, so those waiters will never run; release
         // their references here instead of retaining the connection forever.
@@ -1703,6 +1753,9 @@ public class QuicheConnectionWrapper implements QuicConnection {
                 freeState.set(FREE_STATE_FREED);
             } catch (Throwable t) {
                 freeState.set(FREE_STATE_FAILED);
+                log.warn(sm.getString("quicheEndpoint.cleanerFreeFailed",
+                        Long.toHexString(conn.address())), t);
+                ExceptionUtils.handleThrowable(t);
             }
             // Retry the failed attempt once (the CLEANER thread swallows a
             // Throwable escaping run(), so handle it locally).
@@ -1715,6 +1768,9 @@ public class QuicheConnectionWrapper implements QuicConnection {
                 freeState.set(FREE_STATE_FREED);
             } catch (Throwable t) {
                 freeState.set(FREE_STATE_FAILED);
+                log.warn(sm.getString("quicheEndpoint.cleanerFreeFailed",
+                        Long.toHexString(conn.address())), t);
+                ExceptionUtils.handleThrowable(t);
             }
         }
     }

@@ -327,14 +327,12 @@ public class QuicCertConfig {
                 String groups = hostConfig.getGroups();
                 // A groups value inherited from the jdk.tls.namedGroups JVM
                 // default is not a host configuration: warning about it per
-                // host would mis-state the configuration. The distinction is
-                // made by comparison here rather than by adding an
-                // "explicitly set" flag to SSLHostConfig. An explicitly
-                // configured value that happens to equal the JVM default is
-                // indistinguishable (accepted corner case).
+                // host would mis-state the configuration, and comparing with
+                // the live system property would drift if that property
+                // changes after host construction. SSLHostConfig records
+                // whether setGroups() was explicitly called instead.
                 if (groups != null && !groups.trim().isEmpty() &&
-                        !isInheritedJvmDefaultGroups(groups,
-                                System.getProperty("jdk.tls.namedGroups"))) {
+                        hostConfig.isGroupsExplicitlyConfigured()) {
                     // The native context never calls SSL_CTX_set1_groups_list(),
                     // so a key-exchange group restriction would otherwise be
                     // silently replaced by OpenSSL's default group list.
@@ -520,14 +518,19 @@ public class QuicCertConfig {
                         try {
                             CertificateLoader.freeCertEntry(entry);
                         } catch (Throwable t) {
-                            // Match freeEntry()/freeLoadedEntries(): a failure
-                            // releasing one displaced entry must not abort the
-                            // loop and leave the remaining displaced entries
-                            // unreleased. The failed entry has already been
-                            // removed from the failure-path list (retrying a
-                            // partially freed certificate is unsafe), so log it
-                            // rather than leaking silently.
+                            // Match freeEntry()/freeLoadedEntries(): an ordinary
+                            // failure releasing one displaced entry must not
+                            // abort the loop and leave the remaining displaced
+                            // entries unreleased. The failed entry has already
+                            // been removed from the failure-path list (retrying
+                            // a partially freed certificate is unsafe), so log
+                            // it rather than leaking silently. Fatal Errors
+                            // propagate so the endpoint's fatal-binding policy
+                            // fails the generation closed.
                             ExceptionUtils.handleThrowable(t);
+                            if (t instanceof Error) {
+                                throw (Error) t;
+                            }
                             log.warn(sm.getString("certificateLoader.freeError"), t);
                         }
                     }
@@ -578,6 +581,13 @@ public class QuicCertConfig {
             freeLoadedEntries(loaded);
             CertificateLoader.closeQuietly(arena);
             ExceptionUtils.handleThrowable(t);
+            // Preserve generated-binding AssertionError/LinkageError and other
+            // fatal Errors instead of wrapping them as a configuration failure,
+            // so the endpoint's fatal-binding policy can fail the generation
+            // closed (recordFatalBindingFailure filters binding-origin errors).
+            if (t instanceof Error) {
+                throw (Error) t;
+            }
             if (throwOnFailure) {
                 throw new IllegalStateException(
                         sm.getString("certificateLoader.certificateBuildError"), t);
@@ -646,8 +656,10 @@ public class QuicCertConfig {
     /**
      * Frees one entry unless it has already been released. The entry is
      * marked before the native call so a throw cannot lead to a later second
-     * free of the same native object; a failure is logged and the remaining
-     * entries are still released.
+     * free of the same native object; an ordinary failure is logged and the
+     * remaining entries are still released, while fatal Errors (including
+     * VirtualMachineError and generated-binding AssertionError/LinkageError)
+     * propagate and abort the cleanup loop.
      *
      * @param entry The entry to release
      */
@@ -659,6 +671,9 @@ public class QuicCertConfig {
             CertificateLoader.freeCertEntry(entry);
         } catch (Throwable t) {
             ExceptionUtils.handleThrowable(t);
+            if (t instanceof Error) {
+                throw (Error) t;
+            }
             log.warn(sm.getString("certificateLoader.freeError"), t);
         }
     }
@@ -679,6 +694,9 @@ public class QuicCertConfig {
             clientAuth.free();
         } catch (Throwable t) {
             ExceptionUtils.handleThrowable(t);
+            if (t instanceof Error) {
+                throw (Error) t;
+            }
             log.warn(sm.getString("certificateLoader.freeError"), t);
         }
     }
@@ -701,8 +719,10 @@ public class QuicCertConfig {
     /**
      * Releases the native objects of the given entries (each entry appears
      * exactly once in the list built by {@link #buildCertConfig}, so no
-     * de-duplication is needed). A failure frees the remaining entries rather
-     * than aborting the cleanup loop.
+     * de-duplication is needed). An ordinary failure frees the remaining
+     * entries rather than aborting the cleanup loop; fatal Errors (including
+     * VirtualMachineError and generated-binding AssertionError/LinkageError)
+     * propagate and abort the loop.
      *
      * @param entries The entries to release
      */
@@ -712,6 +732,9 @@ public class QuicCertConfig {
                 CertificateLoader.freeCertEntry(entry);
             } catch (Throwable t) {
                 ExceptionUtils.handleThrowable(t);
+                if (t instanceof Error) {
+                    throw (Error) t;
+                }
                 log.warn(sm.getString("certificateLoader.freeError"), t);
             }
         }
@@ -782,19 +805,29 @@ public class QuicCertConfig {
     private static String redactUriUserInfo(String locator) {
         try {
             URI uri = new URI(locator);
-            if (uri.getScheme() == null || uri.getRawUserInfo() == null) {
+            // Use the raw authority so registry-based authorities (for example
+            // hosts containing '_' or an empty host) and scheme-less
+            // network-path references (//user:pass@host/path) are redacted too;
+            // URI.getRawUserInfo() is null for those forms.
+            String authority = uri.getRawAuthority();
+            if (authority == null || authority.lastIndexOf('@') < 0) {
                 return locator;
             }
             StringBuilder sb = new StringBuilder();
-            sb.append(uri.getScheme()).append("://");
-            if (uri.getHost() != null) {
-                sb.append(uri.getHost());
+            if (uri.getScheme() != null) {
+                sb.append(uri.getScheme()).append(':');
             }
-            if (uri.getPort() != -1) {
-                sb.append(':').append(uri.getPort());
-            }
+            sb.append("//");
+            int at = authority.lastIndexOf('@');
+            sb.append(authority.substring(at + 1));
             if (uri.getRawPath() != null) {
                 sb.append(uri.getRawPath());
+            }
+            if (uri.getRawQuery() != null) {
+                sb.append('?').append(uri.getRawQuery());
+            }
+            if (uri.getRawFragment() != null) {
+                sb.append('#').append(uri.getRawFragment());
             }
             return sb.toString();
         } catch (URISyntaxException e) {
@@ -817,11 +850,16 @@ public class QuicCertConfig {
      * @return The locator with a userinfo component removed, if one was found
      */
     private static String stripUserInfoFallback(String locator) {
-        int scheme = locator.indexOf("://");
-        if (scheme < 0) {
-            return locator;
+        int authorityStart;
+        if (locator.startsWith("//")) {
+            authorityStart = 2;
+        } else {
+            int scheme = locator.indexOf("://");
+            if (scheme < 0) {
+                return locator;
+            }
+            authorityStart = scheme + 3;
         }
-        int authorityStart = scheme + 3;
         int authorityEnd = locator.length();
         for (int i = authorityStart; i < locator.length(); i++) {
             char c = locator.charAt(i);
@@ -851,16 +889,19 @@ public class QuicCertConfig {
      * Failing to create the temporary context does not fail the build (the
      * real certificate application path reports its own errors); if the pair
      * cannot be installed into the temporary context, or the installed key
-     * does not match the certificate, the entry is rejected. An exception
-     * escaping the check itself (for example a broken native binding) also
-     * rejects the entry, fail-closed, after logging the cause.
+     * does not match the certificate, the entry is rejected. A non-fatal
+     * exception escaping the check itself (for example a broken generated
+     * binding) also rejects the entry fail-closed after logging the cause;
+     * fatal binding Errors (AssertionError/LinkageError) and VirtualMachineErrors
+     * propagate so the endpoint's fatal-binding policy can fail the generation
+     * closed.
      *
      * @param entry The loaded certificate/private-key entry
      *
      * @return {@code true} if the key matches the certificate (or the
      *         temporary context could not be allocated, so the check could not
      *         be run), {@code false} if the pair does not match or the check
-     *         failed
+     *         failed non-fatally
      */
     private static boolean validateCertKeyPair(CertificateEntry entry) {
         MemorySegment ctx = MemorySegment.NULL;
@@ -879,11 +920,16 @@ public class QuicCertConfig {
             return openssl_h.SSL_CTX_check_private_key(ctx) == 1;
         } catch (Throwable t) {
             ExceptionUtils.handleThrowable(t);
-            // A failure of the check itself (for example a broken generated
-            // binding) must not silently accept an unvalidated entry. Reject
-            // it fail-closed and log the cause, matching the class's
-            // fail-closed posture; a genuinely mismatched pair would otherwise
-            // only be caught per connection at SNI time.
+            if (t instanceof Error && !(t instanceof StackOverflowError)) {
+                // Propagate fatal binding Errors (AssertionError/LinkageError)
+                // to the builder's fatal-binding path instead of reporting a
+                // pair mismatch and losing the original Error.
+                throw (Error) t;
+            }
+            // A non-fatal failure of the check itself must not silently accept
+            // an unvalidated entry. Reject it fail-closed and log the cause,
+            // matching the class's fail-closed posture; a genuinely mismatched
+            // pair would otherwise only be caught per connection at SNI time.
             log.warn(sm.getString("quicCertConfig.certKeyPairCheckFailed"), t);
             return false;
         } finally {
@@ -895,30 +941,5 @@ public class QuicCertConfig {
             // surface later as an unrelated bind/reload diagnostic.
             openssl_h.ERR_clear_error();
         }
-    }
-
-
-    /**
-     * Returns whether the configured TLS named-groups list is the inherited
-     * {@code jdk.tls.namedGroups} JVM default rather than a host
-     * configuration. The OpenSSL QUIC transport does not apply the group
-     * list, so the per-host warning must not fire for the JVM-wide default.
-     *
-     * @param groups            The configured groups string, may be
-     *                          {@code null}
-     * @param jvmDefaultGroups  The JVM default, may be {@code null}
-     *
-     * @return {@code true} if the configured value equals the trimmed JVM
-     *         default
-     */
-    static boolean isInheritedJvmDefaultGroups(String groups,
-            String jvmDefaultGroups) {
-        if (groups == null || jvmDefaultGroups == null) {
-            return false;
-        }
-        String trimmed = groups.trim();
-        String dflt = jvmDefaultGroups.trim();
-        return !trimmed.isEmpty() && !dflt.isEmpty() &&
-                trimmed.equalsIgnoreCase(dflt);
     }
 }

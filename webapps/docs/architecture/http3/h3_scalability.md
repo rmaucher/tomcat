@@ -1425,3 +1425,34 @@ server-bound shape (poller about 99 %, JVM about 460-470 %). Raw shards are
 `out.ossl-*`; run logs are `/tmp/opencode/h3-regression.log`,
 `h3-ossl-recheck2.log` and `h3-ossl-ab3.log`. The benchmark base's original jars
 and connector configuration were restored afterwards.
+
+## 31. Post-Info/hardening all-endpoint regression check (2026-12-17)
+
+A quick regression check covered the final HTTP/3 Info/hardening fixes on the
+current tree (`ec76e3a095`). Current `tomcat-coyote.jar` and
+`tomcat-coyote-ffm.jar` were built from the working tree and swapped into the
+`/home/opencode/tomcat-http3` benchmark base; the server was restarted between
+endpoints and the connector was switched between `Http3OpenSSLProtocol`,
+`Http3QuicheProtocol` and `Http3Ngtcp2Protocol`. The documented `8x25` load
+case (`connections=8`, `streams=25`, `procs=8`, 3 s warm-up, 12 s window) was
+run after a `1x32` JVM-warming run, with two measured runs per endpoint. Host
+load average ranged from about 2.7 to 7.2 during the runs (quieter than the
+8-36 window in Section 30), and all runs had zero errors.
+
+| endpoint | runs (rps) | mean rps | us/req | poller % | Section 30 mean rps | Section 30 us/req |
+|---|---:|---:|---:|---:|---:|---:|
+| OpenSSL | 118,451.9 / 119,793.2 | 119,122.6 | 8.4 / 8.3 | 99.16 / 99.16 | 118,162.7 | 8.4 |
+| quiche | 91,737.3 / 92,543.3 | 92,140.3 | 10.8 / 10.7 | 99.17 / 99.25 | 91,494.5 | 10.8-10.9 |
+| ngtcp2 | 89,474.4 / 90,147.8 | 89,811.1 | 11.1 / 11.0 | 98.92 / 98.92 | 83,650.3 | 11.8 |
+
+All three endpoints measured at or above the Section 30 report (OpenSSL and
+quiche about 0.7-0.8 % higher mean rps and 0.05-0.1 us/req lower; ngtcp2 about
+7 % higher mean rps and 0.7-0.8 us/req lower, consistent with the quieter host
+window). No measurable regression attributable to the unpushed Info/hardening
+changes was found, so no source bisection or cause investigation was required.
+The unpushed changes add small branches to existing per-request paths (response
+field-section encodability checks, SNI resolved-flag ordering, connection
+liveness checks in wrappers and conclude-stream hops) and the QPACK UNDERFLOW
+pre-check optimization, with no new allocation or native hop on the normal
+success path. Raw shards are `/home/opencode/h3bench/out.v12-*`. The benchmark
+base's original jars and connector configuration were restored afterwards.

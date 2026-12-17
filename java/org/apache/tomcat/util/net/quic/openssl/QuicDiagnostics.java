@@ -19,6 +19,7 @@ package org.apache.tomcat.util.net.quic.openssl;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 
+import org.apache.tomcat.util.ExceptionUtils;
 import org.apache.tomcat.util.openssl.openssl_h;
 
 /**
@@ -50,13 +51,29 @@ final class QuicDiagnostics {
     }
 
     /**
+     * Swallows ordinary diagnostic failures while preserving fatal failures:
+     * {@link VirtualMachineError}s and generated-binding {@link Error}s must
+     * propagate so the caller's fail-closed handling is not bypassed.
+     *
+     * @param t The caught diagnostic failure
+     */
+    private static void swallowDiagnosticFailure(Throwable t) {
+        ExceptionUtils.handleThrowable(t);
+        if (t instanceof Error e) {
+            throw e;
+        }
+    }
+
+
+    /**
      * Returns the OpenSSL error queue contents as a single string, then clears
-     * the queue. Never throws: it is used on failure paths where a throw from
-     * the diagnostics themselves would mask the real error.
+     * the queue. Ordinary diagnostic failures are swallowed (it is used on
+     * failure paths where a throw from diagnostics would mask the real error);
+     * fatal {@code VirtualMachineError}s and generated-binding {@code Error}s
+     * propagate.
      *
      * @return The rendered error queue, or {@code "<empty>"} when the queue is
-     *         empty or could not be read (the read failure is swallowed per
-     *         the never-throws contract above)
+     *         empty or could not be read
      */
     static String dumpErrorQueue() {
         StringBuilder sb = new StringBuilder();
@@ -75,6 +92,7 @@ final class QuicDiagnostics {
                     // errors.
                     code = QuicBindings.ERR_get_error();
                 } catch (Throwable t) {
+                    swallowDiagnosticFailure(t);
                     break;
                 }
                 if (code == 0) {
@@ -84,16 +102,19 @@ final class QuicDiagnostics {
                     QuicBindings.ERR_error_string_n(code, buf, 256L);
                     sb.append(buf.getString(0)).append(' ');
                 } catch (Throwable t) {
+                    swallowDiagnosticFailure(t);
                     sb.append("0x").append(Long.toHexString(code)).append(' ');
                 }
             }
         } catch (Throwable t) {
-            // Ignore - diagnostics only
+            // Ordinary diagnostic failures are ignored; fatal errors propagate
+            swallowDiagnosticFailure(t);
         }
         try {
             openssl_h.ERR_clear_error();
         } catch (Throwable t) {
-            // Ignore
+            // Ordinary diagnostic failures are ignored; fatal errors propagate
+            swallowDiagnosticFailure(t);
         }
         String out = sb.toString().trim();
         return out.isEmpty() ? "<empty>" : out;
@@ -101,17 +122,21 @@ final class QuicDiagnostics {
 
 
     /**
-     * Empties the OpenSSL error queue without formatting it. Used on
-     * rate-limited failure paths where {@link #dumpErrorQueue()} is not called,
-     * so repeated failures cannot overwrite older root causes in the
-     * fixed-size per-thread ERR ring before the next diagnostic dump.
-     * Never throws.
+     * Empties the calling thread's OpenSSL error queue without formatting it.
+     * Used on rate-limited failure paths where {@link #dumpErrorQueue()} is not
+     * called, so handled entries from repeated failures do not accumulate in
+     * the fixed-size ERR ring or remain to be misattributed to a later
+     * operation. Any older queued entries are also discarded, so callers that
+     * need a code must capture or dump it before calling this method.
+     * Ordinary diagnostic failures are swallowed; fatal {@code VirtualMachineError}s
+     * and generated-binding {@code Error}s propagate.
      */
     static void clearErrorQueue() {
         try {
             openssl_h.ERR_clear_error();
         } catch (Throwable t) {
-            // Ignore - diagnostics only
+            // Ordinary diagnostic failures are ignored; fatal errors propagate
+            swallowDiagnosticFailure(t);
         }
     }
 }

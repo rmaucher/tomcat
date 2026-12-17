@@ -278,10 +278,37 @@ public class TestQpackCoding {
             long value = Qpack.decodeIrp(buffer, 8, first);
             Assert.fail("Expected QpackValueTooLargeException, got " + value);
         } catch (QpackValueTooLargeException e) {
-            // Expected
+            Assert.assertFalse("Overflow message must have placeholders "
+                    + "expanded: " + e.getMessage(),
+                    e.getMessage().contains("{0}") ||
+                            e.getMessage().contains("{1}"));
+            Assert.assertTrue("Overflow message must describe the partial "
+                    + "value and limit: " + e.getMessage(),
+                    e.getMessage().contains("would exceed limit ["));
         }
         Assert.assertEquals("Position restored to just after the first byte",
                 1, buffer.position());
+    }
+
+
+    @Test
+    public void testStringLiteralLengthAboveIntRangeMessageFormatted()
+            throws Exception {
+        ByteBuffer buffer = ByteBuffer.allocate(16);
+        Qpack.encodeIrp(buffer, 0, 7, 1L << 31);
+        buffer.flip();
+        try {
+            Qpack.decodeString(buffer);
+            Assert.fail("Expected QpackValueTooLargeException");
+        } catch (QpackValueTooLargeException e) {
+            Assert.assertFalse("Overflow message must have placeholders "
+                    + "expanded: " + e.getMessage(),
+                    e.getMessage().contains("{0}") ||
+                            e.getMessage().contains("{1}"));
+            Assert.assertTrue("Overflow message must describe the value and "
+                    + "limit: " + e.getMessage(),
+                    e.getMessage().contains("exceeds limit ["));
+        }
     }
 
 

@@ -27,9 +27,12 @@ import java.net.InetAddress;
 final class QuicPlatformUnavailable extends QuicPlatformSupport {
 
     /**
-     * A label for the unavailable platform: an OS name, the rejected
-     * selector request, a {@code PlatformId} name, or an empty string when
-     * the platform class could not be loaded (diagnostics only).
+     * A diagnostic label for the unavailable platform: an OS/platform name, a
+     * selector request or status literal ({@code "disabled"},
+     * {@code "linux"}, {@code "unknown"}), a {@code PlatformId} name, or an
+     * empty string when the {@code platformClass} override could not be
+     * loaded, instantiated, or validated as a {@code QuicPlatformSupport}
+     * subclass (diagnostics only).
      */
     private final String platformLabel;
     private final String arch;

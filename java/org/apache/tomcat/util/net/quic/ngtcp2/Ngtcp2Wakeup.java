@@ -142,6 +142,15 @@ final class Ngtcp2Wakeup {
      * @param socketFd The endpoint's UDP socket file descriptor
      *
      * @throws IOException If the eventfd cannot be created
+     *
+     * @throws RuntimeException If an unchecked failure occurs while creating
+     *         the eventfd or allocating the native scratch memory; partially
+     *         created resources are released before the exception propagates
+     *         unwrapped
+     * @throws Error If a binding failure ({@code AssertionError},
+     *         {@code LinkageError}) or allocation failure occurs; partially
+     *         created resources are released before the error propagates
+     *         unwrapped
      */
     Ngtcp2Wakeup(int socketFd) throws IOException {
         this.arena = Arena.ofShared();
@@ -228,14 +237,24 @@ final class Ngtcp2Wakeup {
                 return;
             }
             try {
-                Ngtcp2Bindings.write(wakeFd, counter, Long.BYTES);
+                long written = Ngtcp2Bindings.write(wakeFd, counter,
+                        Long.BYTES);
+                if (written < 0) {
+                    int err = Ngtcp2Bindings.errno();
+                    if (log.isDebugEnabled()) {
+                        log.debug(sm.getString(
+                                "ngtcp2Endpoint.wakeupKickFailed") +
+                                " (write errno=" + err + ")");
+                    }
+                }
             } catch (Throwable t) {
                 // Defensive: the fd should be open while the monitor is held.
                 // The kick is deliberately not retried: an eventfd write never
                 // blocks or returns EINTR, and any other failure means the
                 // wake primitive is unusable. A lost kick only delays queued
                 // work to the next bounded poll wait, so retrying would add
-                // complexity for no correctness gain.
+                // complexity for no correctness gain. A negative syscall result
+                // (errno set) is inspected above and diagnosed at debug.
                 ExceptionUtils.handleThrowable(t);
                 if (log.isDebugEnabled()) {
                     log.debug(sm.getString("ngtcp2Endpoint.wakeupKickFailed"), t);
@@ -451,11 +470,15 @@ final class Ngtcp2Wakeup {
 
     /*
      * Ready for a read pass. POLLERR/POLLHUP are treated as readable on
-     * purpose: for both fds the subsequent read (recvmsg on the socket,
-     * read on the eventfd) surfaces the error condition to the loop's
-     * existing error handling, which is the standard way to learn of them
-     * - suppressing the wake here would hide the failure behind the
-     * timeout instead.
+     * purpose to match the quiche twin and the OpenSSL delegate's documented
+     * intentional divergence, where the poll loop consumes the event and
+     * continues. consumeWake() ignores the eventfd read return value, and the
+     * socket receive pass returns without data on a negative recvmsg result,
+     * so neither read surfaces the error to the poll loop; persistent error
+     * events behave like ready events and rely on the endpoint's bounded wait
+     * and other handling rather than the events &lt; 0 backoff path. POLLNVAL
+     * is still surfaced as a wait failure by await() when no descriptor is
+     * ready.
      */
     private boolean ready(int slot) {
         short revents = pollfds.get(ValueLayout.JAVA_SHORT,

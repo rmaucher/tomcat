@@ -102,7 +102,9 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      * {@link #drainPendingStreamDrains(QuicConnectionWrapper, boolean)} and
      * can stall on streams of other connections, recursing one level per
      * distinct stalled connection. Beyond this bound the failure is deferred
-     * to the next poll-loop iteration. See
+     * to the next poll-loop iteration when the mailbox is open and the
+     * submission succeeds; on a closed mailbox it is dropped and logged,
+     * leaving the connection to stop cleanup. See
      * {@link #invokeStalledDrainHandler(QuicStreamWrapper)}.
      */
     private static final int MAX_STALL_DRAIN_CASCADE = 8;
@@ -202,6 +204,10 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      *                         serialize the lifecycle drains with its other
      *                         post-poll-thread native sections; required, must
      *                         not be {@code null}
+     *
+     * @throws NullPointerException if {@code confinementCheck},
+     *         {@code stalledDrainHandler}, {@code connectionFreedHandler} or
+     *         {@code nativeAccessLock} is {@code null}
      */
     QuicNativeMailbox(Consumer<String> confinementCheck,
             Consumer<QuicStreamWrapper> stalledDrainHandler,
@@ -235,13 +241,21 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      */
     @Override
     public void close() {
+        Throwable primary = null;
         try {
             super.close();
+        } catch (Throwable t) {
+            primary = t;
+            throw t;
         } finally {
             // The deferred queues must not stay stranded if super.close()
-            // rethrows a fatal discard failure, so drain them regardless. A
-            // secondary drain failure is logged rather than masking the
-            // primary close() failure.
+            // rethrows a fatal discard failure, so drain them regardless. If
+            // super.close() succeeded, a drain failure is propagated (fatal
+            // binding Errors fail closed; runtime/assertion failures abort the
+            // stop thread instead of being swallowed). If super.close() failed,
+            // the drain failure is recorded as suppressed on the primary close
+            // failure so it does not mask it.
+            Throwable drainFailure = null;
             try {
                 // Serialize the drain with the endpoint's other native sections
                 // that may run after the poll loop has stopped (a late handler
@@ -257,10 +271,27 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
                 synchronized (nativeAccessLock) {
                     drainDeferredQueues();
                 }
-            } catch (Throwable drainFailure) {
-                ExceptionUtils.handleThrowable(drainFailure);
-                log.warn(sm.getString("quicEndpoint.deferredQueueDrainError"),
-                        drainFailure);
+            } catch (Throwable t) {
+                drainFailure = t;
+            }
+            if (drainFailure != null) {
+                if (primary != null) {
+                    primary.addSuppressed(drainFailure);
+                } else {
+                    ExceptionUtils.handleThrowable(drainFailure);
+                    Throwable fatal = QuicOpenSSLEndpoint.findFatalBindingFailure(
+                            drainFailure);
+                    if (fatal != null) {
+                        throw (Error) fatal;
+                    }
+                    if (drainFailure instanceof RuntimeException re) {
+                        throw re;
+                    }
+                    if (drainFailure instanceof Error er) {
+                        throw er;
+                    }
+                    throw new RuntimeException(drainFailure);
+                }
             }
         }
     }
@@ -288,16 +319,67 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
 
 
     private void drainDeferredQueues() {
-        drainPendingStreamDrains(null, true);
-        drainCleanerStreamFrees();
-        drainCleanerConnectionFrees();
+        Throwable failure = null;
+        try {
+            drainPendingStreamDrains(null, true);
+        } catch (Throwable t) {
+            failure = t;
+        }
+        try {
+            drainCleanerStreamFrees();
+        } catch (Throwable t) {
+            failure = mergeDrainFailures(failure, t);
+        }
+        try {
+            drainCleanerConnectionFrees();
+        } catch (Throwable t) {
+            failure = mergeDrainFailures(failure, t);
+        }
+        if (failure != null) {
+            if (failure instanceof Error e) {
+                throw e;
+            }
+            if (failure instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new RuntimeException(failure);
+        }
+    }
+
+
+    private static Throwable mergeDrainFailures(Throwable first,
+            Throwable next) {
+        if (first == null) {
+            return next;
+        }
+        Throwable selected = first;
+        Throwable suppressed = next;
+        if (!(first instanceof Error)) {
+            if (next instanceof VirtualMachineError &&
+                    !(next instanceof StackOverflowError)) {
+                selected = next;
+                suppressed = first;
+            } else if (next instanceof Error) {
+                selected = next;
+                suppressed = first;
+            }
+        } else if (first instanceof StackOverflowError &&
+                next instanceof VirtualMachineError) {
+            selected = next;
+            suppressed = first;
+        }
+        selected.addSuppressed(suppressed);
+        return selected;
     }
 
 
     /**
      * Reports a possible fatal binding failure to the endpoint before a drain
      * rethrows it. The endpoint handler marks the generation failed and must
-     * not throw; any accidental handler failure is contained here.
+     * not throw; non-VM accidental handler failures are swallowed and logged
+     * here, while {@code VirtualMachineError}s (except
+     * {@code StackOverflowError}) propagate via
+     * {@code ExceptionUtils.handleThrowable()}.
      *
      * @param t The caught failure
      *
@@ -350,10 +432,13 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      * drained. OpenSSL's stream write buffer can still hold bytes accepted
      * from the application after the handler has finished; freeing the stream
      * SSL at close time discards those bytes. The poll thread checks the
-     * native {@code SSL_get_stream_write_buf_used()} counter and only frees
-     * the stream once the peer has acknowledged everything it accepted (or
-     * the connection is going away, when delivery can no longer be
-     * guaranteed anyway).
+     * native {@code SSL_get_stream_write_buf_used()} counter and frees the
+     * stream once the peer has acknowledged everything it accepted, when the
+     * connection is going away (when delivery can no longer be guaranteed
+     * anyway), or at the bounded drain deadline when unacknowledged bytes
+     * remain: the deadline path deliberately discards those bytes, frees the
+     * stream SSL and invokes the stalled-drain handler to fail the owning
+     * connection.
      *
      * <p>
      * If the mailbox is already closed (the endpoint stopped and the poll
@@ -430,15 +515,19 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
 
     /**
      * Re-checks the streams queued by {@link #queueStreamDrain()} and frees
-     * the stream SSL directly once its native write buffer has drained. The
-     * direct free has no second deferral hop: callers must invoke this after
-     * the engine has flushed any pending stream output - the poll loop's
-     * {@code SSL_handle_events()} tick at the normal poll-loop point, or a
-     * batch {@code SSL_handle_events()} tick on a stopped poll loop - because
-     * freeing the SSL before the engine sends the queued stream output
-     * discards it. Must run on the poll thread, or on a single
-     * permitted thread once the poll loop has stopped (see the class-level
-     * threading rule).
+     * the stream SSL directly once its native write buffer has drained, when
+     * the connection is being torn down, or at the bounded drain deadline
+     * (discarding remaining unacknowledged bytes and invoking the stalled-drain
+     * handler to fail the owning connection). The direct free has no second
+     * deferral hop: for the normal drain and connection-teardown paths callers
+     * must invoke this after the engine has flushed any pending stream output -
+     * the poll loop's {@code SSL_handle_events()} tick at the normal poll-loop
+     * point, or a batch {@code SSL_handle_events()} tick on a stopped poll
+     * loop - because freeing the SSL before the engine sends the queued stream
+     * output discards it. That flush ordering does not apply to the
+     * deadline-expiry discard or forced frees. Must run on the poll thread, or
+     * on a single permitted thread once the poll loop has stopped (see the
+     * class-level threading rule).
      *
      * @param forceFreeConn If non-{@code null}, streams belonging to this
      *                      connection are freed regardless of their write
@@ -485,9 +574,9 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
                 drainDeadline = Math.addExact(System.nanoTime(),
                         TimeUnit.MILLISECONDS.toNanos(STREAM_DRAIN_TIMEOUT_MS));
             } catch (ArithmeticException e) {
-                // See queueStreamDrain(): an already-expired deadline keeps the
-                // bounded-wait guarantee unconditional instead of saturating
-                // for ~292 years.
+                // Overflow on the bounded drain deadline: an already-expired
+                // deadline keeps the bounded-wait guarantee unconditional
+                // instead of saturating for ~292 years.
                 drainDeadline = System.nanoTime();
             }
             stream.setStreamDrainDeadlineIfUnsetNanos(drainDeadline);
@@ -572,16 +661,17 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
                         conn.markStreamFreeFailed();
                     }
                 }
-                Throwable fatal = reportFatalFailure(t);
                 // Do not lose the streams parked earlier in this pass if a
                 // fatal error aborts it (including the VirtualMachineError that
-                // ExceptionUtils.handleThrowable() rethrows): re-add them to
-                // the shared queue before the throwable is propagated so a
+                // reportFatalFailure()/ExceptionUtils.handleThrowable()
+                // rethrows): re-add them to the shared queue before notifying
+                // the fatal handler and propagating the throwable so a
                 // subsequent drain can still free them.
                 if (!waiting.isEmpty()) {
                     pendingStreamDrains.addAll(waiting);
                     waiting.clear();
                 }
+                Throwable fatal = reportFatalFailure(t);
                 ExceptionUtils.handleThrowable(t);
                 log.warn(sm.getString("quicEndpoint.streamFreeDrainError",
                         Long.toHexString(stream.getStreamId())), t);
@@ -618,7 +708,9 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      * {@link StackOverflowError}, which escapes the poll loop's Exception-only
      * catch and fails the whole endpoint. Past {@link #MAX_STALL_DRAIN_CASCADE}
      * the failure is handed to the next poll-loop iteration instead of
-     * recursing on the current thread.
+     * recursing on the current thread when the mailbox is open and the
+     * submission succeeds; when the mailbox is closed the handler is dropped
+     * and logged, and stop cleanup owns the connection.
      *
      * @param stream the stalled stream whose SSL was just freed
      */
@@ -639,7 +731,7 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
             // cannot defer, and invoking the handler here would reintroduce
             // the unbounded cascade on the stop thread. The endpoint's stop
             // cleanup owns the connection and will free its SSL.
-            log.warn(sm.getString("quicEndpoint.streamDrainCascadeDeferred",
+            log.warn(sm.getString("quicEndpoint.streamDrainCascadeClosed",
                     Long.toHexString(stream.getStreamId())));
         }
     }

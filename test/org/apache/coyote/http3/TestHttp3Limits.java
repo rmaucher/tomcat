@@ -442,6 +442,18 @@ public class TestHttp3Limits extends Http3TestBase {
         Assert.assertEquals(12L, parseGoawayIdentifier(
                 manager.getStreamLimitFrame(outOfOrder,
                         outOfOrder.getLastProcessedStreamId())));
+
+        // An out-of-range recorded stream ID must not overflow the +4 step
+        // into a negative value that bypasses the GOAWAY identifier clamp.
+        long maxClientBidirectionalStreamId = (1L << 62) - 4;
+        Http3ConnectionManager.ConnectionState overflow =
+                new Http3ConnectionManager.ConnectionState(null);
+        overflow.setLastProcessedStreamId(Long.MAX_VALUE);
+        Assert.assertEquals(maxClientBidirectionalStreamId,
+                parseGoawayIdentifier(manager.getStreamLimitFrame(overflow,
+                        overflow.getLastProcessedStreamId())));
+        Assert.assertEquals(maxClientBidirectionalStreamId,
+                overflow.getLastSentGoawayId());
     }
 
 
@@ -587,6 +599,9 @@ public class TestHttp3Limits extends Http3TestBase {
         Assert.assertEquals("A configured size above the frame limit must be "
                 + "clamped to the effective limit", effective,
                 manager.getMaxFieldSectionSize());
+        Assert.assertEquals("The decoder instance/fallback limit must use "
+                + "the same frame-limit clamp", (int) effective,
+                protocol.getMaxFieldSectionSizeInt());
 
         ByteBuffer init = manager.getServerUniStreamInitData(
                 Http3ConnectionManager.SERVER_STREAM_INDEX_CONTROL);
@@ -683,6 +698,48 @@ public class TestHttp3Limits extends Http3TestBase {
         } catch (Http3Exception e) {
             Assert.assertEquals(Http3Error.H3_EXCESSIVE_LOAD, e.getError());
         }
+    }
+
+
+    @Test
+    public void testIncompleteQpackInstructionRetainedByteBudget()
+            throws Exception {
+        Http3ConnectionManager manager =
+                new Http3ConnectionManager(newHttp3Protocol());
+        QuicConnection connection = newConnection(manager);
+        manager.connectionOpen(connection);
+
+        // An Insert With Literal Name instruction whose complete name bytes
+        // are retained but whose value is missing. Re-presenting it on every
+        // read must charge the retained bytes against the connection budget
+        // so re-parsing the retained prefix cannot continue indefinitely.
+        int nameLen = 15000;
+        ByteBuffer instruction = ByteBuffer.allocate(32768);
+        Qpack.encodeIrp(instruction, 0x40, 5, nameLen);
+        byte[] name = new byte[nameLen];
+        Arrays.fill(name, (byte) 'a');
+        instruction.put(name);
+        instruction.put((byte) 1); // value length 1, payload missing
+        instruction.flip();
+
+        ByteBuffer first = ByteBuffer.allocate(32768);
+        Qpack.encodeQuicInteger(first, Constants.H3_STREAM_TYPE_QPACK_ENCODER);
+        first.put(instruction.duplicate());
+        first.flip();
+        manager.processClientUniStreamData(connection, 2, first);
+
+        boolean failed = false;
+        try {
+            for (int i = 0; i < 9000; i++) {
+                manager.processClientUniStreamData(connection, 2,
+                        instruction.duplicate());
+            }
+        } catch (Http3Exception e) {
+            Assert.assertEquals(Http3Error.H3_EXCESSIVE_LOAD, e.getError());
+            failed = true;
+        }
+        Assert.assertTrue("Repeated re-parsing of an incomplete QPACK "
+                + "instruction must exceed the retained-byte budget", failed);
     }
 
 
@@ -912,13 +969,13 @@ public class TestHttp3Limits extends Http3TestBase {
         protocol.setQpackBlockedStreamTimeoutMs(maxSafeTimeoutMs);
 
         // The ngtcp2 transport converts the idle timeout from milliseconds
-        // to microseconds by multiplying by 1,000,000. A larger value would
+        // to nanoseconds by multiplying by 1,000,000. A larger value would
         // overflow that conversion.
         long maxSafeIdleTimeoutMs =
                 AbstractHttp3Protocol.MAX_IDLE_TIMEOUT_MS;
         try {
             protocol.setIdleTimeoutMs(maxSafeIdleTimeoutMs + 1);
-            Assert.fail("An idleTimeoutMs value whose microsecond conversion "
+            Assert.fail("An idleTimeoutMs value whose nanosecond conversion "
                     + "overflows must be rejected");
         } catch (IllegalArgumentException expected) {
             // Expected

@@ -20,7 +20,6 @@ import java.io.IOException;
 import java.lang.foreign.MemorySegment;
 import java.security.cert.X509Certificate;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongConsumer;
 import java.util.function.Supplier;
@@ -55,6 +54,7 @@ final class Ngtcp2CertificateManager {
     private static final StringManagerHolder SM = new StringManagerHolder();
 
     private final QuicCertificateManager delegate;
+    private volatile Function<Throwable, Throwable> fatalFailureHandler;
 
     Ngtcp2CertificateManager(Supplier<String> nameSupplier,
             Supplier<QuicProtocol> protocolSupplier,
@@ -67,15 +67,48 @@ final class Ngtcp2CertificateManager {
     }
 
     /**
-     * Sets the callback used to report a fatal native-binding failure from an
-     * FFM upcall (SNI, ALPN, PSK or verify callback), forwarding to the shared
-     * OpenSSL certificate manager so the ngtcp2 generation can be failed
-     * closed exactly like the OpenSSL one.
+     * Sets the reporter used for a fatal native-binding failure from the
+     * shared certificate manager's upcall callbacks (SNI, ALPN, PSK or verify)
+     * and native context-release cleanup, and from build-time certificate
+     * snapshot construction. The reporter classifies the throwable and returns
+     * the fatal binding cause (or {@code null} when it is not a binding
+     * failure), allowing build() to fail the generation closed exactly like
+     * the OpenSSL endpoint.
      *
-     * @param handler The fatal-binding handler, or {@code null}
+     * @param handler The fatal-binding reporter, or {@code null}
      */
-    void setFatalFailureHandler(Consumer<Throwable> handler) {
-        delegate.setFatalFailureHandler(handler);
+    void setFatalFailureHandler(Function<Throwable, Throwable> handler) {
+        fatalFailureHandler = handler;
+        if (handler == null) {
+            delegate.setFatalFailureHandler(null);
+        } else {
+            delegate.setFatalFailureHandler(t -> reportFatalFailure(t));
+        }
+    }
+
+
+    /*
+     * Reports a possible fatal binding failure to the endpoint reporter, if
+     * configured, and returns the fatal cause. Never lets a reporter failure
+     * escape; the delegate's native callbacks and build() handle any non-null
+     * return themselves.
+     */
+    private Throwable reportFatalFailure(Throwable t) {
+        Function<Throwable, Throwable> handler = fatalFailureHandler;
+        if (handler == null) {
+            return null;
+        }
+        try {
+            return handler.apply(t);
+        } catch (Throwable handlerFailure) {
+            ExceptionUtils.handleThrowable(handlerFailure);
+            try {
+                log.warn("Error in QUIC fatal-failure handler", handlerFailure);
+            } catch (Throwable ignored) {
+                // Best effort only.
+            }
+            return null;
+        }
     }
 
 
@@ -184,10 +217,36 @@ final class Ngtcp2CertificateManager {
             // reason instead of the generic "no loadable certificate" message
             // the non-throwing variant reduces every failure to.
             return QuicCertConfig.buildCertConfigOrThrow(defaultHostConfig, hostConfigs);
+        } catch (IllegalStateException e) {
+            // QuicCertConfig.buildCertConfigOrThrow() already logged the
+            // concrete configuration failure; do not emit a second ERROR record
+            // for the same failure. Still run the fatal-binding classifier in
+            // case a binding cause was wrapped, then report a reason-specific
+            // exception message.
+            Throwable fatal = reportFatalFailure(e);
+            if (fatal != null) {
+                throw (Error) fatal;
+            }
+            String detail = e.getMessage() != null ?
+                    e.getMessage() : String.valueOf(e);
+            if (reason == null) {
+                throw new IOException(SM.get("ngtcp2Endpoint.certificateLoadFailed",
+                        defaultHostConfig.getHostName(), detail), e);
+            }
+            throw new IOException(SM.get(
+                    "ngtcp2Endpoint.certificateReloadFailedMessage",
+                    reason, detail), e);
         } catch (Throwable t) {
-            // Never swallow the cause: a failed load/reload otherwise silently
-            // keeps serving the old certificate with no diagnostic at all.
-            org.apache.tomcat.util.ExceptionUtils.handleThrowable(t);
+            // Unexpected non-builder failure: log it once here with the cause.
+            ExceptionUtils.handleThrowable(t);
+            // Let the endpoint classify and record a fatal native-binding
+            // failure before wrapping the failure as a configuration error.
+            // A broken generated binding must fail the generation closed, not
+            // be reported as a recoverable certificate configuration problem.
+            Throwable fatal = reportFatalFailure(t);
+            if (fatal != null) {
+                throw (Error) fatal;
+            }
             if (reason == null) {
                 log.error(SM.get("ngtcp2Endpoint.certificateLoadFailed",
                         defaultHostConfig.getHostName(), String.valueOf(t)), t);
@@ -197,8 +256,13 @@ final class Ngtcp2CertificateManager {
             }
             String detail = t.getMessage() != null ?
                     t.getMessage() : String.valueOf(t);
-            throw new IOException(SM.get("ngtcp2Endpoint.certificateLoadFailed",
-                    defaultHostConfig.getHostName(), detail), t);
+            if (reason == null) {
+                throw new IOException(SM.get("ngtcp2Endpoint.certificateLoadFailed",
+                        defaultHostConfig.getHostName(), detail), t);
+            }
+            throw new IOException(SM.get(
+                    "ngtcp2Endpoint.certificateReloadFailedMessage",
+                    reason, detail), t);
         }
     }
 

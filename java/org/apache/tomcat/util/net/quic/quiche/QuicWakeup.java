@@ -49,11 +49,12 @@ import org.apache.tomcat.util.res.StringManager;
  * {@link QuicheBindings} so a machine running only the quiche endpoint never
  * needs libssl.
  * <p>
- * {@link #kick()} may be called from any thread. {@link #await(long)},
- * {@link #consumeWake()} and {@link #close()} are called only from the poll
- * thread (close also from the endpoint's unbind/re-bind and bind-failure
- * cleanup paths, each after the poll loop has stopped or was never started
- * for the generation).
+ * {@link #kick()} may be called from any thread. {@link #await(long)} and
+ * {@link #consumeWake()} are called only from the poll thread. {@link #close()}
+ * is not called from the poll thread or {@code stopInternal()}; it runs only
+ * from unbind/re-bind (via {@code releaseBindResources()}) and bind-failure
+ * cleanup, after the poll loop has stopped or was never started for the
+ * generation.
  */
 final class QuicWakeup {
 
@@ -141,6 +142,15 @@ final class QuicWakeup {
      * @param socketFd The endpoint's UDP socket file descriptor
      *
      * @throws IOException If the eventfd cannot be created
+     *
+     * @throws RuntimeException If an unchecked failure occurs while creating
+     *         the eventfd or allocating the native scratch memory; partially
+     *         created resources are released before the exception propagates
+     *         unwrapped
+     * @throws Error If a binding failure ({@code AssertionError},
+     *         {@code LinkageError}) or allocation failure occurs; partially
+     *         created resources are released before the error propagates
+     *         unwrapped
      */
     QuicWakeup(int socketFd) throws IOException {
         this.arena = Arena.ofShared();
@@ -156,11 +166,10 @@ final class QuicWakeup {
             throw e;
         }
         if (fd < 0) {
-            arena.close();
-            // Distinguish fd exhaustion (EMFILE/ENFILE) from other causes by
-            // surfacing the errno in the operator-facing diagnostic (the
-            // ngtcp2 twin does not include errno here).
+            // Capture errno before arena.close(), whose native close path can
+            // overwrite errno (mirrors the ngtcp2/OpenSSL twins).
             int errno = QuicheBindings.errno();
+            arena.close();
             throw new IOException(sm.getString(
                     "quicheEndpoint.wakeupCreateErrnoError",
                     Integer.valueOf(errno)));
@@ -465,11 +474,15 @@ final class QuicWakeup {
 
     /*
      * Ready for a read pass. POLLERR/POLLHUP are treated as readable on
-     * purpose: for both fds the subsequent read (recvmsg on the socket,
-     * read on the eventfd) surfaces the error condition to the loop's
-     * existing error handling, which is the standard way to learn of them
-     * - suppressing the wake here would hide the failure behind the
-     * timeout instead.
+     * purpose to match the ngtcp2 twin and the OpenSSL delegate's documented
+     * intentional divergence, where the poll loop consumes the event and
+     * continues. consumeWake() ignores the eventfd read return value, and the
+     * socket receive passes treat negative recv results without data, so
+     * neither read surfaces the error to the poll loop; persistent error
+     * events behave like ready events and rely on the endpoint's bounded wait
+     * and other handling rather than the events &lt; 0 backoff path. POLLNVAL
+     * is still surfaced as a wait failure by await() when no descriptor is
+     * ready.
      */
     private boolean ready(int slot) {
         short revents = pollfds.get(ValueLayout.JAVA_SHORT,

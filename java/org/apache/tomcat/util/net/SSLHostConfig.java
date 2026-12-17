@@ -274,6 +274,12 @@ public class SSLHostConfig implements Serializable {
      */
     private String groups = System.getProperty("jdk.tls.namedGroups");
     /**
+     * Whether {@link #setGroups(String)} was explicitly called rather than
+     * relying on the inherited {@code jdk.tls.namedGroups} default captured at
+     * construction.
+     */
+    private transient boolean groupsExplicitlyConfigured = false;
+    /**
      * The parsed group list.
      */
     private LinkedHashSet<Group> groupList = null;
@@ -1159,6 +1165,19 @@ public class SSLHostConfig implements Serializable {
     public void setGroups(String groups) {
         this.groups = groups;
         this.groupList = null;
+        this.groupsExplicitlyConfigured = true;
+    }
+
+
+    /**
+     * Returns whether the named groups were explicitly configured through
+     * {@link #setGroups(String)} rather than inherited from the
+     * {@code jdk.tls.namedGroups} JVM default captured at construction.
+     *
+     * @return {@code true} if {@code setGroups()} was called
+     */
+    public boolean isGroupsExplicitlyConfigured() {
+        return groupsExplicitlyConfigured;
     }
 
 

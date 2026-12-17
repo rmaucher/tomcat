@@ -117,10 +117,22 @@ public class Http3ConnectionManager implements QuicConnectionManager {
     static final int MAX_PENDING_PRIORITY_UPDATES = 4096;
 
     /**
+     * Interval for rate-limiting the warning about a configured QPACK table
+     * capacity clamped by the connection read-buffer retention window. The
+     * configuration is per endpoint rather than per connection, so a
+     * misconfiguration must not emit one WARN for every accepted connection.
+     */
+    private static final long QPACK_CAPACITY_WARN_INTERVAL_MS = 60_000;
+    private static volatile long lastQpackCapacityClampWarnMs;
+
+    /**
      * Maximum number of QPACK instructions (encoder and decoder streams
      * combined) that may be parsed on one connection, and maximum total
-     * bytes they may consume. The instructions are parsed inline on the QUIC
-     * poll thread; without a bound a peer could keep sending tiny valid
+     * instruction bytes charged on it. Complete instructions are counted and
+     * charged when parsed; retained bytes of an incomplete instruction are
+     * recharged on every re-parse attempt, so the byte budget also bounds
+     * quadratic re-parsing work. The instructions are parsed inline on the
+     * QUIC poll thread; without a bound a peer could keep sending tiny valid
      * instructions and occupy that thread for the connection's lifetime
      * (RFC 9114 Section 10.5). Exceeding either budget fails the connection
      * with H3_EXCESSIVE_LOAD.
@@ -134,11 +146,12 @@ public class Http3ConnectionManager implements QuicConnectionManager {
     static final int MAX_IGNORED_FRAMES = 16_384;
 
     /**
-     * Maximum total declared payload of ignored control-stream frames, and
-     * maximum bytes discarded from unknown unidirectional streams, per
-     * connection. RFC 9114 Section 10.5 warns that undefined protocol
-     * elements can be used to waste processing capacity; these bounds keep
-     * the work per connection finite.
+     * Per-connection byte budget for each of the two independent discard
+     * classes: declared payload of ignored control-stream frames, and bytes
+     * discarded from unknown unidirectional streams. Each is bounded
+     * independently to 64 MiB. RFC 9114 Section 10.5 warns that undefined
+     * protocol elements can be used to waste processing capacity; these bounds
+     * keep the work per connection finite.
      */
     static final long MAX_IGNORED_BYTES = 64L * 1024 * 1024;
 
@@ -210,10 +223,18 @@ public class Http3ConnectionManager implements QuicConnectionManager {
         long maxCapacityFitting = instructionWindow <= 20 ? 0 :
                 (instructionWindow - 20) * 4 / 15 + 32;
         if (configuredQpackMaxTableCapacity > maxCapacityFitting) {
-            log.warn(sm.getString("http3ConnectionManager.qpackCapacityClamped",
-                    Long.valueOf(configuredQpackMaxTableCapacity),
-                    Long.valueOf(instructionWindow),
-                    Long.valueOf(maxCapacityFitting)));
+            // The endpoint configuration is connection-invariant; rate-limit
+            // the warning so connection churn on a misconfiguration cannot
+            // flood the log while retaining the per-connection snapshot clamp.
+            long now = System.currentTimeMillis();
+            if (now - lastQpackCapacityClampWarnMs >=
+                    QPACK_CAPACITY_WARN_INTERVAL_MS) {
+                lastQpackCapacityClampWarnMs = now;
+                log.warn(sm.getString("http3ConnectionManager.qpackCapacityClamped",
+                        Long.valueOf(configuredQpackMaxTableCapacity),
+                        Long.valueOf(instructionWindow),
+                        Long.valueOf(maxCapacityFitting)));
+            }
             this.settingsQpackMaxTableCapacity = maxCapacityFitting;
         } else {
             this.settingsQpackMaxTableCapacity = configuredQpackMaxTableCapacity;
@@ -445,21 +466,20 @@ public class Http3ConnectionManager implements QuicConnectionManager {
     /**
      * {@inheritDoc}
      * <p>
-     * A critical client uni stream truncated at FIN maps to the frame or
-     * QPACK stream error chosen by Tomcat for that case (a classification
-     * choice, not an RFC 9204 mandate: RFC 9204 Section 4.2 requires
-     * {@code H3_CLOSED_CRITICAL_STREAM} for the closure itself), not to
-     * the generic "critical stream closed" error used for a clean FIN at a
-     * frame boundary. A stream that is closed before its stream type header
-     * is received is not an error: RFC 9114 Section 6.2 requires the receiver
-     * to tolerate that case.
+     * A control stream that terminates cleanly in the middle of a frame maps
+     * to {@code H3_FRAME_ERROR} per RFC 9114 Section 7.1 (and skips the
+     * control-stream frame header/payload being reassembled). The closure of
+     * a QPACK encoder or decoder stream is handled by the caller as
+     * {@code H3_CLOSED_CRITICAL_STREAM} required by RFC 9204 Section 4.2, so
+     * this method returns 0 for those streams. A stream that is closed before
+     * its stream type header is received is not an error: RFC 9114 Section 6.2
+     * requires the receiver to tolerate that case.
      * <p>
      * RFC 9114 Section 7.1 only prescribes the truncated-final-frame error for
-     * a stream that terminates cleanly. Streams that terminate abruptly may
-     * be reset at any point in a frame, so an abrupt reset must not be
-     * classified as a frame or QPACK stream error; the caller passes
-     * {@code cleanFin=false} for a reset and the critical-stream closure
-     * error applies instead.
+     * a control stream that terminates cleanly. Streams that terminate abruptly
+     * may be reset at any point in a frame, so an abrupt reset must not be
+     * classified as a frame error; the caller passes {@code cleanFin=false} for
+     * a reset and the critical-stream closure error applies instead.
      */
     @Override
     public long getTruncatedClientUniStreamErrorCode(QuicConnection connection,
@@ -498,12 +518,10 @@ public class Http3ConnectionManager implements QuicConnectionManager {
         if (streamType == Constants.H3_STREAM_TYPE_CONTROL) {
             return Http3Error.H3_FRAME_ERROR.getCode();
         }
-        if (streamType == Constants.H3_STREAM_TYPE_QPACK_ENCODER) {
-            return Http3Error.H3_QPACK_ENCODER_STREAM_ERROR.getCode();
-        }
-        if (streamType == Constants.H3_STREAM_TYPE_QPACK_DECODER) {
-            return Http3Error.H3_QPACK_DECODER_STREAM_ERROR.getCode();
-        }
+        // Closing either QPACK unidirectional stream is a connection error
+        // of type H3_CLOSED_CRITICAL_STREAM (RFC 9204 Section 4.2), even if
+        // the FIN arrived in the middle of an instruction. Returning 0 lets
+        // the caller apply that mandatory critical-stream closure mapping.
         return 0;
     }
 
@@ -775,19 +793,21 @@ public class Http3ConnectionManager implements QuicConnectionManager {
         // negative recorded ID means no request stream was ever accepted:
         // the first client stream ID (0) is then the first that may be
         // unprocessed, and every request on the connection may be retried.
-        long identifier =
-                lastProcessedStreamId < 0 ? 0 : lastProcessedStreamId + 4;
         // The largest client-initiated bidirectional stream ID is 2^62-4
         // (RFC 9000 Section 2.1: the 62-bit stream ID space with the low
         // two bits set to the client-initiated bidirectional pattern).
-        // "lastProcessedStreamId + 4" can therefore reach 2^62, which is
-        // outside the QUIC varint domain and would be silently mis-encoded
-        // by Qpack.encodeQuicInteger(). Clamp to the largest valid stream
-        // ID; RFC 9114 Section 5.2 also states 2^62-4 is the largest
-        // identifier a server may send in GOAWAY.
+        // Clamp before adding four so an out-of-range recorded ID cannot
+        // overflow into a negative value and bypass the upper clamp;
+        // RFC 9114 Section 5.2 also states 2^62-4 is the largest identifier
+        // a server may send in GOAWAY.
         long maxClientBidirectionalStreamId = (1L << 62) - 4;
-        if (identifier > maxClientBidirectionalStreamId) {
+        long identifier;
+        if (lastProcessedStreamId < 0) {
+            identifier = 0;
+        } else if (lastProcessedStreamId > maxClientBidirectionalStreamId - 4) {
             identifier = maxClientBidirectionalStreamId;
+        } else {
+            identifier = lastProcessedStreamId + 4;
         }
         // Successive GOAWAY identifiers MUST NOT increase (RFC 9114
         // Section 5.2). The last processed ID grows as previously refused
@@ -898,11 +918,11 @@ public class Http3ConnectionManager implements QuicConnectionManager {
                 // header, so a rejected frame cannot claim buffer space
                 // with a large declared length before failing.
                 if (log.isDebugEnabled()) {
-                    log.debug(sm.getString("http3Processor.frameUnexpected",
+                    log.debug(sm.getString("http3ConnectionManager.frameUnexpected",
                             Long.valueOf(streamId), Long.valueOf(frameType)));
                 }
                 throw new Http3Exception(
-                        sm.getString("http3Processor.frameUnexpected",
+                        sm.getString("http3ConnectionManager.frameUnexpected",
                                 Long.valueOf(streamId), Long.valueOf(frameType)),
                         Http3Error.H3_FRAME_UNEXPECTED);
             }
@@ -1161,7 +1181,8 @@ public class Http3ConnectionManager implements QuicConnectionManager {
             }
             state.setMaxPushId(id);
             if (log.isDebugEnabled()) {
-                log.debug(sm.getString("http3Processor.maxPushIdProcessed", Long.valueOf(id)));
+                log.debug(sm.getString("http3ConnectionManager.maxPushIdProcessed",
+                        Long.valueOf(id)));
             }
         } else {
             if (state.getLastGoawayId() >= 0 && id > state.getLastGoawayId()) {
@@ -1176,7 +1197,8 @@ public class Http3ConnectionManager implements QuicConnectionManager {
             }
             state.setLastGoawayId(id);
             if (log.isDebugEnabled()) {
-                log.debug(sm.getString("http3Processor.goawayReceived", Long.valueOf(id)));
+                log.debug(sm.getString("http3ConnectionManager.goawayReceived",
+                        Long.valueOf(id)));
             }
         }
     }
@@ -1380,7 +1402,22 @@ public class Http3ConnectionManager implements QuicConnectionManager {
                 // so this check also covers a reduced readBufferSize and any
                 // instruction form the handler rewinds without a length
                 // check.)
-                if (data.limit() - data.position() >= data.capacity()) {
+                long retained = data.limit() - data.position();
+                // Charge every incomplete re-parse attempt. The handler
+                // rewinds and re-parses the retained prefix on each new read
+                // event; without charging the retained bytes, a peer can
+                // keep the poll thread re-parsing an incomplete instruction
+                // indefinitely without consuming the instruction budget.
+                if (state.noteQpackInstructionBytes(retained)) {
+                    throw new Http3Exception(
+                            sm.getString(
+                                    "http3ConnectionManager.qpackInstructionBudget",
+                                    Long.valueOf(streamId),
+                                    Integer.valueOf(MAX_QPACK_INSTRUCTIONS),
+                                    Long.valueOf(MAX_QPACK_INSTRUCTION_BYTES)),
+                            Http3Error.H3_EXCESSIVE_LOAD);
+                }
+                if (retained >= data.capacity()) {
                     throw partialDataTooLarge(streamId);
                 }
                 break;
@@ -1755,22 +1792,31 @@ public class Http3ConnectionManager implements QuicConnectionManager {
                 // no-ops for the count. This also keeps a partial write safe:
                 // QUIC delivers the decoder stream in order, so a prefix can
                 // only contain the earlier instructions.
+                int serialized = pendingCount + (insertDelta > 0 ? 1 : 0);
+                int[] instructionEndOffsets = new int[serialized];
+                int instructionIndex = 0;
                 if (insertDelta > 0) {
                     // Insert Count Increment (4.4.3): 00 + iRP(m=6) increment
                     Qpack.encodeIrp(instructions, 0x00, 6, insertDelta);
+                    instructionEndOffsets[instructionIndex++] =
+                            instructions.position();
                 }
                 for (long streamId : state.pendingSectionAcks) {
                     // Section Acknowledgment (4.4.1): 1 + iRP(m=7) stream ID
                     Qpack.encodeIrp(instructions, 0x80, 7, streamId);
+                    instructionEndOffsets[instructionIndex++] =
+                            instructions.position();
                 }
                 for (long streamId : state.pendingCancellations) {
                     // Stream Cancellation (4.4.2): 01 + iRP(m=6) stream ID
                     Qpack.encodeIrp(instructions, 0x40, 6, streamId);
+                    instructionEndOffsets[instructionIndex++] =
+                            instructions.position();
                 }
                 instructions.flip();
-                int serialized = pendingCount + (insertDelta > 0 ? 1 : 0);
                 state.unsentInstructions.addLast(
-                        new ConnectionState.InstructionChunk(instructions, serialized));
+                        new ConnectionState.InstructionChunk(instructions,
+                                instructionEndOffsets));
                 state.unsentInstructionCount += serialized;
                 state.lastReportedInserts = totalInserts;
                 state.pendingSectionAcks.clear();
@@ -1806,24 +1852,36 @@ public class Http3ConnectionManager implements QuicConnectionManager {
             // are still unsent.
             boolean progress = false;
             while (!state.unsentInstructions.isEmpty()) {
-                ConnectionState.InstructionChunk chunk = state.unsentInstructions.peekFirst();
-                int before = chunk.buffer().position();
-                connection.writeToStream(decoderStream, chunk.buffer());
-                if (chunk.buffer().position() != before) {
+                ConnectionState.InstructionChunk chunk =
+                        state.unsentInstructions.peekFirst();
+                int before = chunk.buffer.position();
+                connection.writeToStream(decoderStream, chunk.buffer);
+                int after = chunk.buffer.position();
+                if (after != before) {
                     progress = true;
+                    // Retire only the instructions whose final byte was
+                    // accepted; an instruction partially accepted remains
+                    // counted until the rest of its bytes reach the transport.
+                    while (chunk.consumedInstructions <
+                            chunk.instructionEndOffsets.length &&
+                            after >= chunk.instructionEndOffsets[
+                                    chunk.consumedInstructions]) {
+                        chunk.consumedInstructions++;
+                        state.unsentInstructionCount--;
+                    }
                 }
-                if (chunk.buffer().hasRemaining()) {
+                if (chunk.buffer.hasRemaining()) {
                     break;
                 }
                 state.unsentInstructions.pollFirst();
-                state.unsentInstructionCount -= chunk.instructionCount();
             }
             if (state.unsentInstructions.isEmpty()) {
                 // Nothing (further) pending: drop the transport's sweep mark
                 // (same lock-based reasoning as the early return above).
                 connection.setProtocolDataPending(false);
             } else if (log.isDebugEnabled()) {
-                log.debug("Deferred QPACK decoder instruction flush");
+                log.debug(sm.getString(
+                        "http3ConnectionManager.deferredDecoderInstructionFlush"));
             }
             return progress;
         }
@@ -1972,16 +2030,18 @@ public class Http3ConnectionManager implements QuicConnectionManager {
         // the client's control/QPACK streams are not known in advance; they
         // are identified by the stream type read from the start of each
         // stream (RFC 9114 Section 6.2.1, RFC 9204 Section 4.2).
-        // These fields are confined to the QUIC poll thread: the endpoint
-        // invokes processClientUniStreamData() and checkClientUniStreamClosed()
-        // inline on that thread, as required by the
+        // These fields are confined to the QUIC poll thread, except for
+        // serialized shutdown-drain callbacks invoked on the stop thread
+        // after the poll thread has joined, as allowed by the
         // QuicConnectionManager.processClientUniStreamData() threading
         // contract. The critical-stream check-then-set below and the
-        // per-connection control/QPACK budgets rely on that confinement; an
-        // endpoint must not dispatch this work to other threads. The fields
+        // per-connection control/QPACK budgets rely on that serialization;
+        // callers must not dispatch this work to arbitrary threads. The fields
         // are volatile so any reader outside the poll thread sees a coherent
         // value and so the longs are non-torn on 32-bit JVMs, but volatility
-        // does not make the check-then-set atomic.
+        // does not make the check-then-set atomic. The interface method
+        // clientUniStreamClosed() is invoked on the poll thread (or in the
+        // serialized shutdown drain after poll-thread join).
         private volatile long clientControlStreamId = -1;
         private volatile long clientQpackEncoderStreamId = -1;
         private volatile long clientQpackDecoderStreamId = -1;
@@ -1992,12 +2052,11 @@ public class Http3ConnectionManager implements QuicConnectionManager {
         private final long[] clientControlFrameHeader = new long[2];
         // Remaining bytes of an unknown control-stream frame's payload that
         // are being skipped without being retained (RFC 9114 Section 9).
-        // Written and read only by the QUIC poll thread, which runs
-        // processClientUniStreamData() inline (see the
-        // QuicConnectionManager.processClientUniStreamData contract), so no
-        // confinement note beyond that is needed; the count is bounded by
-        // the frame's declared length and cleared as its payload is
-        // consumed.
+        // Written and read on the QUIC poll thread, and in serialized
+        // shutdown-drain callbacks after poll-thread join (see the
+        // QuicConnectionManager.processClientUniStreamData contract). The
+        // count is bounded by the frame's declared length and cleared as its
+        // payload is consumed.
         private long controlFrameSkipRemaining;
         // Budgets for protocol elements this endpoint only ignores. The QUIC
         // poll thread processes client unidirectional stream data inline, so
@@ -2031,11 +2090,10 @@ public class Http3ConnectionManager implements QuicConnectionManager {
         // Entries are added/checked and pruned on the QUIC poll thread:
         // processClientUniStreamData runs inline on it (see the
         // QuicConnectionManager.processClientUniStreamData contract) and
-        // the endpoints invoke clientUniStreamClosed on the same thread
-        // (clientUniStreamClosed via deregisterAndReleaseStream; a worker
-        // thread closing a wrapper hops the cleanup to the poll thread
-        // first). The concurrent set is retained as cheap insurance so a
-        // future teardown path that prunes from another thread cannot
+        // the endpoints invoke the interface method clientUniStreamClosed()
+        // on the same thread or in the serialized shutdown drain after
+        // poll-thread join. The concurrent set is retained as cheap insurance
+        // so a future teardown path that prunes from another thread cannot
         // corrupt a plain HashSet's add/remove.
         private final Set<Long> discardedUniStreamIds = ConcurrentHashMap.newKeySet();
 
@@ -2059,16 +2117,28 @@ public class Http3ConnectionManager implements QuicConnectionManager {
         // the transport yet (FIFO, wire order). Once a batch is serialized
         // the ID sets above are consumed and the queue is the byte-exact
         // source of truth: a partially accepted write leaves exactly the
-        // unsent suffix at the head chunk. Mutated only on the QUIC poll
-        // thread, under the ConnectionState monitor (the same monitor the
-        // note* methods take to grow the ID sets and check the pending cap,
-        // which counts the queued instructions via unsentInstructionCount).
+        // unsent suffix at the head chunk. Mutated on the QUIC poll thread,
+        // and in serialized shutdown-drain callbacks on the stop thread after
+        // poll-thread join, under the ConnectionState monitor (the same monitor
+        // the note* methods take to grow the ID sets and check the pending
+        // cap, which counts the queued instructions via unsentInstructionCount).
         private final ArrayDeque<InstructionChunk> unsentInstructions = new ArrayDeque<>();
         private int unsentInstructionCount = 0;
 
-        // One serialized batch of decoder instructions, with the number of
-        // instructions it encodes (for the pending cap accounting).
-        private record InstructionChunk(ByteBuffer buffer, int instructionCount) {
+        // One serialized batch of decoder instructions. Each instruction's
+        // end offset in the buffer lets a partial write retire only the
+        // instructions the transport has fully accepted, so the pending cap
+        // does not over-count an already-sent prefix of a partially drained
+        // chunk.
+        private static final class InstructionChunk {
+            private final ByteBuffer buffer;
+            private final int[] instructionEndOffsets;
+            private int consumedInstructions;
+
+            InstructionChunk(ByteBuffer buffer, int[] instructionEndOffsets) {
+                this.buffer = buffer;
+                this.instructionEndOffsets = instructionEndOffsets;
+            }
         }
 
         // Number of request streams currently blocked on this connection
@@ -2234,7 +2304,7 @@ public class Http3ConnectionManager implements QuicConnectionManager {
                             Math.max(16,
                                     (int) Math.min(Integer.MAX_VALUE,
                                             maxConcurrentStreams)));
-                    if (pendingPriorityUpdates.size() > maxPending) {
+                    while (pendingPriorityUpdates.size() > maxPending) {
                         Iterator<Long> eldest = pendingPriorityUpdates.keySet().iterator();
                         eldest.next();
                         eldest.remove();
@@ -2265,14 +2335,19 @@ public class Http3ConnectionManager implements QuicConnectionManager {
 
         /**
          * Returns the stream type of the given client unidirectional stream
-         * once it has been identified, or -1 if not yet identified.
+         * when it is one of the three implemented critical client unidirectional
+         * stream types (control, QPACK encoder or QPACK decoder), or -1 if the
+         * stream has not yet been identified, is unknown/discarded, or is not a
+         * critical stream type.
          *
          * @param streamId The identifier of the client unidirectional stream
          *
-         * @return The stream type of the given client unidirectional stream,
-         *         or -1 if it has not yet been identified
+         * @return The critical stream type constant, or -1
          */
         public long getClientUniStreamType(long streamId) {
+            if (streamId < 0) {
+                return -1;
+            }
             if (streamId == clientControlStreamId) {
                 return Constants.H3_STREAM_TYPE_CONTROL;
             }
@@ -2433,6 +2508,26 @@ public class Http3ConnectionManager implements QuicConnectionManager {
 
 
         /**
+         * Accounts retained bytes for an incomplete inbound QPACK instruction
+         * that is re-parsed on each subsequent stream read, and reports
+         * whether the per-connection instruction byte budget has been
+         * exceeded. Charging every re-parse attempt prevents a peer from
+         * keeping the QUIC poll thread busy with quadratic re-parsing of an
+         * instruction that never completes.
+         *
+         * @param length The retained bytes re-parsed in this attempt
+         *
+         * @return {@code true} if the budget was exceeded
+         */
+        public boolean noteQpackInstructionBytes(long length) {
+            synchronized (this) {
+                qpackInstructionBytes += length;
+                return qpackInstructionBytes > MAX_QPACK_INSTRUCTION_BYTES;
+            }
+        }
+
+
+        /**
          * Accounts bytes discarded from an unknown unidirectional stream and
          * reports whether the per-connection discard budget has been
          * exceeded.
@@ -2508,6 +2603,13 @@ public class Http3ConnectionManager implements QuicConnectionManager {
          */
         private boolean noteDecoderInstruction(Collection<Long> queue, long streamId) {
             synchronized (this) {
+                Long id = Long.valueOf(streamId);
+                // A duplicate cancellation for a stream ID already in the
+                // set-backed queue does not grow that queue, so it must
+                // succeed as a no-op even when the pending cap is full.
+                if (queue instanceof Set && queue.contains(id)) {
+                    return true;
+                }
                 // The cap covers everything not yet delivered to the
                 // transport: the ID sets plus the instructions already
                 // serialized into the unsent byte queue.
@@ -2515,7 +2617,7 @@ public class Http3ConnectionManager implements QuicConnectionManager {
                         + unsentInstructionCount >= MAX_PENDING_DECODER_INSTRUCTIONS) {
                     return false;
                 }
-                queue.add(streamId);
+                queue.add(id);
             }
             return true;
         }
@@ -2627,9 +2729,9 @@ public class Http3ConnectionManager implements QuicConnectionManager {
                 // fail-safe clamp, but make a violation diagnosable instead of
                 // silently weakening the concurrent-stream enforcement.
                 if (log.isDebugEnabled()) {
-                    log.debug("Active stream counter underflow: decrement " +
-                            "without a matching increment (connection " +
-                            connection.getConnectionId() + ")");
+                    log.debug(sm.getString(
+                            "http3ConnectionManager.activeStreamCountUnderflow",
+                            connection.getConnectionId()));
                 }
             }
             activeStreamCount--;
@@ -2730,6 +2832,9 @@ public class Http3ConnectionManager implements QuicConnectionManager {
          */
         @Override
         public boolean isCriticalClientUniStream(long streamId) {
+            if (streamId < 0) {
+                return false;
+            }
             return streamId == clientControlStreamId ||
                     streamId == clientQpackEncoderStreamId ||
                     streamId == clientQpackDecoderStreamId;

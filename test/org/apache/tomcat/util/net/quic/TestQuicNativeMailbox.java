@@ -100,6 +100,67 @@ public class TestQuicNativeMailbox {
 
 
     @Test
+    public void testOpenDiscardsWithClosedState() {
+        final QuicNativeMailbox[] mailboxRef = new QuicNativeMailbox[1];
+        AtomicBoolean resubmitted = new AtomicBoolean(true);
+        AtomicBoolean discarded = new AtomicBoolean();
+        QuicNativeMailbox mailbox = new QuicNativeMailbox(s -> {
+            // No confinement assertion in the unit test.
+        });
+        mailboxRef[0] = mailbox;
+        Assert.assertTrue(mailbox.submitPollTask(new ResubmittingDiscardTask(
+                mailboxRef, discarded, resubmitted)));
+        mailbox.open();
+        Assert.assertTrue("Open discard listener must be notified",
+                discarded.get());
+        Assert.assertFalse("Submission during open discard must be rejected "
+                + "while the mailbox is discarding", resubmitted.get());
+        Assert.assertFalse("Rejected task must not remain queued",
+                mailbox.drainPollTasks());
+    }
+
+
+    @Test
+    public void testDiscardDrainsQueueWhenConfinementCheckThrows() {
+        AtomicBoolean throwCheck = new AtomicBoolean(true);
+        AtomicBoolean discarded = new AtomicBoolean();
+        QuicNativeMailbox mailbox = new QuicNativeMailbox(s -> {
+            if (throwCheck.get()) {
+                throw new AssertionError("confinement failure");
+            }
+        });
+
+        Assert.assertTrue(mailbox.submitPollTask(new DiscardTask(discarded)));
+        try {
+            mailbox.close();
+            Assert.fail("Expected confinement failure from close()");
+        } catch (AssertionError expected) {
+            // Expected
+        }
+        Assert.assertFalse("onDiscard must not run on an unpermitted thread",
+                discarded.get());
+        throwCheck.set(false);
+        Assert.assertFalse("close() must drain the queue despite confinement "
+                + "failure", mailbox.drainPollTasks());
+
+        mailbox.open();
+        Assert.assertTrue(mailbox.submitPollTask(new DiscardTask(discarded)));
+        throwCheck.set(true);
+        try {
+            mailbox.open();
+            Assert.fail("Expected confinement failure from open()");
+        } catch (AssertionError expected) {
+            // Expected
+        }
+        Assert.assertFalse("onDiscard must not run on an unpermitted thread",
+                discarded.get());
+        throwCheck.set(false);
+        Assert.assertFalse("open() must drain the queue despite confinement "
+                + "failure", mailbox.drainPollTasks());
+    }
+
+
+    @Test
     public void testSubmitPollTaskRejectedAfterClose() {
         QuicNativeMailbox mailbox = new QuicNativeMailbox(s -> {
             // No confinement assertion in the unit test.
@@ -111,6 +172,35 @@ public class TestQuicNativeMailbox {
         Assert.assertFalse(mailbox.submitPollTask(() -> {
             // Never expected to run.
         }));
+    }
+
+
+    private static class ResubmittingDiscardTask implements Runnable,
+            QuicNativeMailbox.DiscardListener {
+
+        private final QuicNativeMailbox[] mailboxRef;
+        private final AtomicBoolean discarded;
+        private final AtomicBoolean resubmitted;
+
+        ResubmittingDiscardTask(QuicNativeMailbox[] mailboxRef,
+                AtomicBoolean discarded, AtomicBoolean resubmitted) {
+            this.mailboxRef = mailboxRef;
+            this.discarded = discarded;
+            this.resubmitted = resubmitted;
+        }
+
+        @Override
+        public void run() {
+            // Not expected to run.
+        }
+
+        @Override
+        public void onDiscard() {
+            discarded.set(true);
+            resubmitted.set(mailboxRef[0].submitPollTask(() -> {
+                // Not expected to run.
+            }));
+        }
     }
 
 

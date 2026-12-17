@@ -94,8 +94,12 @@ public class QuicCertificateManager {
             StringManager.getManager(QuicOpenSSLEndpoint.class);
 
     // A single SSL_CTX serves all virtual hosts and session resumption is
-    // disabled, so the shared pre-shared key callback uses the default session
-    // ID context (matching the native connector's pre-shared key behaviour).
+    // deliberately disabled (SSL_OP_NO_TICKET and zero tickets above), so
+    // per-host session ID context isolation is not needed. This literal
+    // "default" context is only the legacy default session ID context for the
+    // external-PSK callback's temporary session (OpenSSL overwrites it for the
+    // connection); the native TCP connector instead derives a per-host
+    // SHA-256 context, which would matter only if resumption were enabled.
     private static final byte[] SESSION_ID_CONTEXT =
             new byte[] { 'd', 'e', 'f', 'a', 'u', 'l', 't' };
 
@@ -119,6 +123,18 @@ public class QuicCertificateManager {
      * removed when the connection SSL is freed.
      */
     private final Map<Long, QuicClientAuthConfig> connectionClientAuth =
+            new ConcurrentHashMap<>();
+
+    /**
+     * Serving host key selected at the first SNI callback for each in-flight
+     * connection, keyed by the native {@code SSL*} address. TLS 1.3
+     * HelloRetryRequest invokes the SNI callback again for the same
+     * connection; that callback must stay bound to the original host so a
+     * client cannot switch to a weaker virtual host after the first
+     * ClientHello while the endpoint keeps routing to the original host.
+     * Entries are removed when the connection SSL is freed.
+     */
+    private final Map<Long, String> connectionHostKey =
             new ConcurrentHashMap<>();
 
     /**
@@ -262,6 +278,23 @@ public class QuicCertificateManager {
     private volatile long lastInvalidSniNameLogMs;
     private volatile long invalidSniNameCount;
 
+    /**
+     * Last time an invalid configured ALPN identifier was logged and the
+     * number of rejected identifiers seen so far. The identifier list is
+     * trusted configuration, but a misconfigured endpoint is probed by every
+     * handshake, so the warning is rate-limited instead of emitted per
+     * ClientHello.
+     */
+    private volatile long lastAlpnIdentifierRejectedLogMs;
+    private volatile long alpnIdentifierRejectedCount;
+
+    /**
+     * Last time an ALPN callback failure was logged and the number of failures
+     * seen so far (same rate limit as the other handshake warnings).
+     */
+    private volatile long lastAlpnSelectErrorLogMs;
+    private volatile long alpnSelectErrorCount;
+
     private static final long CERT_APPLY_FAILURE_LOG_INTERVAL_MS = 60_000;
 
 
@@ -335,10 +368,16 @@ public class QuicCertificateManager {
             try {
                 handler.accept(t);
             } catch (Throwable handlerFailure) {
-                // The handler must not throw into the native callback.
-                ExceptionUtils.handleThrowable(handlerFailure);
-                log.warn(sm.getString("quicEndpoint.fatalFailureHandlerError"),
-                        handlerFailure);
+                // Must never escape into the native callback, even for VM
+                // errors; log best-effort so logging failures also cannot
+                // throw across the FFM upcall boundary.
+                try {
+                    log.warn(sm.getString(
+                            "quicEndpoint.fatalFailureHandlerError"),
+                            handlerFailure);
+                } catch (Throwable ignored) {
+                    // Best effort only.
+                }
             }
         }
     }
@@ -357,10 +396,14 @@ public class QuicCertificateManager {
      *
      * @throws IllegalStateException If the manager is already initialized;
      *         ownership of {@code initialConfig} stays with the caller, which
-     *         must release it
-     * @throws Exception If the context or a callback could not be created; the
-     *         manager keeps ownership of {@code initialConfig} and releases it
-     *         with {@link #release()}
+     *         must release it, except when it is the manager's currently
+     *         installed {@code certConfig}: then the manager owns it and the
+     *         caller must not free it (call {@link #release()})
+     * @throws Exception If the context or a callback could not be created; any
+     *         partially created native context and callback arenas are
+     *         cleaned up, the manager keeps ownership of {@code initialConfig}
+     *         (released with {@link #release()}), and a retry of
+     *         {@code initialize()} can reuse or replace it safely
      */
     public synchronized void initialize(QuicCertConfig initialConfig)
             throws Exception {
@@ -394,7 +437,26 @@ public class QuicCertificateManager {
                 CertificateLoader.closeQuietly(previousConfig.arena);
             }
         }
-        createNativeSslContext();
+        try {
+            createNativeSslContext();
+        } catch (Throwable t) {
+            // A failure after SSL_CTX_new() leaves a partially initialized
+            // context and callback arenas behind. Clean those up without
+            // freeing initialConfig (the manager still owns it per this
+            // method's contract): sslCtx returns to NULL so a direct retry of
+            // initialize() with the same snapshot does not hit the
+            // already-initialized guard and the caller does not free a config
+            // the manager still references.
+            releaseNativeContext();
+            ExceptionUtils.handleThrowable(t);
+            if (t instanceof Error e) {
+                throw e;
+            }
+            if (t instanceof Exception e) {
+                throw e;
+            }
+            throw new java.io.IOException(t);
+        }
     }
 
 
@@ -540,9 +602,12 @@ public class QuicCertificateManager {
         // current QuicCertConfig.
         setupSniCallback();
 
-        // Set up the verification callbacks used by OPTIONAL_NO_CA and by the
-        // Java trust-manager path. The native CA path uses OpenSSL's built-in
-        // verification and needs no callback.
+        // Set up the verification callbacks used by OPTIONAL_NO_CA, the Java
+        // trust-manager path, and the native CA path's pass-through callback.
+        // The native CA path still installs the pass-through callback to
+        // replace or clear any per-SSL callback left by an earlier SNI
+        // invocation, while OpenSSL's built-in store/CRL verification performs
+        // the actual checks.
         setupVerifyCallbacks();
 
         // Set up the TLS 1.3 pre-shared key find-session callback. OpenSSL
@@ -778,7 +843,27 @@ public class QuicCertificateManager {
      */
     public synchronized void release() {
         connectionClientAuth.clear();
+        connectionHostKey.clear();
         javaTrustVerdicts.clear();
+        releaseNativeContext();
+        QuicCertConfig configToFree = certConfig;
+        certConfig = null;
+        if (configToFree != null) {
+            try {
+                configToFree.free();
+            } finally {
+                CertificateLoader.closeQuietly(configToFree.arena);
+            }
+        }
+    }
+
+
+    /*
+     * Releases the native SSL_CTX and callback arenas (but not certConfig, so
+     * a failed initialize() can clean its partial context while keeping the
+     * documented ownership of initialConfig). Idempotent.
+     */
+    private void releaseNativeContext() {
         if (sslCtx != null && !sslCtx.equals(MemorySegment.NULL)) {
             try {
                 openssl_h.SSL_CTX_free(sslCtx);
@@ -795,15 +880,9 @@ public class QuicCertificateManager {
             }
             sslCtx = MemorySegment.NULL;
         }
-        QuicCertConfig configToFree = certConfig;
-        certConfig = null;
-        if (configToFree != null) {
-            try {
-                configToFree.free();
-            } finally {
-                CertificateLoader.closeQuietly(configToFree.arena);
-            }
-        }
+        optionalNoCaCallback = MemorySegment.NULL;
+        javaTrustCallback = MemorySegment.NULL;
+        nativeVerifyCallback = MemorySegment.NULL;
         if (alpnCallbackArena != null) {
             try {
                 alpnCallbackArena.close();
@@ -837,9 +916,6 @@ public class QuicCertificateManager {
             }
             pskCallbackArena = null;
         }
-        optionalNoCaCallback = MemorySegment.NULL;
-        javaTrustCallback = MemorySegment.NULL;
-        nativeVerifyCallback = MemorySegment.NULL;
         if (verifyCallbackArena != null) {
             try {
                 verifyCallbackArena.close();
@@ -956,46 +1032,59 @@ public class QuicCertificateManager {
                 // the client's list. This honours the order documented by
                 // QuicProtocol.getAlpnIdentifiers(); scanning the client list
                 // first would select the client's preferred match instead.
-                for (String identifier : identifiers) {
-                    // ALPN identifiers are wire byte strings, not Java
-                    // character sequences. Encode once per identifier and
-                    // reject non-ASCII/overlong values instead of truncating
-                    // characters to bytes.
-                    byte[] identifierBytes = encodeAlpnIdentifier(identifier);
-                    if (identifierBytes == null) {
-                        // Invalid configured identifier: skip it, but say so
-                        // instead of silently diverging from the configured
-                        // ALPN list.
-                        log.warn(sm.getString(
-                                "quicEndpoint.alpnIdentifierRejected",
-                                identifier));
-                        continue;
-                    }
-                    int offset = 0;
-                    while (offset < inlen) {
-                        int protoLen = in.get(ValueLayout.JAVA_BYTE, offset) & 0xFF;
-                        if (protoLen == 0) {
-                            break;
+                // Match QuicProtocol.isServedIdentifier(): a null array or
+                // null element is treated defensively as no usable identifier
+                // instead of throwing an NPE inside the native upcall.
+                if (identifiers != null) {
+                    for (String identifier : identifiers) {
+                        // ALPN identifiers are wire byte strings, not Java
+                        // character sequences. Encode once per identifier and
+                        // reject non-ASCII/overlong values instead of truncating
+                        // characters to bytes.
+                        byte[] identifierBytes = encodeAlpnIdentifier(identifier);
+                        if (identifierBytes == null) {
+                            // Invalid configured identifier: skip it. A
+                            // misconfigured endpoint is probed by every
+                            // handshake, so rate-limit the warning instead of
+                            // logging once per ClientHello.
+                            long count = ++alpnIdentifierRejectedCount;
+                            long now = System.currentTimeMillis();
+                            if (now - lastAlpnIdentifierRejectedLogMs >=
+                                    CERT_APPLY_FAILURE_LOG_INTERVAL_MS) {
+                                lastAlpnIdentifierRejectedLogMs = now;
+                                log.warn(sm.getString(
+                                        "quicEndpoint.alpnIdentifierRejected",
+                                        identifier) +
+                                        " (occurrence [" + count + "])");
+                            }
+                            continue;
                         }
-                        // A malformed offered-protocol list can declare a
-                        // length that overruns the buffer. Reject it explicitly
-                        // (fall through to the no-match ALERT_FATAL below)
-                        // rather than relying on the outer catch to turn an
-                        // out-of-bounds read into an alert by accident.
-                        if (protoLen > inlen - (offset + 1)) {
-                            break;
+                        int offset = 0;
+                        while (offset < inlen) {
+                            int protoLen = in.get(ValueLayout.JAVA_BYTE, offset) & 0xFF;
+                            if (protoLen == 0) {
+                                break;
+                            }
+                            // A malformed offered-protocol list can declare a
+                            // length that overruns the buffer. Reject it explicitly
+                            // (fall through to the no-match ALERT_FATAL below)
+                            // rather than relying on the outer catch to turn an
+                            // out-of-bounds read into an alert by accident.
+                            if (protoLen > inlen - (offset + 1)) {
+                                break;
+                            }
+                            if (protoLen == identifierBytes.length &&
+                                    matchesAlpnIdentifier(in, offset + 1,
+                                            identifierBytes)) {
+                                out.set(ValueLayout.ADDRESS, 0,
+                                        MemorySegment.ofAddress(
+                                                in.address() + offset + 1));
+                                outlen.set(ValueLayout.JAVA_BYTE, 0,
+                                        (byte) protoLen);
+                                return QuicBindings.SSL_TLSEXT_ERR_OK;
+                            }
+                            offset += 1 + protoLen;
                         }
-                        if (protoLen == identifierBytes.length &&
-                                matchesAlpnIdentifier(in, offset + 1,
-                                        identifierBytes)) {
-                            out.set(ValueLayout.ADDRESS, 0,
-                                    MemorySegment.ofAddress(
-                                            in.address() + offset + 1));
-                            outlen.set(ValueLayout.JAVA_BYTE, 0,
-                                    (byte) protoLen);
-                            return QuicBindings.SSL_TLSEXT_ERR_OK;
-                        }
-                        offset += 1 + protoLen;
                     }
                 }
             }
@@ -1006,7 +1095,14 @@ public class QuicCertificateManager {
             // would rethrow VirtualMachineError, so it is deliberately not
             // used inside this upcall.)
             reportFatalFailure(t);
-            log.warn(sm.getString("quicEndpoint.alpnSelectError"), t);
+            long count = ++alpnSelectErrorCount;
+            long now = System.currentTimeMillis();
+            if (now - lastAlpnSelectErrorLogMs >=
+                    CERT_APPLY_FAILURE_LOG_INTERVAL_MS) {
+                lastAlpnSelectErrorLogMs = now;
+                log.warn(sm.getString("quicEndpoint.alpnSelectError") +
+                        " (occurrence [" + count + "])", t);
+            }
         }
         // For an endpoint that only serves one application protocol family,
         // ALERT_FATAL on no-match is the RFC 7301 / RFC 9114 correct behaviour
@@ -1029,6 +1125,9 @@ public class QuicCertificateManager {
      *         non-ASCII, or longer than 255 bytes
      */
     private static byte[] encodeAlpnIdentifier(String identifier) {
+        if (identifier == null) {
+            return null;
+        }
         int length = identifier.length();
         if (length == 0 || length > 255) {
             return null;
@@ -1220,6 +1319,17 @@ public class QuicCertificateManager {
                 setSniAlert(al, QuicBindings.SSL_AD_INTERNAL_ERROR);
                 return QuicBindings.SSL_TLSEXT_ERR_ALERT_FATAL;
             }
+            Long sslKey = Long.valueOf(ssl.address());
+            String previousHostKey = connectionHostKey.get(sslKey);
+            if (previousHostKey != null && !previousHostKey.equals(hostKey)) {
+                // TLS 1.3 HelloRetryRequest invokes the SNI callback again for
+                // the same connection. Reject a changed SNI host instead of
+                // applying a weaker host's certificate and client-auth policy
+                // while the endpoint keeps the first host's cached SNI for
+                // request routing.
+                setSniAlert(al, QuicBindings.SSL_AD_UNRECOGNIZED_NAME);
+                return QuicBindings.SSL_TLSEXT_ERR_ALERT_FATAL;
+            }
             if (!applyCertEntries(ssl, resolveCertEntries(config, hostKey))) {
                 long count = ++sniCertApplyFailureCount;
                 long now = System.currentTimeMillis();
@@ -1232,6 +1342,7 @@ public class QuicCertificateManager {
                 setSniAlert(al, QuicBindings.SSL_AD_INTERNAL_ERROR);
                 return QuicBindings.SSL_TLSEXT_ERR_ALERT_FATAL;
             }
+            connectionHostKey.put(sslKey, hostKey);
             applyClientAuth(ssl, config, hostKey);
             return QuicBindings.SSL_TLSEXT_ERR_OK;
         } catch (Throwable t) {
@@ -1319,19 +1430,27 @@ public class QuicCertificateManager {
 
     /**
      * Resolves the client-auth snapshot for an already resolved serving host
-     * key, falling back to the default host's snapshot exactly like the
-     * certificate lookup in {@link #resolveCertEntries}.
+     * key, mirroring the default-host fallback and fail-closed behavior of
+     * {@link #resolveCertEntries}.
      *
      * @param config  The current configuration snapshot
      * @param hostKey The lower-cased serving host key
      *
-     * @return The host's client-auth snapshot, or the default host's snapshot
-     *         when the host has no dedicated entry
+     * @return The host's client-auth snapshot; the default host's snapshot
+     *         when {@code hostKey} is the default host and has no dedicated
+     *         entry; or {@code null} for a non-default host key absent from
+     *         the snapshot (causing the caller to fail closed)
      */
     private static QuicClientAuthConfig resolveClientAuth(QuicCertConfig config,
             String hostKey) {
         QuicClientAuthConfig auth = config.clientAuthByHost.get(hostKey);
-        return auth != null ? auth : config.defaultClientAuth;
+        if (auth != null) {
+            return auth;
+        }
+        if (hostKey.equals(config.defaultHostName)) {
+            return config.defaultClientAuth;
+        }
+        return null;
     }
 
 
@@ -1577,8 +1696,10 @@ public class QuicCertificateManager {
      * @param sslAddress The native {@code SSL*} address
      */
     public void forgetConnection(long sslAddress) {
-        connectionClientAuth.remove(Long.valueOf(sslAddress));
-        javaTrustVerdicts.remove(Long.valueOf(sslAddress));
+        Long key = Long.valueOf(sslAddress);
+        connectionClientAuth.remove(key);
+        connectionHostKey.remove(key);
+        javaTrustVerdicts.remove(key);
     }
 
 
@@ -1597,10 +1718,12 @@ public class QuicCertificateManager {
      */
     public LongConsumer getForgetConnectionCallback() {
         Map<Long, QuicClientAuthConfig> authMap = connectionClientAuth;
+        Map<Long, String> hostKeyMap = connectionHostKey;
         Map<Long, Boolean> verdictMap = javaTrustVerdicts;
         return sslAddress -> {
             Long key = Long.valueOf(sslAddress);
             authMap.remove(key);
+            hostKeyMap.remove(key);
             verdictMap.remove(key);
         };
     }
@@ -1629,8 +1752,10 @@ public class QuicCertificateManager {
      * Verify callback for {@code OPTIONAL_NO_CA}. Matches the existing Tomcat
      * OpenSSL semantics: the optional/self-signed/untrusted errors are
      * accepted, while expiry, not-yet-valid and the other serious errors are
-     * rejected. The callback resolves the serving host so a per-host mode or
-     * verification depth cannot be applied to another host.
+     * rejected. The callback first uses the policy captured for the connection
+     * at SNI time, so a per-host mode or verification depth cannot be applied
+     * to another host; only when no captured entry exists does it fall back to
+     * resolving the current snapshot and serving host.
      * <p>
      * Never called from Java code; the FFM upcall stub looks it up by name in
      * {@link #setupVerifyCallbacks()}.
@@ -1988,6 +2113,18 @@ public class QuicCertificateManager {
      */
     private boolean applyCertEntries(MemorySegment ssl,
             List<CertificateLoader.CertificateEntry> entries) {
+        // Clear every certificate/key/chain slot first. SSL_use_certificate()
+        // only replaces a slot of the same key type, so without clearing,
+        // slots from a previous SNI host or from a certificate snapshot that
+        // was reloaded during a paused handshake would remain attached to the
+        // connection and could still be selected by OpenSSL.
+        try {
+            QuicBindings.SSL_certs_clear(ssl);
+        } catch (Throwable t) {
+            reportFatalFailure(t);
+            ExceptionUtils.handleThrowable(t);
+            return false;
+        }
         // Apply every entry of the host. Entries of different key types
         // coexist on the connection (a repeated
         // SSL_use_certificate()/SSL_use_PrivateKey() pair only replaces the
@@ -2052,13 +2189,14 @@ public class QuicCertificateManager {
                 allApplied = false;
                 // SSL_use_certificate() only replaces a previously set
                 // certificate of the *same* key type
-                // (SSL_CTX_use_certificate(3)), so the entries already
-                // applied for this connection stay in effect for their key
-                // types, and the remaining entries are still offered as
-                // alternatives (a later entry of the failed entry's type can
-                // replace the partially applied state). OpenSSL selects the
-                // certificate per handshake from the types applied so far.
-                // The exception already carries the specific reason (the
+                // (SSL_CTX_use_certificate(3)), so entries already applied
+                // remain attached to this connection while the remaining
+                // entries are still attempted so all failures are reported.
+                // Every caller treats false as a failure: the SNI callback
+                // aborts the handshake and the PSK resolver offers no PSK
+                // identity, so partial entries exist only on the rejected/
+                // doomed connection and are never used for a completed
+                // handshake. The exception already carries the specific reason (the
                 // certApplyError / chainCertClearError / chainCertApplyError
                 // message formatted with the return codes) and this method is
                 // not SNI-specific (the PSK resolver applies entries too), so
@@ -2134,8 +2272,11 @@ public class QuicCertificateManager {
      *            being parsed, after the server name extension)
      *
      * @return The selector for the host the connection is served by, or
-     *         {@code null} when that host has no pre-shared keys (the
-     *         handshake then proceeds without pre-shared key authentication)
+     *         {@code null} when there is no current snapshot, the SNI host is
+     *         invalid, the host's certificate entries could not be applied,
+     *         the PSK option is misaligned (no PSK identities offered), or the
+     *         host has no pre-shared keys (the handshake then proceeds without
+     *         pre-shared key authentication)
      */
     private OpenSSLPreSharedKeySelector resolvePskSelector(MemorySegment ssl) {
         try {

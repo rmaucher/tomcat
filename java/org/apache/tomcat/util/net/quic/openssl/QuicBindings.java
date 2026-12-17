@@ -120,6 +120,10 @@ public class QuicBindings {
      * even when {@code QUIC_AVAILABLE} is true; they are not part of this
      * probe.
      * <p>
+     * {@code QUIC_AVAILABLE} is also {@code false} when the selected
+     * {@link QuicPlatformSupport} implementation is unavailable or its ABI is
+     * unsupported, even when every OpenSSL symbol binds.
+     * <p>
      * If the generated {@code openssl_h} bindings cannot initialise at all
      * (for example when {@code libssl} cannot be loaded), this class's static
      * initialisation can fail before this field is assigned. Callers that need
@@ -499,8 +503,10 @@ public class QuicBindings {
 
     /**
      * {@code int SSL_handle_events(SSL *s)}
-     * Handles internal QUIC events (timers, packet generation, etc.)
-     * Required after SSL_poll to drive the QUIC state machine.
+     * Advances QUIC timer/network/state-machine processing. OpenSSL's
+     * {@code SSL_poll()} handles events internally unless
+     * {@code SSL_POLL_FLAG_NO_HANDLE_EVENTS} is supplied; call this explicitly
+     * when polling uses that flag or when a separate flush tick is needed.
      * Returns 1 on success, 0 on error.
      */
     public static final MethodHandle SSL_handle_events$handle =
@@ -734,6 +740,13 @@ public class QuicBindings {
      *         no send buffer). The handled failure clears the OpenSSL error
      *         queue so the rejection entry is not mistaken for a later
      *         failure.
+     * <p>
+     * This method uses the calling thread's confined value scratch (see
+     * {@link QuicPoll#getValueScratch()}). Callers on a thread that may
+     * terminate must pair it with {@link QuicPoll#releaseThreadScratch()}
+     * before the thread goes away, because confined-arena memory is not
+     * reclaimed by GC or thread exit; the endpoint poll thread and
+     * stop-thread reclaim paths do so.
      */
     public static long SSL_get_stream_write_buf_stat(MemorySegment ssl, int id) {
         // Reuse the calling thread's 8-byte value scratch instead of
@@ -811,7 +824,7 @@ public class QuicBindings {
     public static final int SSL_VALUE_QUIC_STREAM_UNI_LOCAL_AVAIL = 3;
     /** Value ID: unidirectional-stream credit advertised to the peer. */
     public static final int SSL_VALUE_QUIC_STREAM_UNI_REMOTE_AVAIL = 4;
-    /** QUIC idle timeout in milliseconds, connection-level (settable). */
+    /** QUIC idle timeout in milliseconds; settable on a connection or listener object. */
     public static final int SSL_VALUE_QUIC_IDLE_TIMEOUT = 5;
     /**
      * Maximum number of connections the listener may hold in its pending
@@ -1111,6 +1124,12 @@ public class QuicBindings {
     public static final int SSL_AD_INTERNAL_ERROR = 80;
 
     /**
+     * TLS alert description used when a connection changes its SNI host name
+     * across ClientHello callbacks. Value per OpenSSL 4.0 tls1.h.
+     */
+    public static final int SSL_AD_UNRECOGNIZED_NAME = 112;
+
+    /**
      * {@code SSL_VERIFY_NONE}: do not request (or verify) a peer certificate.
      */
     public static final int SSL_VERIFY_NONE = 0x00;
@@ -1142,6 +1161,9 @@ public class QuicBindings {
 
     /** {@code X509_L_ADD_DIR} from OpenSSL's {@code x509_vfy.h}. */
     public static final int X509_L_ADD_DIR = 2;
+
+    /** {@code X509_V_FLAG_USE_DELTAS} from OpenSSL's {@code x509_vfy.h}. */
+    public static final int X509_V_FLAG_USE_DELTAS = 0x2000;
 
     /**
      * {@code void SSL_set_verify_depth(SSL *s, int depth)}
@@ -1242,7 +1264,9 @@ public class QuicBindings {
      * {@code int X509_STORE_set_default_paths(X509_STORE *xs)}
      *
      * @param store The X509_STORE receiving the default trust anchors
-     * @return One on success or zero when no usable default store exists
+     * @return One if the lookup setup succeeded (missing or unreadable
+     *         default CA locations are ignored and the error queue is
+     *         cleared); zero only if adding a lookup failed
      */
     public static int X509_STORE_set_default_paths(MemorySegment store) {
         try {
@@ -1471,13 +1495,13 @@ public class QuicBindings {
         }
     }
 
-    // SSL_CTRL command codes for SSL_CTX_ctrl()/SSL_ctrl(). Values per
-    // OpenSSL 4.0 ssl.h. In OpenSSL 4.0 the
+    // SSL_CTRL command codes for SSL_CTX_ctrl()/SSL_ctrl()/SSL_CTX_callback_ctrl().
+    // Values per OpenSSL 4.0 ssl.h. In OpenSSL 4.0 the
     // SSL_CTX_set_tlsext_servername_callback()/SSL_CTX_add1_chain_cert()/
     // SSL_add1_chain_cert() APIs are macros over these ctrl commands.
     /** {@code SSL_ctrl()} command: add an {@code SSL_MODE} bit. */
     public static final int SSL_CTRL_MODE = 33;
-    /** {@code SSL_CTX_ctrl()} command: set the SNI callback. */
+    /** {@code SSL_CTX_callback_ctrl()} command: set the SNI callback. */
     public static final int SSL_CTRL_SET_TLSEXT_SERVERNAME_CB = 53;
     /**
      * {@code SSL_set0_chain}/{@code SSL_clear_chain_certs} macro command.
@@ -1644,6 +1668,28 @@ public class QuicBindings {
     public static int SSL_use_PrivateKey(MemorySegment ssl, MemorySegment key) {
         try {
             return (int) SSL_use_PrivateKey$handle.invokeExact(ssl, key);
+        } catch (Throwable t) {
+            throw new AssertionError("should not reach here", t);
+        }
+    }
+
+    /**
+     * {@code void SSL_certs_clear(SSL *ssl)}
+     * Clears all certificate, private key, chain, and serverinfo slots from
+     * the specific SSL object.
+     */
+    public static final MethodHandle SSL_certs_clear$handle =
+            createHandle("SSL_certs_clear",
+                    FunctionDescriptor.ofVoid(openssl_h.C_POINTER));
+
+    /**
+     * {@code void SSL_certs_clear(SSL *ssl)}
+     *
+     * @param ssl The SSL object whose certificate slots are cleared
+     */
+    public static void SSL_certs_clear(MemorySegment ssl) {
+        try {
+            SSL_certs_clear$handle.invokeExact(ssl);
         } catch (Throwable t) {
             throw new AssertionError("should not reach here", t);
         }

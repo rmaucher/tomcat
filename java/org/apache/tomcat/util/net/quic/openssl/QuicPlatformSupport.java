@@ -177,7 +177,7 @@ abstract class QuicPlatformSupport {
         try {
             return initialize(new QuicLinuxPlatformSupport());
         } catch (Throwable t) {
-            ExceptionUtils.handleThrowable(t);
+            ExceptionUtils.handleThrowable(unwrapForFatalCheck(t));
             return new QuicPlatformUnavailable("linux",
                     System.getProperty("os.arch", ""), describeFailure(t));
         }
@@ -196,7 +196,7 @@ abstract class QuicPlatformSupport {
                     clazz.getDeclaredConstructor().newInstance();
             return initialize(candidate);
         } catch (Throwable t) {
-            ExceptionUtils.handleThrowable(t);
+            ExceptionUtils.handleThrowable(unwrapForFatalCheck(t));
             return new QuicPlatformUnavailable("", "", sm.getString(
                     "quicPlatform.overrideClassInvalid", className,
                     describeFailure(t)));
@@ -227,7 +227,7 @@ abstract class QuicPlatformSupport {
                     System.getProperty("os.arch", ""),
                     candidate.unavailableReason());
         } catch (Throwable t) {
-            ExceptionUtils.handleThrowable(t);
+            ExceptionUtils.handleThrowable(unwrapForFatalCheck(t));
             // A custom class may return a null id(); never let that mask the
             // original failure with an NPE.
             String platformId;
@@ -235,12 +235,34 @@ abstract class QuicPlatformSupport {
                 PlatformId id = candidate.id();
                 platformId = id == null ? "unknown" : id.name();
             } catch (Throwable idFailure) {
-                ExceptionUtils.handleThrowable(idFailure);
+                ExceptionUtils.handleThrowable(unwrapForFatalCheck(idFailure));
                 platformId = "unknown";
             }
             return new QuicPlatformUnavailable(platformId,
                     System.getProperty("os.arch", ""), describeFailure(t));
         }
+    }
+
+
+    /**
+     * Unwraps reflective wrappers before the fatal-VM-error check: a
+     * {@code VirtualMachineError} thrown by a reflectively invoked constructor
+     * arrives as {@link InvocationTargetException}, which
+     * {@link ExceptionUtils#handleThrowable(Throwable)} does not recognize as
+     * fatal.
+     *
+     * @param t The failure to unwrap
+     * @return The unwrapped fatal cause when present, otherwise {@code t}
+     */
+    private static Throwable unwrapForFatalCheck(Throwable t) {
+        Throwable cause = t;
+        int depth = 0;
+        while ((cause instanceof InvocationTargetException ||
+                cause instanceof ExceptionInInitializerError) &&
+                cause.getCause() != null && depth++ < 10) {
+            cause = cause.getCause();
+        }
+        return cause;
     }
 
 

@@ -78,9 +78,11 @@ public class QuicheStreamWrapper implements QuicStream {
      * back-pointer so the re-arm sweeps (which already hold the stream) reach
      * it directly instead of paying the endpoint's two-level
      * connection-address / stream-ID map lookup. Written once when the
-     * wrapper is created, cleared when the stream deregisters; every reader
-     * gates on the deregistered/freed flags first, so a window left open by a
-     * concurrent clear can only ever cost a redundant no-op signal.
+     * wrapper is created, cleared when the stream deregisters. Re-arm sweeps
+     * gate on the deregistered/freed flags before reading it and close paths
+     * capture the pointer before clearing; the remaining readers null-check and
+     * perform only idempotent signals or readiness hints, so a window left open
+     * by a concurrent clear can only ever cost a redundant no-op signal.
      */
     private volatile QuicheSocketWrapper socketWrapper;
 
@@ -98,16 +100,17 @@ public class QuicheStreamWrapper implements QuicStream {
     private volatile ByteBuffer writeBuffer;
 
     /**
-     * Claim-retry tasks waiting for the processing flag to free. Registered
-     * by {@link QuicheEndpoint}'s scheduleStreamDispatch when a dispatch
-     * claim fails; drained and submitted by the dispatch that releases the
-     * claim (and by teardown), so a blocked event is re-run on release
-     * instead of resubmitting itself at mailbox-drain rate (which never
-     * terminates the drain and starves the poll loop). Registration and the
-     * claim attempt, and the flag clear and the drain, are each ordered
-     * before/after their respective volatile touches, so a release either
-     * lands on a free claim (the retry wins it) or observes the parked
-     * waiter and re-runs it.
+     * Claim-retry tasks waiting for the processing flag to free. Registered by
+     * {@link QuicheEndpoint}'s scheduleStreamDispatch when a dispatch claim
+     * fails; drained and re-submitted by the dispatch that releases the claim,
+     * so a blocked event is re-run on release instead of resubmitting itself
+     * at mailbox-drain rate (which never terminates the drain and starves the
+     * poll loop). Teardown paths poll until empty and drop the waiters,
+     * balancing their active-handler references, so a waiter is not guaranteed
+     * to run after a teardown drain. Registration and the claim attempt, and
+     * the flag clear and the drain, are each ordered before/after their
+     * respective volatile touches, so a release either lands on a free claim
+     * (the retry wins it) or observes the parked waiter and re-runs it.
      */
     private final ConcurrentLinkedQueue<Runnable> claimWaiters =
             new ConcurrentLinkedQueue<>();
@@ -144,7 +147,9 @@ public class QuicheStreamWrapper implements QuicStream {
     private final AtomicBoolean processing = new AtomicBoolean(false);
 
     /**
-     * Whether this stream has been concluded (FIN sent).
+     * Whether this stream has been concluded: a FIN was enqueued/accepted, or
+     * conclusion was attempted when the stream was already terminal or the
+     * owning connection had been freed/closed and no FIN could be sent.
      */
     private volatile boolean concluded;
 
@@ -260,9 +265,10 @@ public class QuicheStreamWrapper implements QuicStream {
     /**
      * Returns the socket wrapper the endpoint publishes for this stream.
      *
-     * @return the socket wrapper, or {@code null} if none was ever created
-     *         (the stream was rejected before it got a wrapper) or the stream
-     *         has deregistered
+     * @return the socket wrapper, or {@code null} if none was created
+     *         (client-initiated and server-initiated unidirectional streams
+     *         never get one by design, and a rejected stream may have none) or
+     *         the stream has deregistered
      */
     public QuicheSocketWrapper getSocketWrapper() {
         return socketWrapper;
@@ -367,9 +373,11 @@ public class QuicheStreamWrapper implements QuicStream {
 
 
     /**
-     * Records that local data or a terminal read state is waiting for a
-     * reader. Called after the endpoint's prefetch path has written stream
-     * bytes into the read buffer, and by terminal read-state transitions.
+     * Records that local data is waiting for a reader. Called after the
+     * endpoint's prefetch path has written stream bytes into the read buffer.
+     * Terminal read-state transitions and stream teardown ({@link #setReadState},
+     * {@link #setFinReceived}, {@link #setFreed}, {@link #setDeregistered})
+     * latch the same readiness hint directly.
      */
     public void setReadPending() {
         this.readPending = true;
@@ -407,10 +415,12 @@ public class QuicheStreamWrapper implements QuicStream {
 
     /**
      * Whether the stream's pre-read buffer currently holds bytes. The buffer
-     * is confined to the QUIC poll thread between reads; this probe is for
-     * the poll-thread re-arm sweeps, but it is also called from worker
-     * threads (socket-wrapper await chains) where the position read is a
-     * racy but harmless hint.
+     * contents are confined to the QUIC poll thread (mutated by the endpoint's
+     * poll-thread drains and by wrapper reads run through {@code onPollThread}
+     * hops). The probe is used by poll-thread re-arm sweeps and from worker
+     * threads via the blocking-read await chains and the wrapper's
+     * buffered-read probe used by the HTTP/3 clean-FIN check; the position read
+     * there is a racy but harmless hint.
      *
      * @return {@code true} if buffered bytes are waiting for a reader
      */
@@ -420,12 +430,17 @@ public class QuicheStreamWrapper implements QuicStream {
 
 
     /**
-     * Atomically sets the processing flag if currently not processing.
+     * Atomically compares and sets the processing flag: updates it from
+     * {@code expect} to {@code update} when the current value is
+     * {@code expect}. Callers conventionally claim the flag with
+     * {@code (false, true)}; a {@code (true, false)} release or a call to
+     * {@link #clearProcessing()} must be paired with a claim-waiter wake/drain,
+     * because neither method wakes parked waiters itself.
      *
      * @param expect The value expected for the flag
      * @param update The new value for the flag
      *
-     * @return {@code true} if successfully set
+     * @return {@code true} if the flag was successfully updated
      */
     public boolean compareAndSetProcessing(boolean expect, boolean update) {
         return processing.compareAndSet(expect, update);
@@ -433,7 +448,9 @@ public class QuicheStreamWrapper implements QuicStream {
 
 
     /**
-     * Clears the processing flag.
+     * Clears the processing flag. Does not wake parked claim waiters; callers
+     * releasing the claim must pair this with a claim-waiter wake/drain (or a
+     * teardown drain that balances their references).
      */
     public void clearProcessing() {
         processing.set(false);
@@ -488,9 +505,11 @@ public class QuicheStreamWrapper implements QuicStream {
 
 
     /**
-     * Checks if this stream has been concluded.
+     * Checks if this stream has been concluded: a FIN was enqueued/accepted,
+     * or conclusion was attempted when the stream was already terminal or the
+     * owning connection had been freed/closed and no FIN could be sent.
      *
-     * @return {@code true} if FIN was sent
+     * @return {@code true} if the stream is concluded best-effort
      */
     public boolean isConcluded() {
         return concluded;
@@ -577,10 +596,12 @@ public class QuicheStreamWrapper implements QuicStream {
         // a terminal condition; make the readiness hint visible before the
         // back-pointer is cleared.
         this.readPending = true;
-        // Drop the socket wrapper back-pointer alongside the endpoint
-        // bookkeeping that owns it: the wrapper is off the endpoint's maps by
-        // the time a stream reaches this state, and leaving the link would
-        // keep the pair alive past its usefulness.
+        // Drop the socket wrapper back-pointer to break the wrapper/stream
+        // cycle once the endpoint no longer owns the stream. Several close
+        // paths invoke this while the stream is still in the connection maps
+        // (and server-uni tombstones may remain until teardown), but those
+        // paths capture the wrapper before invoking this method and re-arm
+        // sweeps gate on the deregistered/freed flags before reading it.
         this.socketWrapper = null;
         // Release a write-interest latch abandoned by the close so the
         // connection's write re-arm index (re-arm sweep work set) stays

@@ -31,6 +31,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Set;
 
 import org.apache.juli.logging.Log;
@@ -98,22 +99,24 @@ public final class QuicheBindings {
 
     /**
      * Whether quiche (with the {@code ffi} feature symbols) could be loaded
-     * and every symbol this class resolves is present. A quiche build without
-     * the ffi feature exposes no C symbols at all and is rejected here,
+     * and every required symbol this class resolves is present. A quiche build
+     * without the ffi feature exposes no C symbols at all and is rejected here,
      * exactly like the OpenSSL probe rejects a libssl without QUIC APIs.
+     * The optional {@code recvmmsg} symbol is deliberately excluded: it has a
+     * plain-{@code recvmsg} fallback and is gated by {@link #RECV_MMSG}.
      * Computed (at the end of this class's static initialisation, below)
      * from the symbol failures recorded while the downcall handles were
-     * created: every symbol this class binds is probed by the very call that
-     * binds it, so the availability check and the bound-symbol set can never
-     * drift apart.
+     * created: every required symbol this class binds is probed by the very
+     * call that binds it, so the availability check and the bound-symbol set
+     * can never drift apart.
      */
     private static final boolean SYMBOLS_AVAILABLE;
 
     /**
-     * Symbols whose lookup or downcall binding failed during static
+     * Required symbols whose lookup or downcall binding failed during static
      * initialisation, populated by {@code createHandle()} and
-     * {@code createLibcHandle()}. Empty means every symbol this class binds
-     * is present in the loaded library.
+     * {@code createLibcHandle()}. Empty means every required symbol this class
+     * binds is present in the loaded library; optional symbols are excluded.
      */
     private static final Set<String> MISSING_SYMBOLS = new LinkedHashSet<>();
 
@@ -126,11 +129,22 @@ public final class QuicheBindings {
     private static final boolean ABI_COMPATIBLE;
 
     /**
-     * Whether the quiche transport is usable: every symbol this class
-     * resolves is present and the loaded library passed the ABI version gate
-     * (see {@link #QUICHE_ABI_SERIES} and {@link #QUICHE_MIN_VERSION}).
+     * Whether the quiche transport is usable: every required symbol this class
+     * resolves is present (optional {@code recvmmsg} excluded) and the loaded
+     * library passed the ABI version gate (see {@link #QUICHE_ABI_SERIES} and
+     * {@link #QUICHE_MIN_VERSION}).
      */
     static final boolean QUICHE_AVAILABLE;
+
+    /**
+     * Linux architectures whose UAPI uses the asm-generic/x86 values for
+     * {@code O_NONBLOCK}/{@code O_CLOEXEC}, {@code SOL_SOCKET}/{@code SO_*},
+     * and errno. MIPS, Alpha and PA-RISC override these values, so the
+     * transport is disabled there.
+     */
+    private static final Set<String> SUPPORTED_ARCHITECTURES = Set.of(
+            "amd64", "x86_64", "aarch64", "arm64", "riscv64",
+            "ppc64le", "ppc64");
 
     /**
      * The {@code quiche_version()} string, or {@code null} if unavailable.
@@ -204,9 +218,10 @@ public final class QuicheBindings {
     static final int QUICHE_SHUTDOWN_WRITE = 1;
 
     /**
-     * QUIC transport error code CONNECTION_REFUSED (RFC 9000 Section 6.2),
-     * used for server-side connection rejection before the handshake is
-     * established (where an application error code cannot be carried).
+     * QUIC transport error code CONNECTION_REFUSED (RFC 9000 Section 5.2.2
+     * server refusal; Section 20.1 transport error code table), used for
+     * server-side connection rejection before the handshake is established
+     * (where an application error code cannot be carried).
      */
     static final long QUICHE_TRANSPORT_CONNECTION_REFUSED = 0x02;
 
@@ -506,6 +521,8 @@ public final class QuicheBindings {
      */
     static int quiche_config_set_application_protos(MemorySegment config,
             MemorySegment protos, long protosLen) {
+        checkNonNullPointer(config, "config");
+        checkBuffer(protos, protosLen, "protos");
         try {
             return (int) quiche_config_set_application_protos$handle.invokeExact(config,
                     protos, protosLen);
@@ -707,11 +724,130 @@ public final class QuicheBindings {
      */
     private static void checkOutParam(MemorySegment segment, long minBytes,
             String name) {
+        requireSegment(segment, minBytes, name);
+    }
+
+
+    /**
+     * Validates that a Java segment is non-null, non-NULL and at least
+     * {@code minBytes} long.
+     *
+     * @param segment  The segment
+     * @param minBytes The minimum byte size
+     * @param name     The parameter name for the diagnostic
+     * @throws IllegalArgumentException If the segment is null/NULL or too small
+     */
+    private static void requireSegment(MemorySegment segment, long minBytes,
+            String name) {
         if (segment == null || segment.equals(MemorySegment.NULL) ||
                 segment.byteSize() < minBytes) {
             throw new IllegalArgumentException(name +
                     " must be a non-null segment of at least " + minBytes +
                     " byte(s)");
+        }
+    }
+
+
+    /**
+     * Validates the leading msghdr fields of a raw recvmsg/sendmsg call:
+     * non-negative lengths and non-NULL pointers whenever a name, iovec array
+     * or control buffer is referenced.
+     *
+     * @param msg  The msghdr segment
+     * @param name The parameter name for diagnostics
+     * @throws IllegalArgumentException If the segment is too small or a
+     *                                  referenced length/pointer is invalid
+     */
+    private static void validateMsghdr(MemorySegment msg, String name) {
+        requireSegment(msg, MSGHDR_LAYOUT.byteSize(), name);
+        long iovlen = msg.get(ValueLayout.JAVA_LONG, MSGHDR_IOVLEN);
+        if (iovlen < 0) {
+            throw new IllegalArgumentException(name + " msg_iovlen " +
+                    iovlen + " is negative");
+        }
+        if (iovlen > 0) {
+            checkNonNullPointer(msg.get(ValueLayout.ADDRESS, MSGHDR_IOV),
+                    name + ".msg_iov");
+        }
+        long controllen = msg.get(ValueLayout.JAVA_LONG, MSGHDR_CONTROLLEN);
+        if (controllen < 0) {
+            throw new IllegalArgumentException(name + " msg_controllen " +
+                    controllen + " is negative");
+        }
+        if (controllen > 0) {
+            checkNonNullPointer(msg.get(ValueLayout.ADDRESS, MSGHDR_CONTROL),
+                    name + ".msg_control");
+        }
+        int namelen = msg.get(ValueLayout.JAVA_INT, MSGHDR_NAMELEN);
+        if (namelen < 0) {
+            throw new IllegalArgumentException(name + " msg_namelen " +
+                    namelen + " is negative");
+        }
+        if (namelen > 0) {
+            checkNonNullPointer(msg.get(ValueLayout.ADDRESS, MSGHDR_NAME),
+                    name + ".msg_name");
+        }
+    }
+
+
+    /**
+     * Validates that an opaque native pointer is non-null and non-NULL. Its
+     * byte size is not checked because a pointer returned by a native downcall
+     * carries no Java span.
+     *
+     * @param pointer The native pointer
+     * @param name    The parameter name for the diagnostic
+     * @throws IllegalArgumentException If the pointer is null/NULL
+     */
+    private static void checkNonNullPointer(MemorySegment pointer, String name) {
+        if (pointer == null || pointer.equals(MemorySegment.NULL)) {
+            throw new IllegalArgumentException(name + " must be non-NULL");
+        }
+    }
+
+
+    /**
+     * Validates a pointer/length pair against the Java segment's byte size.
+     *
+     * @param segment The buffer segment
+     * @param length  The native length that will be passed alongside it
+     * @param name    The parameter name for the diagnostic
+     * @throws IllegalArgumentException If the segment is null/NULL or the
+     *                                  length is negative or beyond the segment
+     */
+    private static void checkBuffer(MemorySegment segment, long length,
+            String name) {
+        if (segment == null || segment.equals(MemorySegment.NULL)) {
+            throw new IllegalArgumentException(name + " must be non-NULL");
+        }
+        if (length < 0 || length > segment.byteSize()) {
+            throw new IllegalArgumentException(name + " length " + length +
+                    " is outside the buffer size " + segment.byteSize());
+        }
+    }
+
+
+    /**
+     * Validates the seed capacity stored in a header-info length slot against
+     * the corresponding output buffer.
+     *
+     * @param outBuf The header output buffer
+     * @param capSeg The checked 8-byte capacity segment
+     * @param name   The parameter name for the diagnostic
+     * @throws IllegalArgumentException If the output buffer is null/NULL or the
+     *                                  seeded capacity is negative or beyond it
+     */
+    private static void checkHeaderOutputBuffer(MemorySegment outBuf,
+            MemorySegment capSeg, String name) {
+        if (outBuf == null || outBuf.equals(MemorySegment.NULL)) {
+            throw new IllegalArgumentException(
+                    name + " must be a non-NULL buffer");
+        }
+        long cap = capSeg.get(ValueLayout.JAVA_LONG, 0);
+        if (cap < 0 || cap > outBuf.byteSize()) {
+            throw new IllegalArgumentException(name + " capacity " + cap +
+                    " is outside the output buffer size " +
+                    outBuf.byteSize());
         }
     }
 
@@ -737,7 +873,9 @@ public final class QuicheBindings {
      * when a packet's field exceeds the seeded capacity, and a seeded capacity
      * larger than the buffer itself would permit a native out-of-bounds write
      * (the seeded capacity is used to build the destination slice before the
-     * actual field length is copied).
+     * actual field length is copied). Because native writes the version/type
+     * and earlier fields before checking a later field's capacity, a return of
+     * {@code -1} can leave those earlier output fields already written.
      */
     static int quiche_header_info(MemorySegment buf, long bufLen, long dcil,
             MemorySegment version, MemorySegment type, MemorySegment scid,
@@ -748,6 +886,10 @@ public final class QuicheBindings {
         checkOutParam(scidLen, 8, "scidLen");
         checkOutParam(dcidLen, 8, "dcidLen");
         checkOutParam(tokenLen, 8, "tokenLen");
+        checkBuffer(buf, bufLen, "buf");
+        checkHeaderOutputBuffer(scid, scidLen, "scid");
+        checkHeaderOutputBuffer(dcid, dcidLen, "dcid");
+        checkHeaderOutputBuffer(token, tokenLen, "token");
         try {
             return (int) quiche_header_info$handle.invokeExact(buf, bufLen, dcil,
                     version, type, scid, scidLen, dcid, dcidLen, token, tokenLen);
@@ -791,6 +933,9 @@ public final class QuicheBindings {
      */
     static long quiche_negotiate_version(MemorySegment scid, long scidLen,
             MemorySegment dcid, long dcidLen, MemorySegment out, long outLen) {
+        checkBuffer(scid, scidLen, "scid");
+        checkBuffer(dcid, dcidLen, "dcid");
+        checkBuffer(out, outLen, "out");
         try {
             return (long) quiche_negotiate_version$handle.invokeExact(scid, scidLen,
                     dcid, dcidLen, out, outLen);
@@ -821,6 +966,18 @@ public final class QuicheBindings {
     static MemorySegment quiche_accept(MemorySegment scid, long scidLen,
             MemorySegment odcid, long odcidLen, MemorySegment local, int localLen,
             MemorySegment peer, int peerLen, MemorySegment config) {
+        checkBuffer(scid, scidLen, "scid");
+        if (odcid == null || odcid.equals(MemorySegment.NULL)) {
+            if (odcidLen != 0) {
+                throw new IllegalArgumentException(
+                        "odcid is NULL but odcidLen is " + odcidLen);
+            }
+        } else {
+            checkBuffer(odcid, odcidLen, "odcid");
+        }
+        requireSockaddrContract(local, localLen);
+        requireSockaddrContract(peer, peerLen);
+        checkNonNullPointer(config, "config");
         try {
             return (MemorySegment) quiche_accept$handle.invokeExact(scid, scidLen,
                     odcid, odcidLen, local, localLen, peer, peerLen, config);
@@ -860,10 +1017,7 @@ public final class QuicheBindings {
      */
     static long quiche_conn_recv(MemorySegment conn, MemorySegment buf, long bufLen,
             MemorySegment info) {
-        if (bufLen < 0 || bufLen > buf.byteSize()) {
-            throw new IllegalArgumentException("bufLen " + bufLen +
-                    " is outside the buffer size " + buf.byteSize());
-        }
+        checkBuffer(buf, bufLen, "buf");
         checkOutParam(info, RECV_INFO_SIZE, "info");
         try {
             return (long) quiche_conn_recv$handle.invokeExact(conn, buf, bufLen, info);
@@ -886,10 +1040,7 @@ public final class QuicheBindings {
      */
     static long quiche_conn_send(MemorySegment conn, MemorySegment out, long outLen,
             MemorySegment outInfo) {
-        if (outLen < 0 || outLen > out.byteSize()) {
-            throw new IllegalArgumentException("outLen " + outLen +
-                    " is outside the buffer size " + out.byteSize());
-        }
+        checkBuffer(out, outLen, "out");
         checkOutParam(outInfo, SEND_INFO_SIZE, "outInfo");
         try {
             return (long) quiche_conn_send$handle.invokeExact(conn, out, outLen, outInfo);
@@ -1033,6 +1184,15 @@ public final class QuicheBindings {
      */
     static int quiche_conn_close(MemorySegment conn, boolean app, long err,
             MemorySegment reason, long reasonLen) {
+        checkNonNullPointer(conn, "conn");
+        if (reason == null || reason.equals(MemorySegment.NULL)) {
+            if (reasonLen != 0) {
+                throw new IllegalArgumentException(
+                        "NULL reason requires reasonLen == 0, got " + reasonLen);
+            }
+        } else {
+            checkBuffer(reason, reasonLen, "reason");
+        }
         try {
             return (int) quiche_conn_close$handle.invokeExact(conn, app, err, reason,
                     reasonLen);
@@ -1326,10 +1486,7 @@ public final class QuicheBindings {
      */
     static long quiche_conn_stream_recv(MemorySegment conn, long streamId,
             MemorySegment out, long bufLen, MemorySegment fin, MemorySegment errorCode) {
-        if (bufLen < 0 || bufLen > out.byteSize()) {
-            throw new IllegalArgumentException("bufLen " + bufLen +
-                    " is outside the buffer size " + out.byteSize());
-        }
+        checkBuffer(out, bufLen, "out");
         checkOutParam(fin, 1, "fin");
         checkOutParam(errorCode, 8, "errorCode");
         try {
@@ -1567,8 +1724,8 @@ public final class QuicheBindings {
      * {@code recvmsg} would deliver, GRO coalescing included, so the
      * {@code MSGHDR_*} offsets apply unchanged to a slot's leading bytes.
      */
-    static final long MMSGHDR_SIZE = 64;
-    static final long MMSGHDR_MSGLEN = 56;
+    static final long MMSGHDR_MSGLEN = MSGHDR_LAYOUT.byteSize();
+    static final long MMSGHDR_SIZE = MMSGHDR_MSGLEN + 8;
 
     /**
      * {@code struct iovec} (Linux LP64, 16 bytes).
@@ -1589,7 +1746,7 @@ public final class QuicheBindings {
 
     // Scratch block layout used by the datagram helpers below.
     static final long SCRATCH_MSGHDR = 0;
-    static final long SCRATCH_IOV = 56;
+    static final long SCRATCH_IOV = MSGHDR_LAYOUT.byteSize();
     // Control-buffer capacity: sized for the control messages one receive
     // can carry with the socket options this endpoint enables
     // (IP_RECVPKTINFO/IPV6_RECVPKTINFO - one pktinfo cmsg per datagram,
@@ -1601,22 +1758,43 @@ public final class QuicheBindings {
     // receive, which this buffer would silently truncate: enlarge it (and
     // SCRATCH_SIZE) together with such an option.
     static final long CMSG_SPACE = 96;
-    static final long SCRATCH_CMSG = 72;
-    static final long SCRATCH_SIZE = 168;
-
-    /**
-     * Batch scratch layout for {@link #sendSegmentedDatagram}: msghdr, then
-     * the iovec array (GSO_MAX_BATCH entries), then the control buffer.
-     */
-    static final long BATCH_IOVS = 56;
-    static final long BATCH_CMSG = 184;
-    static final long BATCH_SCRATCH_SIZE = BATCH_CMSG + CMSG_SPACE;
+    static final long SCRATCH_CMSG = SCRATCH_IOV + IOVEC_LAYOUT.byteSize();
+    static final long SCRATCH_SIZE = SCRATCH_CMSG + CMSG_SPACE;
 
     /**
      * Largest number of packets the send loop batches into one segmented
      * {@code sendmsg} (one iovec per packet).
      */
     static final int GSO_MAX_BATCH = 8;
+
+    /**
+     * Batch scratch layout for {@link #sendSegmentedDatagram}: msghdr, then
+     * the iovec array (GSO_MAX_BATCH entries), then the control buffer.
+     */
+    static final long BATCH_IOVS = MSGHDR_LAYOUT.byteSize();
+    static final long BATCH_CMSG =
+            BATCH_IOVS + GSO_MAX_BATCH * IOVEC_LAYOUT.byteSize();
+    static final long BATCH_SCRATCH_SIZE = BATCH_CMSG + CMSG_SPACE;
+
+    static {
+        // Explicit (assertion-independent) guard tying the derived scratch and
+        // batch offsets to the pinned Linux LP64 layouts. A mismatch here would
+        // corrupt native recvmsg/sendmsg structures.
+        if (MSGHDR_LAYOUT.byteSize() != 56 || IOVEC_LAYOUT.byteSize() != 16 ||
+                CMSG_HEADER_SIZE != 16 || CMSG_DATA_OFFSET != 16 ||
+                CMSG_SPACE != 96 || MMSGHDR_MSGLEN != MSGHDR_LAYOUT.byteSize() ||
+                MMSGHDR_SIZE != 64 || SCRATCH_IOV != MSGHDR_LAYOUT.byteSize() ||
+                SCRATCH_CMSG != SCRATCH_IOV + IOVEC_LAYOUT.byteSize() ||
+                SCRATCH_SIZE != SCRATCH_CMSG + CMSG_SPACE ||
+                BATCH_IOVS != MSGHDR_LAYOUT.byteSize() ||
+                BATCH_CMSG != BATCH_IOVS +
+                        GSO_MAX_BATCH * IOVEC_LAYOUT.byteSize() ||
+                BATCH_SCRATCH_SIZE != BATCH_CMSG + CMSG_SPACE ||
+                RECV_INFO_SIZE != 32 || SEND_INFO_SIZE != 288) {
+            throw new AssertionError(
+                    "quiche Linux LP64 scratch/layout invariant failed");
+        }
+    }
 
     /**
      * Returns the byte size a control message with the given payload
@@ -1711,6 +1889,7 @@ public final class QuicheBindings {
      * {@code int bind(int sockfd, const struct sockaddr *addr, socklen_t len)}
      */
     static int bind(int sockfd, MemorySegment addr, int len) {
+        checkBuffer(addr, len, "addr");
         try {
             return (int) bind$handle.invokeExact(sockfd, addr, len);
         } catch (Throwable t) {
@@ -1730,6 +1909,16 @@ public final class QuicheBindings {
      * *addrlen)}
      */
     static int getsockname(int sockfd, MemorySegment addr, MemorySegment addrlen) {
+        if (addr == null || addr.equals(MemorySegment.NULL)) {
+            throw new IllegalArgumentException("addr must be non-NULL");
+        }
+        requireSegment(addrlen, 4, "addrlen");
+        int length = addrlen.get(ValueLayout.JAVA_INT, 0);
+        if (length < 0 || length > addr.byteSize()) {
+            throw new IllegalArgumentException("addrlen " + length +
+                    " is outside the sockaddr buffer size " +
+                    addr.byteSize());
+        }
         try {
             return (int) getsockname$handle.invokeExact(sockfd, addr, addrlen);
         } catch (Throwable t) {
@@ -1751,6 +1940,7 @@ public final class QuicheBindings {
      */
     static int setsockopt(int sockfd, int level, int optname, MemorySegment optval,
             int optlen) {
+        checkBuffer(optval, optlen, "optval");
         try {
             return (int) setsockopt$handle.invokeExact(sockfd, level, optname, optval, optlen);
         } catch (Throwable t) {
@@ -1829,6 +2019,19 @@ public final class QuicheBindings {
      * {@code int poll(struct pollfd *fds, nfds_t nfds, int timeout)}
      */
     static int poll(MemorySegment fds, long nfds, int timeout) {
+        if (nfds < 0) {
+            throw new IllegalArgumentException(
+                    "nfds must be non-negative: " + nfds);
+        }
+        if (fds == null || fds.equals(MemorySegment.NULL)) {
+            throw new IllegalArgumentException("fds must be non-NULL");
+        }
+        long required = nfds * 8L;
+        if (required < 0 || required > fds.byteSize()) {
+            throw new IllegalArgumentException("nfds " + nfds +
+                    " requires " + required + " bytes but fds has " +
+                    fds.byteSize());
+        }
         try {
             return (int) poll$handle.invokeExact(fds, nfds, timeout);
         } catch (Throwable t) {
@@ -1863,6 +2066,7 @@ public final class QuicheBindings {
      * {@code ssize_t read(int fd, void *buf, size_t count)}
      */
     static long read(int fd, MemorySegment buf, long count) {
+        checkBuffer(buf, count, "buf");
         try {
             return (long) read$handle.invokeExact(fd, buf, count);
         } catch (Throwable t) {
@@ -1880,6 +2084,7 @@ public final class QuicheBindings {
      * {@code ssize_t write(int fd, const void *buf, size_t count)}
      */
     static long write(int fd, MemorySegment buf, long count) {
+        checkBuffer(buf, count, "buf");
         try {
             return (long) write$handle.invokeExact(fd, buf, count);
         } catch (Throwable t) {
@@ -1897,6 +2102,7 @@ public final class QuicheBindings {
      * {@code ssize_t recvmsg(int sockfd, struct msghdr *msg, int flags)}
      */
     static long recvmsg(int sockfd, MemorySegment msg, int flags) {
+        validateMsghdr(msg, "msg");
         try {
             return (long) recvmsg$handle.invokeExact(sockfd, msg, flags);
         } catch (Throwable t) {
@@ -1914,6 +2120,7 @@ public final class QuicheBindings {
      * {@code ssize_t sendmsg(int sockfd, const struct msghdr *msg, int flags)}
      */
     static long sendmsg(int sockfd, MemorySegment msg, int flags) {
+        validateMsghdr(msg, "msg");
         try {
             return (long) sendmsg$handle.invokeExact(sockfd, msg, flags);
         } catch (Throwable t) {
@@ -1945,6 +2152,11 @@ public final class QuicheBindings {
      * @return Message count (1 to {@code vlen}), or -1 with errno set
      */
     static int recvmmsg(int sockfd, MemorySegment msgvec, int vlen, int flags) {
+        if (vlen < 0) {
+            throw new IllegalArgumentException(
+                    "vlen must be non-negative: " + vlen);
+        }
+        requireSegment(msgvec, (long) vlen * MMSGHDR_SIZE, "msgvec");
         try {
             return (int) recvmmsg$handle.invokeExact(sockfd, msgvec, vlen, flags,
                     MemorySegment.NULL);
@@ -1967,7 +2179,9 @@ public final class QuicheBindings {
      * @param fd        The UDP socket
      * @param buf       The receive buffer
      * @param bufLen    The receive buffer size
-     * @param scratch   Confined scratch block (SCRATCH_SIZE bytes)
+     * @param scratch   Poll-thread-confined scratch block (SCRATCH_SIZE bytes);
+     *                  may come from a shared arena and must only be accessed
+     *                  under the endpoint's native-access confinement rules
      * @param from      Storage for the peer sockaddr (128 bytes)
      * @param to        Storage for the local sockaddr written from the PKTINFO
      *                  cmsg (128 bytes; at most 28 written)
@@ -1984,12 +2198,17 @@ public final class QuicheBindings {
     static long recvDatagram(int fd, MemorySegment buf, int bufLen,
             MemorySegment scratch, MemorySegment from, MemorySegment to,
             MemorySegment toLenOut, int[] groSegOut) {
-        if (bufLen < 0 || bufLen > buf.byteSize()) {
-            // A negative length would be sign-extended into the unsigned iovec
-            // length (the kernel would write far past the caller's buffer),
-            // and a length beyond the segment is equally unsafe.
-            throw new IllegalArgumentException("bufLen " + bufLen +
-                    " is outside the buffer size " + buf.byteSize());
+        // A negative length would be sign-extended into the unsigned iovec
+        // length (the kernel would write far past the caller's buffer), and a
+        // length beyond the segment is equally unsafe.
+        checkBuffer(buf, bufLen, "buf");
+        requireSegment(scratch, SCRATCH_SIZE, "scratch");
+        requireSegment(from, SOCKADDR_STORAGE_SIZE, "from");
+        requireSegment(to, SOCKADDR_STORAGE_SIZE, "to");
+        requireSegment(toLenOut, 4, "toLenOut");
+        if (groSegOut == null || groSegOut.length < 1) {
+            throw new IllegalArgumentException(
+                    "groSegOut must be a non-null int array of at least 1 element");
         }
         MemorySegment msg = scratch.asSlice(SCRATCH_MSGHDR, MSGHDR_LAYOUT.byteSize());
         MemorySegment iov = scratch.asSlice(SCRATCH_IOV, IOVEC_LAYOUT.byteSize());
@@ -2023,10 +2242,12 @@ public final class QuicheBindings {
 
 
     /**
-     * Reports receive truncation flags in a {@code struct msghdr} (or the
-     * leading header of a {@code struct mmsghdr} slot). A truncated control
-     * buffer can hide the local address/GRO segment size; truncated data means
-     * the datagram was larger than the receive buffer.
+     * Logs receive truncation flags in a {@code struct msghdr} (or the leading
+     * header of a {@code struct mmsghdr} slot) at debug level. It does not
+     * return or report the flags to the caller; endpoint callers rely on their
+     * separate length clamps. A truncated control buffer can hide the local
+     * address/GRO segment size; truncated data means the datagram was larger
+     * than the receive buffer.
      *
      * @param msg       The msghdr/mmsghdr slot
      * @param operation The receive call name for the diagnostic
@@ -2061,6 +2282,19 @@ public final class QuicheBindings {
      */
     static void parseRecvCmsgs(MemorySegment cbuf, long controllen,
             MemorySegment to, MemorySegment toLenOut, int[] groSegOut) {
+        if (cbuf == null || cbuf.equals(MemorySegment.NULL)) {
+            throw new IllegalArgumentException("cbuf must be non-NULL");
+        }
+        if (controllen < 0 || controllen > cbuf.byteSize()) {
+            throw new IllegalArgumentException("controllen " + controllen +
+                    " is outside the control buffer size " + cbuf.byteSize());
+        }
+        requireSegment(to, 28, "to");
+        requireSegment(toLenOut, 4, "toLenOut");
+        if (groSegOut == null || groSegOut.length < 1) {
+            throw new IllegalArgumentException(
+                    "groSegOut must be a non-null int array of at least 1 element");
+        }
         groSegOut[0] = 0;
         toLenOut.set(ValueLayout.JAVA_INT, 0, 0);
         long off = 0;
@@ -2135,18 +2369,22 @@ public final class QuicheBindings {
      * @param toLen   Destination sockaddr length
      * @param from    Source sockaddr, or {@code null} / NULL to let the
      *                kernel choose
-     * @param scratch Confined scratch block (SCRATCH_SIZE bytes)
+     * @param scratch Poll-thread-confined scratch block (SCRATCH_SIZE bytes);
+     *                may come from a shared arena and must only be accessed
+     *                under the endpoint's native-access confinement rules
      *
      * @return The number of bytes sent, or {@code -1} with errno set
      */
     static long sendDatagram(int fd, MemorySegment buf, int bufLen,
             MemorySegment to, int toLen, MemorySegment from, MemorySegment scratch) {
-        if (bufLen < 0 || bufLen > buf.byteSize()) {
-            // A negative length would be sign-extended into the unsigned iovec
-            // length (a huge native read), and a length beyond the segment
-            // would read past the caller's buffer.
-            throw new IllegalArgumentException("bufLen " + bufLen +
-                    " is outside the buffer size " + buf.byteSize());
+        // A negative length would be sign-extended into the unsigned iovec
+        // length (a huge native read), and a length beyond the segment would
+        // read past the caller's buffer.
+        checkBuffer(buf, bufLen, "buf");
+        requireSegment(scratch, SCRATCH_SIZE, "scratch");
+        requireSendSockaddr(to, toLen, "to");
+        if (from != null && !from.equals(MemorySegment.NULL)) {
+            requireSegment(from, 28, "from");
         }
         MemorySegment msg = scratch.asSlice(SCRATCH_MSGHDR, MSGHDR_LAYOUT.byteSize());
         MemorySegment iov = scratch.asSlice(SCRATCH_IOV, IOVEC_LAYOUT.byteSize());
@@ -2235,13 +2473,24 @@ public final class QuicheBindings {
      * @param to       Destination sockaddr
      * @param toLen    Destination sockaddr length
      * @param from     Source sockaddr to pin, or {@code null}
-     * @param scratch  Confined batch scratch block (BATCH_SCRATCH_SIZE bytes)
+     * @param scratch  Poll-thread-confined batch scratch block
+     *                 (BATCH_SCRATCH_SIZE bytes); may come from a shared arena
+     *                 and must only be accessed under the endpoint's
+     *                 native-access confinement rules
      *
      * @return The number of bytes sent, or {@code -1} with errno set
      */
     static long sendSegmentedDatagram(int fd, MemorySegment base, int[] lens,
             int count, int stride, int segSize, MemorySegment to, int toLen,
             MemorySegment from, MemorySegment scratch) {
+        if (base == null || base.equals(MemorySegment.NULL)) {
+            throw new IllegalArgumentException("base must be non-NULL");
+        }
+        requireSegment(scratch, BATCH_SCRATCH_SIZE, "scratch");
+        requireSendSockaddr(to, toLen, "to");
+        if (from != null && !from.equals(MemorySegment.NULL)) {
+            requireSegment(from, 28, "from");
+        }
         // Defend the documented batch preconditions: an over-large count would
         // write iovecs past the batch scratch, and a zero count would issue a
         // degenerate zero-length segmented sendmsg.
@@ -2278,6 +2527,10 @@ public final class QuicheBindings {
             if (len < 0 || slot + len > baseSize) {
                 throw new IllegalArgumentException("packet " + i +
                         " length " + len + " does not fit the staging region");
+            }
+            if (len > segSize) {
+                throw new IllegalArgumentException("packet " + i +
+                        " length " + len + " exceeds segSize " + segSize);
             }
             // A segmented batch is only valid when every packet except the
             // final one is exactly segSize bytes: the kernel splits the whole
@@ -2491,9 +2744,28 @@ public final class QuicheBindings {
      *         contract (a NULL address, a foreign family, or a length that
      *         does not match the stored family)
      */
+    private static void requireSendSockaddr(MemorySegment sa, int len,
+            String name) {
+        if (sa == null || sa.equals(MemorySegment.NULL)) {
+            throw new IllegalArgumentException(
+                    name + " sockaddr must be non-NULL");
+        }
+        if (len < 0 || len > sa.byteSize()) {
+            throw new IllegalArgumentException(name + " sockaddr length " +
+                    len + " is outside the sockaddr buffer size " +
+                    sa.byteSize());
+        }
+        if (len > SOCKADDR_STORAGE_SIZE) {
+            throw new IllegalArgumentException(name + " sockaddr length " +
+                    len + " exceeds sockaddr_storage size " +
+                    SOCKADDR_STORAGE_SIZE);
+        }
+    }
+
+
     static void requireSockaddrContract(MemorySegment sa, int len) {
         int expected;
-        if (sa.equals(MemorySegment.NULL)) {
+        if (sa == null || sa.equals(MemorySegment.NULL)) {
             // No bound quiche entry point tolerates a NULL sockaddr:
             // quiche_accept and quiche_conn_recv convert both addresses with
             // the non-optional std_addr_from_c, which dereferences the stored
@@ -2504,6 +2776,11 @@ public final class QuicheBindings {
             throw new IllegalArgumentException(
                     "NULL sockaddr is not accepted by any bound quiche entry point");
         }
+        if (sa.byteSize() < 2) {
+            throw new IllegalArgumentException(
+                    "sockaddr segment must hold at least the 2-byte family: " +
+                            sa.byteSize());
+        }
         short family = sa.get(ValueLayout.JAVA_SHORT, 0);
         if (family == AF_INET) {
             expected = 16;
@@ -2512,6 +2789,12 @@ public final class QuicheBindings {
         } else {
             throw new IllegalArgumentException(
                     "Address family " + family + " would abort the JVM in quiche's std_addr_from_c");
+        }
+        if (sa.byteSize() < expected) {
+            throw new IllegalArgumentException(
+                    "sockaddr segment size " + sa.byteSize() +
+                    " is smaller than the " + expected + " bytes required for family " +
+                    family);
         }
         if (len != expected) {
             throw new IllegalArgumentException("sockaddr length " + len +
@@ -2584,7 +2867,11 @@ public final class QuicheBindings {
         // corrupts native memory instead of failing cleanly.
         boolean linux = System.getProperty("os.name", "").startsWith("Linux");
         boolean lp64 = ValueLayout.ADDRESS.byteSize() == 8;
-        QUICHE_AVAILABLE = SYMBOLS_AVAILABLE && ABI_COMPATIBLE && linux && lp64;
+        String arch = System.getProperty("os.arch", "")
+                .toLowerCase(Locale.ENGLISH);
+        boolean supportedArch = SUPPORTED_ARCHITECTURES.contains(arch);
+        QUICHE_AVAILABLE = SYMBOLS_AVAILABLE && ABI_COMPATIBLE && linux &&
+                lp64 && supportedArch;
         if (!SYMBOLS_AVAILABLE) {
             log.warn(sm.getString("quicheBindings.missingSymbols",
                     String.join(", ", MISSING_SYMBOLS)));
@@ -2597,11 +2884,16 @@ public final class QuicheBindings {
             log.warn(sm.getString("quicheBindings.unsupportedAddressSize",
                     String.valueOf(ValueLayout.ADDRESS.byteSize())));
         }
+        if (!supportedArch) {
+            log.warn(sm.getString("quicheBindings.unsupportedArch", arch,
+                    String.join(", ", SUPPORTED_ARCHITECTURES)));
+        }
     }
 
     /**
-     * Scratch allocation helper: allocates a confined scratch block for the
-     * datagram helpers.
+     * Scratch allocation helper: allocates a poll-thread-confined scratch block
+     * for the datagram helpers. The endpoint may supply a shared arena; access
+     * must still be serialized under its native-access confinement rules.
      *
      * @param arena The arena to allocate from
      *
@@ -2711,7 +3003,14 @@ public final class QuicheBindings {
                 }
             } catch (Throwable t) {
                 // Any probe surprise: both features off, every path behaves as
-                // before they existed.
+                // before they existed. Surface Errors at warn and other probe
+                // surprises at debug so a binding failure is distinguishable
+                // from a kernel that lacks GSO/GRO.
+                if (t instanceof Error) {
+                    log.warn(sm.getString("quicheBindings.gsoProbeFailed"), t);
+                } else if (log.isDebugEnabled()) {
+                    log.debug(sm.getString("quicheBindings.gsoProbeFailed"), t);
+                }
                 gso = false;
                 gro = false;
             }

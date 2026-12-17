@@ -144,7 +144,8 @@ public class Ngtcp2StreamWrapper implements QuicStream {
     private final AtomicBoolean processing = new AtomicBoolean(false);
 
     /**
-     * Whether this stream has been concluded (FIN sent).
+     * Whether this stream has been concluded (FIN sent, or a reset substituted
+     * when the FIN could not be sent within the write timeout).
      */
     private volatile boolean concluded;
 
@@ -311,11 +312,13 @@ public class Ngtcp2StreamWrapper implements QuicStream {
 
     /**
      * Whether the stream's pre-read buffer currently holds bytes. The buffer
-     * contents are confined to the poll thread (all mutations happen on the
-     * poll thread via {@code onPollThread} hops); the read lock guards the
-     * wrapper's separate socket buffer, not this pre-read buffer. The probe is
-     * called from the poll-thread re-arm sweeps and from worker-thread read
-     * waits. The position read is a racy but indivisible hint with no
+     * contents are confined to the poll thread (mutated directly by endpoint
+     * poll-thread drains and by wrapper reads run through {@code onPollThread}
+     * hops); the read lock guards the wrapper's separate socket buffer, not
+     * this pre-read buffer. The probe is called from the poll-thread re-arm
+     * sweeps, from worker-thread read waits, and from the wrapper's
+     * buffered-read probe used by HTTP/3. The position read is a racy but
+     * indivisible hint with no
      * happens-before guarantee; correctness does not depend on it: parked
      * waiters are covered by the poll thread's level-trigger re-arm sweeps and
      * signalling, and cross-thread probes that gate on {@code ReadState.FINISHED}
@@ -382,12 +385,18 @@ public class Ngtcp2StreamWrapper implements QuicStream {
 
 
     /**
-     * Atomically sets the processing flag if currently not processing.
+     * Atomically compares and sets the processing flag: updates it from
+     * {@code expect} to {@code update} when the current value is
+     * {@code expect}. Callers conventionally claim the flag with
+     * {@code (false, true)}; a {@code (true, false)} release must be paired
+     * with a wake of parked claim waiters (see {@code scheduleStreamDispatch}
+     * and {@code wakeClaimWaiters}), because neither this method nor
+     * {@link #clearProcessing()} wakes them itself.
      *
      * @param expect The value expected for the flag
      * @param update The new value for the flag
      *
-     * @return {@code true} if successfully set
+     * @return {@code true} if the flag was successfully updated
      */
     public boolean compareAndSetProcessing(boolean expect, boolean update) {
         return processing.compareAndSet(expect, update);
@@ -427,8 +436,9 @@ public class Ngtcp2StreamWrapper implements QuicStream {
 
     /**
      * Takes one pending claim-retry task, or {@code null} when none is
-     * waiting. The releaser (or teardown) polls until empty and re-submits
-     * each waiter to the poll thread.
+     * waiting. The releaser polls until empty and re-submits each waiter to
+     * the poll thread; teardown paths poll until empty and drop the waiters,
+     * balancing their active-handler references.
      *
      * @return The next waiter, or {@code null}
      */
@@ -583,10 +593,13 @@ public class Ngtcp2StreamWrapper implements QuicStream {
      */
     public void setDeregistered() {
         this.deregistered = true;
-        // Drop the socket wrapper back-pointer alongside the endpoint
-        // bookkeeping that owns it: the wrapper is off the endpoint's maps by
-        // the time a stream reaches this state, and leaving the link would
-        // keep the pair alive past its usefulness.
+        // Drop the socket wrapper back-pointer to break the wrapper/stream
+        // cycle once the endpoint no longer owns the stream. Some close paths
+        // and connection teardown remove the stream from the endpoint's maps
+        // after invoking this method, but they capture the pointer locally
+        // first and re-arm sweeps gate on the deregistered/freed flags before
+        // reading it, so the transient map entry cannot dereference a cleared
+        // back-pointer.
         this.socketWrapper = null;
         // Release a write-interest latch abandoned by the close so the
         // connection's write re-arm index (re-arm sweep work set) stays

@@ -147,8 +147,9 @@ public interface QuicStream {
      * pending bytes are {@code [position, limit)}. The buffer is owned by the
      * transport; readers must not mutate it in any way - position, limit,
      * mark or contents - because the transport still has to send exactly the
-     * bytes in {@code [position, limit)}; reading must use only relative or
-     * absolute {@code get()} and {@code remaining()}. Consuming bytes is done
+     * bytes in {@code [position, limit)}; reading must use only non-mutating
+     * operations such as relative or absolute {@code get()}, {@code remaining()}
+     * and {@code hasRemaining()}. Consuming bytes is done
      * by the transport's write path, not by the caller. The buffer is the
      * transport's live object: its position/limit may change between calls and
      * callers must not cache the reference across a write. The transport must

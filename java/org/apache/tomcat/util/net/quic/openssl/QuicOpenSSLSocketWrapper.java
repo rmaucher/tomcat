@@ -73,11 +73,11 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
     private final QuicOpenSSLEndpoint endpoint;
 
     /**
-     * Lazily created SSL support. Not synchronized: the dispatch machinery
-     * serialises getSslSupport() calls per stream today (so the benign race
-     * only ever creates one instance), but the field is volatile so a
-     * reference published by one thread is visible to another if that
-     * serialisation ever weakens.
+     * Lazily created SSL support. Not synchronized: calls are serialised per
+     * stream by the dispatch claim today, but if that serialisation ever
+     * weakens, concurrent first calls can each construct a QuicSSLSupport (one
+     * discarded). The object is stateless and the field is volatile for safe
+     * publication of whichever instance wins.
      */
     private volatile QuicSSLSupport sslSupport;
 
@@ -206,15 +206,14 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
      * A freed stream's {@code SSL*} may already be back in the allocator, so
      * touching it is the use-after-free class of bug this guard prevents.
      * <p>
-     * This is the wrapper-side entry guard; the endpoint-side equivalent is
-     * {@code QuicOpenSSLEndpoint.isStreamLive()}, which additionally rejects a
-     * closed or freed connection because endpoint poll paths can be reached
-     * for streams whose connection is going away. Callers translate a
-     * {@code null} result into their own contract: read paths throw
-     * {@code EOFException}, write paths throw {@code IOException}, and
-     * best-effort paths ({@code concludeStream}, {@code resetStream})
-     * return silently. A transport-level stream that has been freed or
-     * deregistered is reported as no live stream.
+     * This is the wrapper-side entry guard and matches the endpoint-side
+     * equivalent {@code QuicOpenSSLEndpoint.isStreamLive()}: a closed, freed
+     * or sticky-free-failed connection is rejected as well as a freed or
+     * deregistered stream. Callers translate a {@code null} result into their
+     * own contract: read paths throw {@code EOFException}, write paths throw
+     * {@code IOException}, and best-effort paths ({@code concludeStream},
+     * {@code resetStream}) return silently. A transport-level stream that has
+     * been freed or deregistered is reported as no live stream.
      *
      * @return the live stream, or {@code null} if its {@code SSL*} must not be
      *         touched
@@ -225,9 +224,11 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
             return null;
         }
         QuicConnectionWrapper conn = stream.getConnection();
-        if (conn != null && conn.hasConnectionFreeFailure()) {
-            // The connection SSL_free() failed and may have partially run; the
-            // stream SSL must not be driven through a partially freed parent.
+        if (conn != null && (conn.isClosed() || conn.isFreed() ||
+                conn.hasConnectionFreeFailure())) {
+            // The connection is closing/freed, or its SSL_free() failed and may
+            // have partially run; the stream SSL must not be driven through a
+            // closed or partially freed parent.
             return null;
         }
         MemorySegment ssl = stream.getSsl();
@@ -256,9 +257,14 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
      * queued and the caller blocks until the poll loop has executed it
      * (see {@link QuicOpenSSLEndpoint#callOnPollThread}).
      *
-     * <p>The task must be a single fast operation (one native call or one
-     * poll-set mutation) and must never block: the poll thread is the only
-     * thread that drains the queue, so a blocking task would deadlock.</p>
+     * <p>The task must be short and non-blocking: the poll thread is the only
+     * thread that drains the queue, so a blocking task would deadlock. Native
+     * calls and copies must stay bounded; several current tasks perform a
+     * small fixed sequence of native calls (read/write validation and staging,
+     * reset retries, close bookkeeping) and the peer-certificate hop loops over
+     * the certificate chain and copies DER bytes, bounded by OpenSSL's
+     * certificate-list handshake limit and {@link #MAX_PEER_CERT_BYTES}. X.509
+     * parsing is deliberately performed on the calling thread.</p>
      *
      * @param task The native operation to run on the poll thread
      * @return The task's result
@@ -567,9 +573,14 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
             // poll-thread hop. This probe is consumed by the async-reader
             // readiness check.
             QuicStream stream = getQuicStream();
-            if (stream instanceof QuicStreamWrapper quicStream &&
-                    quicStream.getReadState() == QuicStream.ReadState.FINISHED) {
-                return true;
+            if (stream instanceof QuicStreamWrapper quicStream) {
+                QuicStream.ReadState state = quicStream.getReadState();
+                if (state == QuicStream.ReadState.FINISHED ||
+                        state == QuicStream.ReadState.RESET_LOCAL ||
+                        state == QuicStream.ReadState.RESET_REMOTE ||
+                        state == QuicStream.ReadState.CONN_CLOSED) {
+                    return true;
+                }
             }
             // The probe itself may discover EOF (fillReadBuffer() returns -1
             // and leaves the stream FINISHED). SocketWrapperBase.isReadyForRead()
@@ -845,8 +856,11 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
         }
         // Share the endpoint's native read/error kernel. It sets the stream's
         // read state (including FINISHED for SSL_ERROR_ZERO_RETURN), throws
-        // IOException for hard native read failures and returns 0 only for a
-        // retryable would-block or a terminal stream state.
+        // IOException for hard native read failures, and returns 0 on a
+        // retryable would-block. This method itself returns 0 when existing
+        // buffered bytes must be served first or the read buffer is full,
+        // returns -1 for FINISHED, and throws EOFException for
+        // RESET_LOCAL/RESET_REMOTE/CONN_CLOSED or hard native errors.
         int read = QuicOpenSSLEndpoint.drainStreamInto(stream, ssl, readBuf);
         if (read > 0) {
             return read;
@@ -1136,10 +1150,12 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
                 ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(blockingWriteTimeoutMs())
                 : 0L;
         // Copied once per doWrite() call, not once per retry iteration: every
-        // retry sends a slice of this immutable snapshot. Copying the whole
-        // remaining buffer on each iteration made repeated flow-control
-        // retries of a large write O(n^2) in heap copying. An abandoned hop
-        // still reads stable bytes from this snapshot.
+        // retry within this call sends a slice of this immutable snapshot,
+        // avoiding O(n^2) heap copying inside the loop. A non-blocking flush
+        // retry re-enters doWrite() on a later poll sweep and copies the
+        // remaining buffer again; HTTP/3's bounded frame/handler staging sizes
+        // cap that per-frame work. An abandoned hop still reads stable bytes
+        // from this snapshot.
         ByteBuffer snapshot = null;
         int snapshotBase = 0;
         while (true) {
@@ -1309,9 +1325,10 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
             throw new EOFException(sm.getString("socketWrapper.quicStreamClosed"));
         }
         QuicConnectionWrapper conn = stream.getConnection();
-        if (conn != null && conn.hasConnectionFreeFailure()) {
-            // The connection SSL_free() failed and may have partially run; do
-            // not touch a stream SSL that still references it.
+        if (conn != null && (conn.isClosed() || conn.isFreed() ||
+                conn.hasConnectionFreeFailure())) {
+            // The connection is closing/freed, or its SSL_free() failed and may
+            // have partially run; do not touch a stream SSL that references it.
             throw new EOFException(sm.getString("socketWrapper.quicStreamClosed"));
         }
         MemorySegment ssl = stream.getSsl();
@@ -1784,6 +1801,14 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
     private static class QuicSSLSupport implements SSLSupport {
         private final QuicOpenSSLSocketWrapper wrapper;
 
+        /**
+         * Defensive per-certificate DER copy ceiling matching OpenSSL's default
+         * certificate-list handshake limit (100 KiB). A larger length can only
+         * come from a broken binding or a trusted configuration that raised the
+         * native handshake limit.
+         */
+        private static final int MAX_PEER_CERT_BYTES = 102400;
+
 
         private QuicSSLSupport(QuicOpenSSLSocketWrapper wrapper) {
             this.wrapper = wrapper;
@@ -1932,7 +1957,13 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
                                     MemorySegment outPtr = localArena.allocate(ValueLayout.ADDRESS);
                                     outPtr.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
                                     int derLen = openssl_h.i2d_X509(x509, outPtr);
-                                    if (derLen <= 0) {
+                                    MemorySegment derBuf =
+                                            outPtr.get(ValueLayout.ADDRESS, 0);
+                                    if (derLen <= 0 || derBuf.equals(MemorySegment.NULL)) {
+                                        if (!derBuf.equals(MemorySegment.NULL)) {
+                                            openssl_h.CRYPTO_free(derBuf,
+                                                    MemorySegment.NULL, 0);
+                                        }
                                         log.warn(sm.getString(
                                                 "socketWrapper.quicPeerCertSkipped", "i2d_X509"));
                                         // Handled native failure: keep the
@@ -1941,7 +1972,14 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
                                         QuicDiagnostics.clearErrorQueue();
                                         continue;
                                     }
-                                    MemorySegment derBuf = outPtr.get(ValueLayout.ADDRESS, 0);
+                                    if (derLen > MAX_PEER_CERT_BYTES) {
+                                        openssl_h.CRYPTO_free(derBuf,
+                                                MemorySegment.NULL, 0);
+                                        log.warn(sm.getString(
+                                                "socketWrapper.quicPeerCertTooLarge",
+                                                Integer.valueOf(MAX_PEER_CERT_BYTES)));
+                                        continue;
+                                    }
                                     try {
                                         byte[] derBytes = new byte[derLen];
                                         derBuf.reinterpret(derLen).asByteBuffer().get(derBytes);
@@ -1966,8 +2004,25 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
                                 MemorySegment leafOutPtr = localArena.allocate(ValueLayout.ADDRESS);
                                 leafOutPtr.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
                                 int leafLen = openssl_h.i2d_X509(leaf, leafOutPtr);
-                                if (leafLen > 0) {
-                                    MemorySegment leafBuf = leafOutPtr.get(ValueLayout.ADDRESS, 0);
+                                MemorySegment leafBuf =
+                                        leafOutPtr.get(ValueLayout.ADDRESS, 0);
+                                if (leafLen <= 0 ||
+                                        leafBuf.equals(MemorySegment.NULL)) {
+                                    if (!leafBuf.equals(MemorySegment.NULL)) {
+                                        openssl_h.CRYPTO_free(leafBuf,
+                                                MemorySegment.NULL, 0);
+                                    }
+                                    // Handled native failure: do not leave the
+                                    // error queue dirty for a later accept
+                                    // diagnostic.
+                                    QuicDiagnostics.clearErrorQueue();
+                                } else if (leafLen > MAX_PEER_CERT_BYTES) {
+                                    openssl_h.CRYPTO_free(leafBuf,
+                                            MemorySegment.NULL, 0);
+                                    log.warn(sm.getString(
+                                            "socketWrapper.quicPeerCertTooLarge",
+                                            Integer.valueOf(MAX_PEER_CERT_BYTES)));
+                                } else {
                                     try {
                                         byte[] leafDer = new byte[leafLen];
                                         leafBuf.reinterpret(leafLen).asByteBuffer().get(leafDer);
@@ -1987,11 +2042,6 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
                                     } finally {
                                         openssl_h.CRYPTO_free(leafBuf, MemorySegment.NULL, 0);
                                     }
-                                } else {
-                                    // Handled native failure: do not leave the
-                                    // error queue dirty for a later accept
-                                    // diagnostic.
-                                    QuicDiagnostics.clearErrorQueue();
                                 }
                             }
                         }
@@ -2009,9 +2059,10 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
                 if (log.isDebugEnabled()) {
                     log.debug("Failed to hop the QUIC peer certificate read to the poll thread", t);
                 }
-                // A hop timeout/rejection means the native read never ran. Do
-                // not mark the connection's peer-certificate cache resolved:
-                // a later call must be able to retry.
+                // A hop timeout/rejection discards the result and may occur
+                // before or after the native read starts. Do not mark the
+                // connection's peer-certificate cache resolved, so a later call
+                // can retry; the abandoned hop's result is discarded.
                 return null;
             }
             java.security.cert.X509Certificate[] result;
@@ -2037,13 +2088,16 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
                 }
             }
             if (conn != null) {
-                // Publish the resolved value before the resolved marker (both
-                // fields are volatile) so a concurrent stream on the same
-                // connection cannot observe "resolved" with a stale null (a
-                // second request on the connection would then see no chain).
-                // The resolved marker is the cache's publication fence.
-                conn.setCachedPeerCerts(result);
-                conn.setPeerCertsResolved(true);
+                // Publish a valid chain atomically; a null failure/parse
+                // result must not overwrite a valid chain or mark the cache
+                // resolved. If another concurrent resolver already published
+                // the chain, return that authoritative value.
+                if (result != null) {
+                    conn.cachePeerCertsIfUnresolved(result);
+                }
+                if (conn.isPeerCertsResolved()) {
+                    return conn.getCachedPeerCerts();
+                }
             }
             return result;
         }
@@ -2102,37 +2156,11 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
 
         @Override
         public String getProtocol() throws IOException {
-            try {
-                String version = wrapper.onPollThread(() -> {
-                    // Use the connection's SSL: cipher suite, session and
-                    // the negotiated version are connection-level (see
-                    // getCipherSuite()).
-                    QuicConnectionWrapper c = connection();
-                    if (c != null && !c.isClosed() && !c.isFreed() &&
-                            !c.hasConnectionFreeFailure()) {
-                        MemorySegment ssl = c.getSsl();
-                        if (!ssl.equals(MemorySegment.NULL)) {
-                            return openssl_h.SSL_get_version(ssl).getString(0);
-                        }
-                    }
-                    return null;
-                });
-                if (version != null) {
-                    // OpenSSL reports the pseudo-version "QUICv1" for the
-                    // SSL objects of a QUIC connection. QUIC runs on TLS
-                    // 1.3 exclusively (RFC 9001 Section 4.2: TLS 1.3 is
-                    // the only permitted version), so report the TLS
-                    // version the application semantics are about.
-                    if ("QUICv1".equals(version)) {
-                        return "TLSv1.3";
-                    }
-                    return version;
-                }
-            } catch (Throwable t) {
-                rethrowIfError(t);
-                // Fall through
-            }
-            return "QUIC";
+            // QUICv1 runs TLS 1.3 exclusively (RFC 9001 Section 4.2), and the
+            // sibling transports return the constant directly. Avoid a
+            // poll-thread hop per request and never report the rejected "QUIC"
+            // placeholder on closed/failed connections.
+            return "TLSv1.3";
         }
 
 

@@ -1324,11 +1324,16 @@
       will be resolved against <code>$CATALINA_BASE</code>. JSSE based
       connectors may also specify a URL for this attribute.</p>
       <p>For the HTTP/3 connectors, this attribute enables CRL-only revocation
-      checking for the OpenSSL QUIC and ngtcp2 transports. The CRL is loaded
-      into the native trust store (or the Java PKIX parameters) and missing,
-      unparsable or expired CRLs fail the handshake. The quiche transport has no
-      CRL-check API and rejects this attribute for <code>optional</code> client
-      authentication.</p>
+      checking for the OpenSSL QUIC and ngtcp2 transports. With the native CA
+      trust path the CRL is loaded into the native trust store (including delta
+      CRLs when configured with their base CRLs); with a Java truststore the
+      CRLs are enforced locally by a wrapper after PKIX validation with PKIX
+      revocation disabled, so no CRL distribution-point or OCSP network fetch
+      occurs during the handshake. Build-time validation rejects empty or delta
+      CRLs and non-PKIX truststore algorithms on that Java path. Missing,
+      unparsable or expired CRLs fail the build or handshake. The quiche
+      transport has no CRL-check API and rejects this attribute for
+      <code>optional</code> client authentication.</p>
     </attribute>
 
     <attribute name="certificateRevocationListPath" required="false">

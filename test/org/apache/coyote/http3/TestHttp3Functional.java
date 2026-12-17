@@ -28,6 +28,7 @@ import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.channels.CompletionHandler;
 import java.nio.charset.StandardCharsets;
+import java.security.cert.X509Certificate;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -50,6 +51,7 @@ import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 import java.util.zip.GZIPInputStream;
+
 
 import jakarta.servlet.RequestDispatcher;
 import jakarta.servlet.ServletConnection;
@@ -394,14 +396,17 @@ public class TestHttp3Functional extends Http3TestBase {
                         connection, 2L, false, true));
 
         // QPACK encoder stream (ID 6): stream type followed by an incomplete
-        // Insert With Name Reference instruction.
+        // Insert With Name Reference instruction. RFC 9204 Section 4.2
+        // requires closure of either QPACK stream to be treated as
+        // H3_CLOSED_CRITICAL_STREAM, so no truncated-stream override is
+        // returned and the caller falls back to the critical-stream error.
         ByteBuffer encoder = ByteBuffer.wrap(new byte[] {
                 0x02, (byte) 0x80 });
         manager.processClientUniStreamData(connection, 6L, encoder);
         Assert.assertEquals(0, manager.getTruncatedClientUniStreamErrorCode(
                 connection, 6L, true, false));
-        Assert.assertEquals(
-                Http3Error.H3_QPACK_ENCODER_STREAM_ERROR.getCode(),
+        Assert.assertEquals("QPACK encoder closure must use the RFC 9204 "
+                + "critical-stream closure error", 0,
                 manager.getTruncatedClientUniStreamErrorCode(
                         connection, 6L, true, true));
 
@@ -412,8 +417,8 @@ public class TestHttp3Functional extends Http3TestBase {
         manager.processClientUniStreamData(connection, 10L, decoder);
         Assert.assertEquals(0, manager.getTruncatedClientUniStreamErrorCode(
                 connection, 10L, true, false));
-        Assert.assertEquals(
-                Http3Error.H3_QPACK_DECODER_STREAM_ERROR.getCode(),
+        Assert.assertEquals("QPACK decoder closure must use the RFC 9204 "
+                + "critical-stream closure error", 0,
                 manager.getTruncatedClientUniStreamErrorCode(
                         connection, 10L, true, true));
     }
@@ -4534,6 +4539,340 @@ public class TestHttp3Functional extends Http3TestBase {
 
 
     @Test
+    public void testPartialDecoderInstructionWriteRetiresDeliveredInstructions()
+            throws Exception {
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        Http3ConnectionManager manager = new Http3ConnectionManager(protocol);
+        StubQuicConnection connection = new StubQuicConnection() {
+            @Override
+            public int writeToStream(QuicStream stream, ByteBuffer data) {
+                if (data.hasRemaining()) {
+                    data.position(data.position() + 1);
+                    return 1;
+                }
+                return 0;
+            }
+        };
+        manager.connectionOpen(connection);
+        Http3ConnectionManager.ConnectionState state =
+                manager.getState(connection);
+
+        Field decoderStream = Http3ConnectionManager.ConnectionState.class
+                .getDeclaredField("serverQpackDecoderStream");
+        decoderStream.setAccessible(true);
+        decoderStream.set(state, new StubQuicStream());
+
+        Field pendingField = Http3ConnectionManager.ConnectionState.class
+                .getDeclaredField("pendingSectionAcks");
+        pendingField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        java.util.List<Long> pending =
+                (java.util.List<Long>) pendingField.get(state);
+        for (int i = 0;
+                i < Http3ConnectionManager.MAX_PENDING_DECODER_INSTRUCTIONS;
+                i++) {
+            pending.add(Long.valueOf(i));
+        }
+
+        manager.flushPendingProtocolData(connection);
+
+        Field unsentField = Http3ConnectionManager.ConnectionState.class
+                .getDeclaredField("unsentInstructionCount");
+        unsentField.setAccessible(true);
+        Assert.assertEquals("A partially written chunk must retire only the "
+                + "instructions whose bytes were fully accepted",
+                Http3ConnectionManager.MAX_PENDING_DECODER_INSTRUCTIONS - 1,
+                unsentField.getInt(state));
+        Assert.assertTrue("After one instruction of a full chunk is accepted, "
+                + "the pending cap must admit another instruction",
+                state.noteSectionAcknowledgment(Long.valueOf(123456)));
+    }
+
+
+    @Test
+    public void testDuplicateCancellationSucceedsAtPendingCap()
+            throws Exception {
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        Http3ConnectionManager manager = new Http3ConnectionManager(protocol);
+        StubQuicConnection connection = new StubQuicConnection();
+        manager.connectionOpen(connection);
+        Http3ConnectionManager.ConnectionState state =
+                manager.getState(connection);
+
+        Field pendingField = Http3ConnectionManager.ConnectionState.class
+                .getDeclaredField("pendingSectionAcks");
+        pendingField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        java.util.List<Long> pending =
+                (java.util.List<Long>) pendingField.get(state);
+        for (int i = 0;
+                i < Http3ConnectionManager.MAX_PENDING_DECODER_INSTRUCTIONS - 1;
+                i++) {
+            pending.add(Long.valueOf(i));
+        }
+        Assert.assertTrue("Queueing the first cancellation must use the last "
+                + "pending slot", state.noteStreamCancellation(0L));
+        Assert.assertTrue("A duplicate cancellation for an already-queued "
+                + "stream must succeed as a no-op at the cap",
+                state.noteStreamCancellation(0L));
+        Assert.assertFalse("A new cancellation at the cap must still fail",
+                state.noteStreamCancellation(4L));
+    }
+
+
+    @Test
+    public void testPeerCertCacheAtomicFirstValidChain() throws Exception {
+        Assume.assumeTrue("OpenSSL QUIC endpoint only",
+                !endpointIsQuiche() && !endpointIsNgtcp2() && isQuicSupported());
+        Class<?> segmentClass = Class.forName(
+                "java.lang.foreign.MemorySegment");
+        Object nullSegment = segmentClass.getField("NULL").get(null);
+        Class<?> wrapperClass = Class.forName(
+                "org.apache.tomcat.util.net.quic.openssl.QuicConnectionWrapper");
+        java.lang.reflect.Constructor<?> constructor = wrapperClass
+                .getConstructor(segmentClass,
+                        java.util.concurrent.ConcurrentLinkedQueue.class);
+        constructor.setAccessible(true);
+        Object wrapper = constructor.newInstance(nullSegment,
+                new java.util.concurrent.ConcurrentLinkedQueue<>());
+        Method cache = wrapperClass.getDeclaredMethod(
+                "cachePeerCertsIfUnresolved", X509Certificate[].class);
+        cache.setAccessible(true);
+        Method resolved = wrapperClass.getDeclaredMethod(
+                "isPeerCertsResolved");
+        resolved.setAccessible(true);
+        Method get = wrapperClass.getDeclaredMethod("getCachedPeerCerts");
+        get.setAccessible(true);
+
+        Assert.assertFalse("A null failure result must not resolve the cache",
+                ((Boolean) cache.invoke(wrapper,
+                        new Object[] { null })).booleanValue());
+        Assert.assertFalse(((Boolean) resolved.invoke(wrapper)).booleanValue());
+        Assert.assertTrue(((Boolean) cache.invoke(wrapper,
+                new Object[] { new X509Certificate[0] })).booleanValue());
+        Assert.assertTrue(((Boolean) resolved.invoke(wrapper)).booleanValue());
+        Assert.assertFalse("Once resolved, another result cannot overwrite "
+                + "the cached chain",
+                ((Boolean) cache.invoke(wrapper,
+                        new Object[] { new X509Certificate[0] })).booleanValue());
+        Assert.assertFalse(((Boolean) cache.invoke(wrapper,
+                new Object[] { null })).booleanValue());
+        Assert.assertNotNull(get.invoke(wrapper));
+    }
+
+
+    @Test
+    public void testQuicheFatalBindingFailureCountedOnce() throws Exception {
+        Assume.assumeTrue("quiche endpoint only",
+                endpointIsQuiche() && isQuicSupported());
+        Class<?> endpointClass = Class.forName(
+                "org.apache.tomcat.util.net.quic.quiche.QuicheEndpoint");
+        Object endpoint = endpointClass.getConstructor().newInstance();
+        Method record = endpointClass.getDeclaredMethod(
+                "recordFatalBindingFailure", String.class, Throwable.class);
+        record.setAccessible(true);
+        AssertionError fatal = new AssertionError("simulated quiche binding failure");
+        fatal.setStackTrace(new StackTraceElement[] {
+                new StackTraceElement(
+                        "org.apache.tomcat.util.net.quic.quiche.QuicheBindings",
+                        "quiche_conn_server_name", "QuicheBindings.java", 10) });
+        Assert.assertSame(fatal,
+                record.invoke(endpoint, "poll task", fatal));
+        // The worker catch sees the same fatal throwable wrapped in the
+        // failed future's ExecutionException.
+        java.util.concurrent.ExecutionException wrapped =
+                new java.util.concurrent.ExecutionException(fatal);
+        Assert.assertSame(fatal,
+                record.invoke(endpoint, "getSniHostName", wrapped));
+        Field count = endpointClass.getDeclaredField(
+                "fatalBindingFailureCount");
+        count.setAccessible(true);
+        Assert.assertEquals("The same fatal binding throwable must be counted "
+                + "once even when recorded by both the poll task and the worker",
+                1, ((java.util.concurrent.atomic.AtomicInteger)
+                        count.get(endpoint)).get());
+    }
+
+
+    @Test
+    public void testQuicheBindingsRejectInvalidBufferContracts()
+            throws Exception {
+        Assume.assumeTrue("quiche endpoint only",
+                endpointIsQuiche() && isQuicSupported());
+        Class<?> arenaClass = Class.forName("java.lang.foreign.Arena");
+        Class<?> bindingsClass = Class.forName(
+                "org.apache.tomcat.util.net.quic.quiche.QuicheBindings");
+        Object arena = arenaClass.getMethod("ofConfined").invoke(null);
+        try {
+            Method allocate = arenaClass.getMethod("allocate", Long.TYPE);
+            Object buf = allocate.invoke(arena, Long.valueOf(16L));
+            Object shortSeg = allocate.invoke(arena, Long.valueOf(1L));
+            Method requireSockaddr = null;
+            Method headerInfo = null;
+            Method recvDatagram = null;
+            for (Method method : bindingsClass.getDeclaredMethods()) {
+                if (method.getName().equals("requireSockaddrContract")) {
+                    requireSockaddr = method;
+                } else if (method.getName().equals("quiche_header_info")) {
+                    headerInfo = method;
+                } else if (method.getName().equals("recvDatagram")) {
+                    recvDatagram = method;
+                }
+            }
+            Assert.assertNotNull(requireSockaddr);
+            Assert.assertNotNull(headerInfo);
+            Assert.assertNotNull(recvDatagram);
+            requireSockaddr.setAccessible(true);
+            headerInfo.setAccessible(true);
+            recvDatagram.setAccessible(true);
+
+            try {
+                requireSockaddr.invoke(null, shortSeg, Integer.valueOf(16));
+                Assert.fail("A short sockaddr segment must be rejected");
+            } catch (InvocationTargetException ite) {
+                Assert.assertTrue(ite.getCause() instanceof
+                        IllegalArgumentException);
+            }
+
+            Object version = allocate.invoke(arena, Long.valueOf(4L));
+            Object type = allocate.invoke(arena, Long.valueOf(1L));
+            Object scidLen = allocate.invoke(arena, Long.valueOf(8L));
+            Object dcid = allocate.invoke(arena, Long.valueOf(16L));
+            Object dcidLen = allocate.invoke(arena, Long.valueOf(8L));
+            Object token = allocate.invoke(arena, Long.valueOf(16L));
+            Object tokenLen = allocate.invoke(arena, Long.valueOf(8L));
+            try {
+                headerInfo.invoke(null, buf, Long.valueOf(17L),
+                        Long.valueOf(8L), version, type,
+                        allocate.invoke(arena, Long.valueOf(16L)), scidLen,
+                        dcid, dcidLen, token, tokenLen);
+                Assert.fail("A header-info buffer length beyond the segment "
+                        + "must be rejected");
+            } catch (InvocationTargetException ite) {
+                Assert.assertTrue(ite.getCause() instanceof
+                        IllegalArgumentException);
+            }
+
+            Object scratch = allocate.invoke(arena, Long.valueOf(168L));
+            Object from = allocate.invoke(arena, Long.valueOf(128L));
+            Object to = allocate.invoke(arena, Long.valueOf(128L));
+            try {
+                recvDatagram.invoke(null, Integer.valueOf(-1), buf,
+                        Integer.valueOf(16), scratch, from, to,
+                        allocate.invoke(arena, Long.valueOf(4L)), null);
+                Assert.fail("A null groSegOut array must be rejected");
+            } catch (InvocationTargetException ite) {
+                Assert.assertTrue("Expected IllegalArgumentException, got "
+                        + ite.getCause(), ite.getCause() instanceof
+                        IllegalArgumentException);
+            }
+        } finally {
+            ((AutoCloseable) arena).close();
+        }
+    }
+
+
+    @Test
+    public void testMailboxClosePropagatesDeferredDrainFailure()
+            throws Exception {
+        Assume.assumeTrue("OpenSSL QUIC endpoint only",
+                !endpointIsQuiche() && !endpointIsNgtcp2() && isQuicSupported());
+        Class<?> mailboxClass = Class.forName(
+                "org.apache.tomcat.util.net.quic.openssl.QuicNativeMailbox");
+        java.lang.reflect.Constructor<?> constructor =
+                mailboxClass.getDeclaredConstructors()[0];
+        constructor.setAccessible(true);
+        java.util.function.Consumer<Object> confinement = s -> {
+            throw new AssertionError("simulated confinement failure");
+        };
+        java.util.function.Consumer<Object> noop = o -> {
+            // NO-OP
+        };
+        java.util.function.LongConsumer connectionFreed = s -> {
+            // NO-OP
+        };
+        Object mailbox = constructor.newInstance(confinement, noop, noop,
+                noop, connectionFreed, new Object());
+        Method close = mailboxClass.getMethod("close");
+        close.setAccessible(true);
+        try {
+            close.invoke(mailbox);
+            Assert.fail("A confinement/drain failure from close() must not be "
+                    + "silently swallowed when super.close() succeeded");
+        } catch (InvocationTargetException ite) {
+            Assert.assertTrue("Expected AssertionError, got " + ite.getCause(),
+                    ite.getCause() instanceof AssertionError);
+            Assert.assertEquals("simulated confinement failure",
+                    ite.getCause().getMessage());
+        }
+    }
+
+
+    @Test
+    public void testNgtcp2CertificateBuildPropagatesFatalBindingFailure()
+            throws Exception {
+        Assume.assumeTrue("ngtcp2 endpoint only", endpointIsNgtcp2());
+        Class<?> managerClass = Class.forName(
+                "org.apache.tomcat.util.net.quic.ngtcp2.Ngtcp2CertificateManager");
+        java.lang.reflect.Constructor<?> constructor =
+                managerClass.getDeclaredConstructors()[0];
+        constructor.setAccessible(true);
+        java.util.function.Supplier<String> name = () -> "test";
+        java.util.function.Supplier<org.apache.tomcat.util.net.quic.QuicProtocol>
+                protocol = () -> null;
+        java.util.function.Function<String,
+                org.apache.tomcat.util.net.SSLHostConfig> hosts = s -> null;
+        Object manager = constructor.newInstance(name, protocol, hosts);
+
+        AtomicBoolean reported = new AtomicBoolean();
+        java.util.function.Function<Throwable,Throwable> handler = t -> {
+            reported.set(true);
+            return new AssertionError("simulated fatal binding failure");
+        };
+        Method setHandler = managerClass.getDeclaredMethod(
+                "setFatalFailureHandler", java.util.function.Function.class);
+        setHandler.setAccessible(true);
+        setHandler.invoke(manager, handler);
+
+        Method initialize = managerClass.getDeclaredMethod(
+                "initialize", org.apache.tomcat.util.net.SSLHostConfig.class,
+                org.apache.tomcat.util.net.SSLHostConfig[].class);
+        initialize.setAccessible(true);
+        try {
+            initialize.invoke(manager,
+                    new org.apache.tomcat.util.net.SSLHostConfig(),
+                    new org.apache.tomcat.util.net.SSLHostConfig[0]);
+            Assert.fail("A fatal binding failure during certificate build "
+                    + "must propagate instead of becoming an IOException");
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+            Throwable cause = ite.getCause();
+            Assert.assertTrue("Expected the fatal binding Error to propagate, "
+                    + "got " + cause, cause instanceof AssertionError);
+            Assert.assertEquals("simulated fatal binding failure",
+                    cause.getMessage());
+        }
+        Assert.assertTrue("The build failure must be reported to the fatal "
+                + "binding handler before propagation", reported.get());
+    }
+
+
+    @Test
+    public void testNegativeStreamIdIsNotTreatedAsUnidentifiedCriticalStream() {
+        Http3ConnectionManager manager =
+                new Http3ConnectionManager(newHttp3Protocol());
+        StubQuicConnection connection = new StubQuicConnection();
+        manager.connectionOpen(connection);
+        Http3ConnectionManager.ConnectionState state =
+                manager.getState(connection);
+
+        // The -1 sentinel used for unidentified client uni streams must not
+        // collide with a negative caller-supplied stream ID.
+        Assert.assertEquals(-1, state.getClientUniStreamType(-1L));
+        Assert.assertFalse(state.isCriticalClientUniStream(-1L));
+    }
+
+
+    @Test
     public void testSectionAckBacklogOnTrailerFailsConnection()
             throws Exception {
         AbstractHttp3Protocol protocol = newHttp3Protocol();
@@ -5527,6 +5866,63 @@ public class TestHttp3Functional extends Http3TestBase {
 
 
     @Test
+    public void testPausedConnectorClosesLateDuplicateWithoutReset()
+            throws Exception {
+        AbstractHttp3Protocol protocol = new Http3OpenSSLProtocol() {
+            @Override
+            public boolean isPaused() {
+                return true;
+            }
+        };
+        Http3Processor processor = new Http3Processor(protocol, TEST_ADAPTER);
+        processor.setStreamId(0);
+        AtomicInteger resetCode = new AtomicInteger(-1);
+        AtomicLong abortCode = new AtomicLong(-1);
+        StubQuicSocketWrapper wrapper = new StubQuicSocketWrapper() {
+            @Override
+            public QuicStream getSocket() {
+                return new StubQuicStream() {
+                    @Override
+                    public boolean isLateDuplicate() {
+                        return true;
+                    }
+                };
+            }
+
+            @Override
+            public int read(boolean block, ByteBuffer to) throws IOException {
+                throw new IOException("simulated late duplicate drain end");
+            }
+
+            @Override
+            public boolean resetStream(long appErrorCode) {
+                resetCode.set((int) appErrorCode);
+                return true;
+            }
+
+            @Override
+            public boolean shutdownRead(long appErrorCode) {
+                abortCode.set(appErrorCode);
+                return true;
+            }
+        };
+
+        SocketState state = processor.service(wrapper);
+        Assert.assertEquals(SocketState.CLOSED, state);
+        Assert.assertEquals("A late duplicate must not be reset even while the "
+                + "connector is paused", -1, resetCode.get());
+        Assert.assertEquals("A late duplicate must not receive STOP_SENDING",
+                -1, abortCode.get());
+        Field cancellationSent = Http3Processor.class.getDeclaredField(
+                "streamCancellationSent");
+        cancellationSent.setAccessible(true);
+        Assert.assertFalse("A late duplicate must not abandon its QPACK "
+                + "section",
+                ((AtomicBoolean) cancellationSent.get(processor)).get());
+    }
+
+
+    @Test
     public void testServiceIOExceptionQueuesStreamCancellation()
             throws Exception {
         AbstractHttp3Protocol protocol = newHttp3Protocol();
@@ -5633,13 +6029,15 @@ public class TestHttp3Functional extends Http3TestBase {
 
 
     @Test
-    public void testDispatchEndRequestScanFailureResetsStream()
+    public void testDispatchEndRequestScanFailureConcludesResponse()
             throws Exception {
         AbstractHttp3Protocol protocol = newHttp3Protocol();
         Http3Processor processor = new Http3Processor(protocol, TEST_ADAPTER);
         processor.setStreamId(0);
 
         AtomicInteger resetCode = new AtomicInteger(-1);
+        AtomicLong abortCode = new AtomicLong(-1);
+        AtomicBoolean concluded = new AtomicBoolean();
         StubQuicSocketWrapper wrapper = new StubQuicSocketWrapper() {
             @Override
             public int read(boolean block, ByteBuffer to) throws IOException {
@@ -5650,6 +6048,22 @@ public class TestHttp3Functional extends Http3TestBase {
             public boolean resetStream(long appErrorCode) {
                 resetCode.set((int) appErrorCode);
                 return true;
+            }
+
+            @Override
+            public boolean shutdownRead(long appErrorCode) {
+                abortCode.set(appErrorCode);
+                return true;
+            }
+
+            @Override
+            public void concludeStream() {
+                concluded.set(true);
+            }
+
+            @Override
+            protected void flushBlocking() {
+                // NO-OP
             }
         };
         Method setWrapper = AbstractProcessor.class.getDeclaredMethod(
@@ -5662,9 +6076,96 @@ public class TestHttp3Functional extends Http3TestBase {
         dispatch.setAccessible(true);
         Assert.assertEquals(SocketState.CLOSED,
                 dispatch.invoke(processor));
-        Assert.assertEquals("A post-response scan I/O failure must reset "
-                + "the stream with H3_INTERNAL_ERROR", H3_INTERNAL_ERROR,
-                resetCode.get());
+        Assert.assertEquals("A post-response scan I/O failure must not reset "
+                + "an already-complete response", -1, resetCode.get());
+        Assert.assertTrue("The complete response must still be concluded "
+                + "with FIN", concluded.get());
+        Assert.assertEquals("The abandoned request read side must receive "
+                + "STOP_SENDING H3_NO_ERROR", H3_NO_ERROR,
+                abortCode.get());
+        Field cancellationSent = Http3Processor.class.getDeclaredField(
+                "streamCancellationSent");
+        cancellationSent.setAccessible(true);
+        Assert.assertTrue("The abandoned request tail must queue a QPACK "
+                + "Stream Cancellation",
+                ((AtomicBoolean) cancellationSent.get(processor)).get());
+    }
+
+
+    @Test
+    public void testServicePostResponseScanFailureAbandonsRequestRead()
+            throws Exception {
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        protocol.setAdapter(TEST_ADAPTER);
+        Http3Processor processor = new Http3Processor(protocol, TEST_ADAPTER);
+        processor.setStreamId(0);
+
+        AtomicInteger resetCode = new AtomicInteger(-1);
+        AtomicLong abortCode = new AtomicLong(-1);
+        AtomicBoolean concluded = new AtomicBoolean();
+        StubQuicSocketWrapper wrapper = new StubQuicSocketWrapper() {
+            @Override
+            public int read(boolean block, ByteBuffer to) throws IOException {
+                int n = super.read(block, to);
+                if (n == 0) {
+                    throw new IOException(
+                            "simulated post-response read failure");
+                }
+                return n;
+            }
+
+            @Override
+            public boolean resetStream(long appErrorCode) {
+                resetCode.set((int) appErrorCode);
+                return true;
+            }
+
+            @Override
+            public boolean shutdownRead(long appErrorCode) {
+                abortCode.set(appErrorCode);
+                return true;
+            }
+
+            @Override
+            public void concludeStream() {
+                concluded.set(true);
+            }
+
+            @Override
+            protected void writeBlocking(ByteBuffer from) {
+                from.position(from.limit());
+            }
+
+            @Override
+            protected void flushBlocking() {
+                // NO-OP
+            }
+
+            @Override
+            protected boolean flushNonBlocking() {
+                return true;
+            }
+        };
+
+        byte[] fieldSection = Base64.getDecoder().decode(buildFieldSection(
+                ":method", "GET", ":scheme", "http",
+                ":authority", "127.0.0.1:80", ":path", "/simple"));
+        wrapper.enqueue(Base64.getDecoder().decode(
+                buildFrameB64(0x01, fieldSection)));
+
+        Assert.assertEquals(SocketState.CLOSED, processor.service(wrapper));
+        Assert.assertEquals("The completed response must not be reset on a "
+                + "post-response scan I/O failure", -1, resetCode.get());
+        Assert.assertTrue("The complete response must still be concluded with "
+                + "FIN", concluded.get());
+        Assert.assertEquals("The abandoned request read side must receive "
+                + "STOP_SENDING H3_NO_ERROR", H3_NO_ERROR, abortCode.get());
+        Field cancellationSent = Http3Processor.class.getDeclaredField(
+                "streamCancellationSent");
+        cancellationSent.setAccessible(true);
+        Assert.assertTrue("The abandoned request tail must queue a QPACK "
+                + "Stream Cancellation",
+                ((AtomicBoolean) cancellationSent.get(processor)).get());
     }
 
 
@@ -5714,6 +6215,46 @@ public class TestHttp3Functional extends Http3TestBase {
                 reduced.getValue("content-type"));
         Assert.assertNull("A non-essential field must be dropped",
                 reduced.getValue("x-extra-1"));
+    }
+
+
+    @Test
+    public void testInvalidHeaderDoesNotConsumePeerFieldSectionLimit()
+            throws Exception {
+        // A header value the encoder will drop must not count toward the peer's
+        // advisory field-section limit and displace an otherwise fitting valid
+        // header.
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        Http3Processor processor = new Http3Processor(protocol, TEST_ADAPTER);
+        processor.setStreamId(0);
+
+        Http3ConnectionManager.ConnectionState state =
+                new Http3ConnectionManager.ConnectionState(null);
+        state.setPeerMaxFieldSectionSize(85);
+        Field connectionState = Http3Processor.class.getDeclaredField(
+                "connectionState");
+        connectionState.setAccessible(true);
+        connectionState.set(processor, state);
+
+        org.apache.tomcat.util.http.MimeHeaders headers =
+                new org.apache.tomcat.util.http.MimeHeaders();
+        headers.addValue(":status").setString("200");
+        // Contains U+0100, which QpackEncoder.isEncodableValue rejects.
+        headers.addValue("x-bad").setString("\u0100");
+        headers.addValue("x-valid").setString("abc");
+
+        Method apply = Http3Processor.class.getDeclaredMethod(
+                "applyPeerFieldSectionLimit",
+                org.apache.tomcat.util.http.MimeHeaders.class);
+        apply.setAccessible(true);
+        org.apache.tomcat.util.http.MimeHeaders reduced =
+                (org.apache.tomcat.util.http.MimeHeaders) apply.invoke(
+                        processor, headers);
+
+        Assert.assertNotNull("A valid field fitting the peer limit must not be "
+                + "dropped because an unencodable field preceded it",
+                reduced.getValue("x-valid"));
+        Assert.assertEquals("abc", reduced.getValue("x-valid").toString());
     }
 
 

@@ -228,10 +228,11 @@
       TLS transport parameters so that both endpoints agree on the timeout.
       The OpenSSL endpoint can reject the feature request if the first TLS
       flight has already been generated, in which case the OpenSSL default
-      applies and a warning is logged. Zero or a negative value leaves the
-      transport default in place. Values above
+      applies and a warning is logged. Zero or a negative value delegates to
+      the transport default: 30 seconds for OpenSSL and ngtcp2, and no idle
+      timeout for quiche. Values above
       <code>9223372036854</code> (the largest millisecond value whose
-      conversion to microseconds does not overflow a Java <code>long</code>)
+      conversion to nanoseconds does not overflow a Java <code>long</code>)
       are rejected with an <code>IllegalArgumentException</code>. If not
       specified, a default of <code>30000</code> (30 seconds) is used. For
       the quiche endpoint, changing this attribute at runtime rebuilds the
@@ -249,11 +250,10 @@
       open more active streams than this limit, the additional streams are
       refused. The effective limit is clamped to the limit the QUIC transport
       actually advertises to the peer. If not specified, a default of
-      <code>100</code> is used. For the quiche endpoint, a runtime change is
-      enforced for new connections, but the QUIC transport parameter advertised
-      to peers is rebuilt only on a certificate reload or a full
-      stop/unbind/rebind startup; existing connections keep the advertised
-      limit they were created with.</p>
+      <code>100</code> is used. For the quiche endpoint, changing this
+      attribute at runtime rebuilds the native transport configuration and the
+      new value applies to new connections, while existing connections keep
+      the advertised limit they were created with.</p>
     </attribute>
 
     <attribute name="maxFieldSectionSize" required="false">

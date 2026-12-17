@@ -112,11 +112,12 @@ public class QpackDecoder {
     /**
      * Base value of the field section currently being decoded, in dynamic
      * table absolute index units (RFC 9204 Section 4.5.1.2). Long because
-     * the absolute index space is unbounded over a connection's lifetime
-     * (RFC 9204 Section 3.2.4: TotalNumberOfInserts never decreases, so
-     * absolute indices grow past 2^31 on connections with more than 2^31
-     * lifetime inserts), or -1 when not decoding a field section (e.g. while
-     * processing encoder instructions).
+     * RFC 9204 Section 3.2.4's abstract absolute index space is unbounded
+     * (TotalNumberOfInserts never decreases) and this standalone decoder API
+     * supports that range; the current Tomcat connector's per-connection
+     * QPACK instruction budget ({@code MAX_QPACK_INSTRUCTIONS = 262,144})
+     * bounds practical lifetime inserts well below 2^31. -1 when not decoding
+     * a field section (e.g. while processing encoder instructions).
      */
     private long currentBase = -1;
 
@@ -221,12 +222,17 @@ public class QpackDecoder {
      * it to a stream or connection error according to the stream the
      * instruction arrived on).
      * <p>
-     * Field-section table indexes and the encoded field section prefix are
-     * decoded to {@code long} instead (see decodeFieldIndex() and the prefix
-     * decoder): a value above {@code Integer.MAX_VALUE} there is an invalid
-     * reference or an impossible Encoded Insert Count, i.e. a connection
-     * error (RFC 9204 Sections 2.2.3, 3.1 and 4.5.1.1), not the RFC 9204
-     * Section 7.4 value-too-large error.
+     * Field-section table indexes and the Encoded Insert Count are decoded to
+     * {@code long} instead (see decodeFieldIndex() and the prefix decoder): a
+     * value above {@code Integer.MAX_VALUE} there is an invalid reference or an
+     * impossible Encoded Insert Count, i.e. a connection error (RFC 9204
+     * Sections 2.2.3, 3.1 and 4.5.1.1), not the RFC 9204 Section 7.4
+     * value-too-large error. The Delta Base is also decoded as a {@code long}
+     * (up to the 62-bit iRP domain) and may legitimately exceed
+     * {@code Integer.MAX_VALUE} for a section with no dynamic references; a
+     * Delta Base beyond the iRP domain or an overlong encoding remains
+     * stream-scoped on a request stream as a value-too-large/
+     * integer-encoding-limit error.
      *
      * @param buffer    Buffer to read continuation bytes from
      * @param n         Prefix size in bits (1-8)
@@ -242,8 +248,10 @@ public class QpackDecoder {
         if (value > Integer.MAX_VALUE) {
             // RFC 9204 Section 7.4 - see QpackValueTooLargeException.
             throw new QpackValueTooLargeException(
-                    sm.getString("qpack.integerOverflow"), value,
-                    Integer.MAX_VALUE);
+                    sm.getString("qpack.integerOverflow",
+                            Long.valueOf(value),
+                            Long.valueOf(Integer.MAX_VALUE)),
+                    value, Integer.MAX_VALUE);
         }
         return (int) value;
     }
@@ -392,19 +400,29 @@ public class QpackDecoder {
                 buffer.position(sp);
                 return;
             }
-            StringBuilder nameSb = new StringBuilder(nameLen);
-            if (huffman) {
-                QpackHuffman.decode(buffer, nameLen, nameSb);
-            } else {
-                Qpack.decodeRawLiteral(buffer, nameLen, nameSb);
-            }
-            String value = Qpack.decodeString(buffer,
+            // Preflight the value string before decoding the literal name.
+            // If the value is incomplete, the instruction must be rewound
+            // without decoding the name again on the next read: otherwise a
+            // peer can trickle the value one byte at a time to make the
+            // retained name prefix be decoded quadratically.
+            ByteBuffer valueView = buffer.duplicate();
+            valueView.position(valueView.position() + nameLen);
+            String value = Qpack.decodeString(valueView,
                     (int) Math.min(Integer.MAX_VALUE,
                             encodedLiteralBudget(nameLen)));
             if (value == null) {
                 buffer.position(sp);
                 return;
             }
+            StringBuilder nameSb = new StringBuilder(nameLen);
+            if (huffman) {
+                QpackHuffman.decode(buffer, nameLen, nameSb);
+            } else {
+                Qpack.decodeRawLiteral(buffer, nameLen, nameSb);
+            }
+            // valueView consumed the value string; advance the original
+            // buffer past both the name and value bytes.
+            buffer.position(valueView.position());
             addToDynamicTable(nameSb.toString(), value);
         } else if ((firstByte & 0xE0) == 0x00) {
             // 000xxxxx: Duplicate (Section 4.3.4)
@@ -549,12 +567,13 @@ public class QpackDecoder {
      * @return The referenced entry
      * @throws QpackBlockedException If the entry has not been inserted yet
      *         (RFC 9204 Section 2.2.1: the field section is blocked, this
-     *         is not an error). Defensive only: the field-section prefix check
-     *         blocks a section whose declared Required Insert Count exceeds
-     *         the decoder's insert count before any field line is decoded, and
-     *         references at or above that count are rejected by the guard
-     *         above, so this signal is unreachable from decodeHeaderBlock();
-     *         it remains for other callers of this primitive.
+     *         is not an error). Defensive only: this private primitive is
+     *         unreachable from all current callers via this branch - the
+     *         field-section prefix check blocks a section whose declared
+     *         Required Insert Count exceeds the decoder's insert count before
+     *         any field line is decoded, references at or above that count are
+     *         rejected by the guard above, and encoder/decoder-instruction
+     *         lookups always resolve indexes below {@code totalInserts}.
      * @throws QpackException If the reference is invalid (negative index or
      *         reference to an evicted entry)
      */
@@ -576,8 +595,11 @@ public class QpackDecoder {
         if (absolute >= totalInserts) {
             // The entry has not been inserted yet. Per RFC 9204
             // Section 2.2.1, the stream is blocked until the entry is
-            // inserted; this is not an error.
-            throw new QpackBlockedException(absolute + 1L);
+            // inserted; this is not an error. Guard the required-count
+            // addition against a defensive caller passing Long.MAX_VALUE.
+            long requiredInsertCount = absolute == Long.MAX_VALUE ?
+                    Long.MAX_VALUE : absolute + 1L;
+            throw new QpackBlockedException(requiredInsertCount);
         }
         // The entry has been inserted. It is live unless its absolute index
         // precedes the oldest live entry (totalInserts minus the live count),
@@ -670,10 +692,11 @@ public class QpackDecoder {
      * consumed. Callers detect a truncated section by checking
      * {@code buffer.hasRemaining()} after the call.
      * <p>
-     * {@link QpackBlockedException} handling: the buffer position is restored
-     * to the start of the field section before the exception is thrown, so a
-     * caller that waits for the required inserts and re-decodes can call this
-     * method again with the same buffer without rewinding it first.
+     * {@link QpackBlockedException} handling: when blocked at the field-section
+     * prefix (the only reachable case), the buffer position is restored to the
+     * start of the field section before the exception is thrown, so a caller
+     * that waits for the required inserts and re-decodes can call this method
+     * again with the same buffer without rewinding it first.
      *
      * @param buffer The buffer containing the header block
      * @param emitter The callback invoked for each decoded header field
@@ -1140,10 +1163,9 @@ public class QpackDecoder {
      *         tolerate encoder-stream lag, and the deviation is bounded by
      *         the blocked-stream wait. Pinned by
      *         testLaggedEncoderStreamBlocksAmbiguousInsertCount.
-     *         Long because the count lives in the unbounded absolute index
-     *         space of RFC 9204 Section 3.2.4 (TotalNumberOfInserts never
-     *         decreases, so it grows past 2^31 on connections with more than
-     *         2^31 lifetime inserts).
+     *         Long because RFC 9204 Section 3.2.4's abstract absolute index
+     *         space is unbounded (the current connector instruction budget
+     *         bounds practical lifetime inserts to MAX_QPACK_INSTRUCTIONS).
      */
     private long reconstructReqInsertCount(long encoded) {
         if (encoded == 0) {

@@ -21,10 +21,13 @@ package org.apache.coyote.http3;
  *
  * <p>The same set of codes is used for both connection errors (signalled
  * via QUIC {@code CONNECTION_CLOSE}) and stream errors (signalled via QUIC
- * {@code RESET_STREAM}), per RFC 9114 Section 8.1. Which context a given
- * code is used in is determined by the condition that triggered it (see
- * the individual RFC sections); {@link #isStreamError()} records the
- * codes that this implementation only ever emits as stream errors.
+ * {@code RESET_STREAM}, or {@code STOP_SENDING} when aborting reading of a
+ * stream), per RFC 9114 Section 8.1. Which context a given code is used in is
+ * determined by the condition that triggered it (see the individual RFC
+ * sections); {@link #isStreamError()} identifies the code whose base
+ * {@code Http3Exception} dispatch is stream-scoped (currently
+ * {@code H3_MESSAGE_ERROR}), while other stream-reset paths bypass it and are
+ * documented on that method.
  *
  * <ul>
  * <li>0x0100-0x0110: defined in RFC 9114 Section 8.1</li>
@@ -41,7 +44,8 @@ package org.apache.coyote.http3;
  * extension is not implemented). H3_GENERAL_PROTOCOL_ERROR,
  * H3_CONNECT_ERROR and H3_VERSION_FALLBACK are currently not emitted by this
  * implementation but are retained for registry completeness (H3_CONNECT_ERROR
- * would apply to extended-CONNECT tunnel failures, which are not signalled).
+ * would apply to failures of the TCP connection underlying a CONNECT tunnel,
+ * which this connector does not establish or signal).
  */
 public enum Http3Error {
     // @formatter:off

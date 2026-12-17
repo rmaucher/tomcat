@@ -30,6 +30,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 
 import org.apache.catalina.Wrapper;
@@ -100,6 +101,51 @@ public class TestAsyncReadListener extends Http3TestBase {
         Assert.assertFalse("onAllDataRead must not be called for a "
                 + "truncated body", asyncServlet.allDataRead);
         Assert.assertEquals(PARTIAL_BODY.length, asyncServlet.bytesReceived);
+    }
+
+
+    @Test
+    public void testConnectionCloseDeliversTerminalErrorNotDeadStreamEntry()
+            throws Exception {
+        Assume.assumeTrue("OpenSSL endpoint terminal error message",
+                !endpointIsQuiche() && !endpointIsNgtcp2());
+        startHttp3Server(ctxt -> {
+            Wrapper w = Tomcat.addServlet(ctxt, "async", asyncServlet);
+            w.setAsyncSupported(true);
+            ctxt.addServletMapping("/async", "async");
+        });
+
+        String headers = buildFieldSection(
+                ":method", "POST",
+                ":scheme", "https",
+                ":authority", "127.0.0.1:" + port,
+                ":path", "/async",
+                "content-length", Integer.toString(DECLARED_BODY_LENGTH));
+        runClient(rawCommandWith(
+                "--headers", headers,
+                "--data", Base64.getEncoder().encodeToString(PARTIAL_BODY),
+                "--no-fin",
+                "--timeout", "5",
+                "--wait", "2"), CLIENT_TIMEOUT_SECONDS);
+
+        synchronized (asyncServlet) {
+            long deadline = System.currentTimeMillis() + 30000;
+            while (asyncServlet.error == null && !asyncServlet.allDataRead
+                    && System.currentTimeMillis() < deadline) {
+                asyncServlet.wait(
+                        Math.max(10, deadline - System.currentTimeMillis()));
+            }
+        }
+
+        Assert.assertNotNull("Connection close must deliver onError",
+                asyncServlet.error);
+        Assert.assertFalse("Handler must not have been re-entered against a "
+                + "freed stream and surfaced EOFException",
+                asyncServlet.error instanceof java.io.EOFException);
+        Assert.assertTrue("Terminal error must come from the connection-close "
+                + "notification, was: " + asyncServlet.error,
+                String.valueOf(asyncServlet.error.getMessage()).contains(
+                        "terminated by connection close"));
     }
 
 

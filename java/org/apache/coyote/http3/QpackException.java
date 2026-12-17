@@ -25,10 +25,13 @@ import java.io.Serial;
  * <p>
  * Every {@code QpackException} other than {@link QpackBlockedException},
  * {@link QpackValueTooLargeException} and its subclass
- * {@link QpackIntegerEncodingLimitException} is a <em>fatal</em> QPACK
- * error: per RFC 9204 the affected <em>connection</em> (not just the
- * stream) MUST be failed, because the {@link QpackDecoder} is shared by
- * all streams of a connection:
+ * {@link QpackIntegerEncodingLimitException} is treated by this connector as
+ * a <em>fatal</em> connection error because the {@link QpackDecoder} is
+ * shared by all streams of a connection. For invalid references, invalid
+ * static indexes, impossible Encoded Insert Counts and encoder/decoder-stream
+ * instruction errors, RFC 9204 requires the affected connection to be failed;
+ * for Huffman decoding failures the connection failure is this
+ * implementation's conservative choice, as noted below:
  * </p>
  * <ul>
  * <li>Field section errors (invalid reference per Section 2.2.3, invalid
@@ -48,8 +51,12 @@ import java.io.Serial;
  * </p>
  * <ul>
  * <li>Blocked streams (field section requires entries not yet inserted,
- * RFC 9204 Section 2.2.1): {@link QpackBlockedException} - not an error
- * at all; block the stream and re-decode later.</li>
+ * RFC 9204 Sections 2.2.1 and 2.1.2): {@link QpackBlockedException}. When
+ * blocking is enabled and the required inserts arrive within the configured
+ * timeout/allowance, the caller blocks the stream and re-decodes it; when
+ * blocking is disabled (the default), the allowance is exhausted, the wait
+ * times out, or the section blocks again, the caller maps it to a connection
+ * error of type {@code H3_QPACK_DECOMPRESSION_FAILED}.</li>
  * <li>Oversize decode values (an integer or string larger than this
  * implementation can decode, RFC 9204 Section 7.4):
  * {@link QpackValueTooLargeException} - a <em>stream</em> error of type
@@ -57,9 +64,13 @@ import java.io.Serial;
  * a connection error of the appropriate type on the encoder or decoder
  * stream.</li>
  * <li>Size-limit violations on a request stream (decoded field section
- * exceeds the advertised {@code max_field_section_size} or header
- * count, RFC 9114 Section 4.2.2): {@link Http3Exception} with
- * {@code H3_MESSAGE_ERROR} - fail only the affected stream.</li>
+ * exceeds the advertised {@code max_field_section_size}, defined in RFC 9114
+ * Section 7.2.4.1, or the local connector header-count limit configured via
+ * {@code AbstractProtocol.maxHeaderCount}): {@link Http3Exception} with
+ * {@code H3_MESSAGE_ERROR} - fail only the affected stream. RFC 9114 Section
+ * 4.2.2 describes header-size constraints and permits an HTTP 431 response;
+ * the {@code H3_MESSAGE_ERROR} stream-reset classification is Tomcat's local
+ * policy under RFC 9114 Section 4.1.2's malformed-message rule.</li>
  * </ul>
  */
 public class QpackException extends Exception {

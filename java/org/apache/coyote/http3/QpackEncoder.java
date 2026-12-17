@@ -254,6 +254,24 @@ public class QpackEncoder {
                     // field is not lost without any diagnostic.
                     logInvalidValueSkipped(name);
                 } else {
+                    // Worst case per header: a literal name plus literal value
+                    // has at most 12 bytes of fixed overhead (the first byte
+                    // carries the length prefix; an int-bounded length adds at
+                    // most five continuation bytes, so each length encoding
+                    // costs at most 6 bytes: 6 + 6 = 12). 22 is a conservative
+                    // bound. Use long so two near-Integer.MAX_VALUE strings
+                    // cannot overflow the sum into a negative value and bypass
+                    // the capacity check. Check capacity before allocating the
+                    // byte arrays or scanning the static table so UNDERFLOW
+                    // retries do not repeat those allocations/scans. Validated
+                    // Latin-1 characters map one-for-one to wire bytes, so the
+                    // Java string lengths equal the wire byte lengths here.
+                    long required = 22L + name.length() + value.length();
+                    if (target.remaining() < required) {
+                        headersIterator = it;
+                        return State.UNDERFLOW;
+                    }
+
                     // HTTP field values are byte strings (RFC 9110 Section
                     // 5.5, obs-text). Tomcat stores them as ISO-8859-1
                     // characters, as HTTP/1.1 and HPACK do; encode one wire
@@ -264,23 +282,8 @@ public class QpackEncoder {
                     byte[] valueBytes = toValueBytes(value);
 
                     StaticTableMatch match = lookupStaticTable(name, value);
-                    // Worst case per header: a literal name (1
-                    // representation byte + name-length iRP of up to 10 bytes
-                    // + name) plus a literal value (1 string byte +
-                    // value-length iRP of up to 10 bytes + value) = 22 + name
-                    // + value. Lengths are int-bounded, so each length
-                    // encoding actually costs at most 6 bytes and the true
-                    // worst case is 14 + name + value; 22 is a conservative
-                    // bound. Use long so two near-Integer.MAX_VALUE strings
-                    // cannot overflow the sum into a negative value and
-                    // bypass the capacity check. Revisit the slack if a
-                    // representation with a larger fixed overhead is added.
-                    long required = 22L + nameBytes.length + valueBytes.length;
-
-                    if (target.remaining() < required) {
-                        headersIterator = it;
-                        return State.UNDERFLOW;
-                    }
+                    // Revisit the slack if a representation with a larger fixed
+                    // overhead is added.
 
                     if (log.isTraceEnabled()) {
                         log.trace(sm.getString("qpackEncoder.encodeHeader",
@@ -459,6 +462,27 @@ public class QpackEncoder {
     static boolean isEncodableField(String name, String value) {
         return name != null && HttpParser.isToken(name) &&
                 isEncodableValue(value);
+    }
+
+
+    /**
+     * Returns whether an HTTP response header (including a pseudo-header) will
+     * survive encoder name/value validation and be emitted on the wire.
+     *
+     * @param name  The header name
+     * @param value The header value
+     *
+     * @return {@code true} if the header will be encoded
+     */
+    static boolean isEncodableHeader(String name, String value) {
+        if (name == null) {
+            return false;
+        }
+        boolean pseudo = !name.isEmpty() && name.charAt(0) == ':';
+        boolean validName = pseudo
+                ? name.length() > 1 && HttpParser.isToken(name.substring(1))
+                : HttpParser.isToken(name);
+        return validName && isEncodableValue(value);
     }
 
 

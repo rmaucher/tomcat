@@ -28,6 +28,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 
 import org.apache.juli.logging.Log;
@@ -87,9 +88,13 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
     private final QuicheEndpoint endpoint;
 
     /**
-     * SSL session support for this stream.
+     * Lazily created SSL support. Not synchronized: calls are serialised per
+     * stream by the dispatch claim today, but if that serialisation ever
+     * weakens, concurrent first calls can each construct a QuicheSSLSupport (one
+     * discarded). The object is stateless and the field is volatile for safe
+     * publication of whichever instance wins.
      */
-    private QuicheSSLSupport sslSupport;
+    private volatile QuicheSSLSupport sslSupport;
 
     /**
      * Serializes every operation that touches the shared write staging
@@ -98,12 +103,10 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
      * write lock in HTTP/2's {@code Stream.StreamOutputBuffer}.
      * <p>
      * The lock is held across blocking poll-thread hops. During a shutdown,
-     * a poll-thread inline dispatch (executor == null) can call close() and
-     * block on this lock while the owning worker waits for such a hop,
-     * stalling the endpoint's poll loop for up to the hop timeout. This is
-     * bounded (shutdown-only) and the same pattern exists in the OpenSSL and
-     * ngtcp2 siblings; changing it is deferred rather than risking the
-     * write-buffer discipline.
+     * a poll-thread inline dispatch (executor == null) can call close() while
+     * the owning worker waits for such a hop. To avoid stalling the entire
+     * transport, {@link #doClose()} uses {@code tryLock()} on the poll thread
+     * and skips cleanup when a worker owns the lock; teardown owns the stream.
      */
     private final ReentrantLock writeLock = new ReentrantLock();
 
@@ -116,6 +119,15 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
      * blocking a reader behind a long blocking write.
      */
     private final ReentrantLock readLock = new ReentrantLock();
+
+    /*
+     * Bytes accepted by an abandoned read hop into its staging buffer after
+     * the poll task already completed are retained here (read mode) so the
+     * next read delivers them instead of losing prefetched/native bytes.
+     * Guarded by readLock; the volatile reference lets readiness probes on
+     * other threads observe that a local read can make progress.
+     */
+    private volatile ByteBuffer pendingReadBytes;
 
     /**
      * Creates a new socket wrapper for a QUIC stream.
@@ -188,6 +200,9 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
         if (super.hasBufferedReadData()) {
             return true;
         }
+        if (pendingReadBytes != null) {
+            return true;
+        }
         // The stream's prefetch buffer is a second, wrapper-owned read buffer
         // that the endpoint fills on the poll thread; bytes left there are
         // served by the next read from this wrapper and must count for the
@@ -240,13 +255,16 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
      * caller already is the poll thread the task runs directly, otherwise it
      * is queued and the caller blocks until the poll loop has executed it.
      *
-     * <p>The task must be a single fast operation (one native call) and
-     * must never block: the poll thread is the only thread that drains the
-     * queue, so a blocking task would deadlock. The one deliberate carve-out
-     * is {@code concludeStream()}, whose task performs a bounded connection
-     * flush (up to the send-loop packet budget) so the concluding FIN reaches
-     * the wire before the loop can process a peer ACK that might collect the
-     * stream with the FIN still queued.</p>
+     * <p>The task must be short and non-blocking: the poll thread is the only
+     * thread that drains the queue, so a blocking task would deadlock. Native
+     * calls and copies must stay bounded; current tasks perform small fixed
+     * sequences of native calls (read recv plus finished probe, write capacity
+     * plus send plus closed probe, close stream shutdowns, and peer-certificate
+     * DER copy bounded by the certificate limit). {@code concludeStream()} has
+     * the largest bounded carve-out: it performs a connection flush up to the
+     * send-loop packet budget so the concluding FIN reaches the wire before the
+     * loop can process a peer ACK that might collect the stream with the FIN
+     * still queued.</p>
      *
      * @param task The native operation to run on the poll thread
      * @return The task's result
@@ -583,15 +601,29 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
     private int fillReadBuffer() throws IOException {
         socketBufferHandler.configureReadBufferForWrite();
         ByteBuffer handlerBuf = socketBufferHandler.getReadBuffer();
+        if (pendingReadBytes != null) {
+            return drainPendingReadBytes(handlerBuf);
+        }
         // The hop task must never hold the handler buffer (see
         // fillReadBufferDirectCopy): fill a fresh staging buffer in the task
         // and copy into the handler buffer on this thread after the hop
-        // returns, so an abandoned hop can only discard bytes into the
-        // staging buffer rather than mutating a buffer whose owner has given
-        // up without holding readLock.
+        // returns. If the hop is abandoned after the poll task has accepted
+        // bytes, those bytes are retained in pendingReadBytes rather than
+        // lost with the staging buffer.
         ByteBuffer staging = ByteBuffer.allocate(
                 Math.min(handlerBuf.remaining(), DIRECT_READ_STAGING_LIMIT));
-        int nRead = onPollThread(() -> fillReadBufferDirect0(staging));
+        AtomicInteger completedRead = new AtomicInteger(DIRECT_READ_NOT_RUN);
+        int nRead;
+        try {
+            nRead = onPollThread(() -> {
+                int r = fillReadBufferDirect0(staging);
+                completedRead.set(r);
+                return r;
+            });
+        } catch (IOException ioe) {
+            retainAbandonedHopBytes(staging, completedRead);
+            throw ioe;
+        }
         if (nRead > 0) {
             staging.flip();
             handlerBuf.put(staging);
@@ -606,9 +638,9 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
      * thread and would then mutate a buffer whose owner has already given up,
      * without holding {@code readLock} (the OpenSSL transport fills a staging
      * buffer for the same reason). Fill a fresh staging buffer in the task and
-     * copy into the caller's buffer on this thread after the hop returns, so
-     * bytes landing after an abandoned wait are discarded with the staging
-     * buffer.
+     * copy into the caller's buffer on this thread after the hop returns; if
+     * the hop is abandoned after the task accepted bytes, retain them in
+     * pendingReadBytes so the next read delivers them.
      *
      * @param to The caller's destination buffer
      *
@@ -617,16 +649,65 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
      * @throws IOException If the hop or the read fails
      */
     private int fillReadBufferDirectCopy(ByteBuffer to) throws IOException {
-        // Bound the staging allocation: one native read returns at most a
-        // STREAM-frame chunk, not the caller's whole remaining space.
+        if (pendingReadBytes != null) {
+            return drainPendingReadBytes(to);
+        }
+        // Bound the staging allocation: one native read fills at most this
+        // staging capacity from quiche's contiguous receive buffer (which may
+        // span multiple STREAM frames), not the caller's whole remaining space.
         ByteBuffer staging = ByteBuffer.allocate(
                 Math.min(to.remaining(), DIRECT_READ_STAGING_LIMIT));
-        int nRead = onPollThread(() -> fillReadBufferDirect0(staging));
+        AtomicInteger completedRead = new AtomicInteger(DIRECT_READ_NOT_RUN);
+        int nRead;
+        try {
+            nRead = onPollThread(() -> {
+                int r = fillReadBufferDirect0(staging);
+                completedRead.set(r);
+                return r;
+            });
+        } catch (IOException ioe) {
+            retainAbandonedHopBytes(staging, completedRead);
+            throw ioe;
+        }
         if (nRead > 0) {
             staging.flip();
             to.put(staging);
         }
         return nRead;
+    }
+
+
+    private static final int DIRECT_READ_NOT_RUN = -2;
+
+
+    private void retainAbandonedHopBytes(ByteBuffer staging,
+            AtomicInteger completedRead) {
+        if (completedRead.get() > 0 && staging.position() > 0 &&
+                pendingReadBytes == null) {
+            staging.flip();
+            pendingReadBytes = staging;
+        }
+    }
+
+
+    private int drainPendingReadBytes(ByteBuffer destination) {
+        ByteBuffer pending = pendingReadBytes;
+        if (pending == null || !pending.hasRemaining()) {
+            pendingReadBytes = null;
+            return 0;
+        }
+        int toCopy = Math.min(pending.remaining(), destination.remaining());
+        if (toCopy == 0) {
+            return 0;
+        }
+        ByteBuffer src = pending.duplicate();
+        src.limit(src.position() + toCopy);
+        destination.put(src);
+        pending.position(pending.position() + toCopy);
+        if (!pending.hasRemaining()) {
+            pendingReadBytes = null;
+        }
+        return toCopy;
     }
 
 
@@ -782,10 +863,9 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
         if (stream == null) {
             return;
         }
-        // The tail is written under the write lock, so take it here too: the
-        // tail mutations in concludeStream(stream) must not race a concurrent
-        // write (same discipline as resetStream). A conclusion triggered from
-        // within a write path just re-enters the lock.
+        // Serialize the FIN conclusion with concurrent wrapper writes: the
+        // native conclusion hop must not interleave with a write hop on the
+        // same stream (same discipline as resetStream).
         writeLock.lock();
         try {
             concludeStream(stream);
@@ -826,11 +906,10 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
         if (stream == null) {
             return false;
         }
-        // The tail is written under the write lock, so take it here too:
-        // the mutation must not race a concurrent write; a reset triggered
-        // from within a write merely re-enters the lock. (The quiche
-        // concludeStream() has no give-up/reset path; that behaviour belongs
-        // to the ngtcp2 transport.)
+        // Serialize the reset with concurrent wrapper writes: the native reset
+        // hop must not interleave with a write hop on the same stream. (The
+        // quiche concludeStream() has no give-up/reset path; that behaviour
+        // belongs to the ngtcp2 transport.)
         writeLock.lock();
         try {
             Boolean done = onPollThread(() -> endpoint.resetStream(stream, errorCode));
@@ -1053,11 +1132,16 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
             ByteBuffer chunk = snapshot.duplicate();
             chunk.position(iterPos - snapshotBase);
 
+            AtomicInteger acceptedProgress = new AtomicInteger(0);
             int written;
             try {
-                written = writeChunk(chunk);
+                written = writeChunk(chunk, acceptedProgress);
             } catch (IOException ioe) {
-                buffer.position(iterPos);
+                // A timed-out or interrupted hop may have completed after the
+                // caller cancelled its future and accepted a prefix on the
+                // wire. Advance by that accepted prefix so a later flush does
+                // not resend it; zero progress rewinds as before.
+                buffer.position(iterPos + acceptedProgress.get());
                 throw new IOException(sm.getString("socketWrapper.quicWriteError"), ioe);
             }
 
@@ -1122,14 +1206,18 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
      * stream on the poll thread via quiche_conn_stream_send(). The caller
      * advances its live buffer by the returned count.
      *
-     * @param snapshot The immutable snapshot slice to send from
+     * @param snapshot         The immutable snapshot slice to send from
+     * @param acceptedProgress Holder updated with the accepted prefix before
+     *                         the poll task returns, so a caller whose hop
+     *                         timed out can advance past bytes already sent
      *
      * @return the number of bytes written, {@code -1} if the write would
      *         block, or {@link #WRITE_TERMINAL} if the stream/connection is
      *         in a terminal write state
      * @throws IOException if the native write fails unexpectedly
      */
-    private int writeChunk(ByteBuffer snapshot) throws IOException {
+    private int writeChunk(ByteBuffer snapshot, AtomicInteger acceptedProgress)
+            throws IOException {
         return onPollThread(() -> {
             // Re-check liveness on the poll thread: the caller's liveStream()
             // check may have happened before its hop was queued, and the
@@ -1138,7 +1226,9 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
             // a use-after-free.
             QuicheStreamWrapper live = liveStream();
             if (live == null) {
-                throw new EOFException(sm.getString("socketWrapper.quicStreamClosed"));
+                // Report the closed-stream error surface rather than wrapping
+                // an EOFException as a generic write error (matching ngtcp2).
+                return WRITE_TERMINAL;
             }
             QuicheConnectionWrapper conn = live.getConnection();
             MemorySegment connPtr = conn.getConn();
@@ -1170,6 +1260,7 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                 long written = QuicheBindings.quiche_conn_stream_send(connPtr,
                         live.getStreamId(), dataSeg, toSend, false, errPtr);
                 if (written > 0) {
+                    acceptedProgress.set((int) written);
                     return (int) written;
                 }
                 if (written == 0) {
@@ -1209,10 +1300,13 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
     private void concludeStream(QuicheStreamWrapper stream) throws IOException {
         onPollThread(() -> {
             QuicheConnectionWrapper conn = stream.getConnection();
-            // Defense-in-depth: a task queued during a late endpoint stop
-            // can run after the connection was freed (or after this stream's
-            // connection was replaced). Never hand a freed pointer to quiche.
-            if (conn == null || conn.isFreed()) {
+            // Defense-in-depth for a task queued during late stop or racing a
+            // close: the stream's connection is final and cannot be replaced,
+            // but the stream may have been freed/deregistered and the
+            // connection closed/freed before this hop runs. Never hand a
+            // freed/closed connection pointer to quiche.
+            if (conn == null || conn.isClosed() || conn.isFreed() ||
+                    stream.isFreed() || stream.isDeregistered()) {
                 return null;
             }
             long rc;
@@ -1394,7 +1488,23 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
         // the staging buffers. Without the lock, a writer that passed
         // checkNotClosed() can race the socketBufferHandler=null release
         // below and dereference the cleared field.
-        writeLock.lock();
+        //
+        // The poll thread must never block on these I/O locks: a worker can
+        // hold writeLock/readLock across a blocking hop (for example a read or
+        // write) that needs this same poll thread, so blocking here would stall
+        // the entire transport until the hop's 30 s timeout. On the poll thread
+        // the locks are taken with tryLock() and cleanup is skipped when a
+        // worker still owns one; this path only runs for inline dispatches
+        // during shutdown (no executor), where the stop path's connection
+        // teardown owns the stream and will free/deregister it.
+        boolean pollThread = endpoint.isPollThread();
+        if (pollThread) {
+            if (!writeLock.tryLock()) {
+                return;
+            }
+        } else {
+            writeLock.lock();
+        }
         try {
             try {
                 QuicheStreamWrapper stream = getSocket();
@@ -1407,7 +1517,7 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                     // must not re-enter the address-keyed wrapper map: after
                     // the native connection has been freed its address can be
                     // reused by a new connection.
-                    if (!endpoint.isPollThread()) {
+                    if (!pollThread) {
                         onPollThreadVoid(() -> endpoint.closeStreamByHandler(stream));
                     } else {
                         endpoint.closeStreamByHandler(stream);
@@ -1450,12 +1560,19 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                 // Take the read lock so a read already using the handler
                 // finishes before the field is cleared; a later read observes
                 // null and reports the closed stream instead of an NPE.
-                readLock.lock();
-                try {
-                    socketBufferHandler = null;
-                } finally {
-                    readLock.unlock();
+                boolean readLocked = pollThread ? readLock.tryLock()
+                        : lockedReadLock();
+                if (readLocked) {
+                    try {
+                        socketBufferHandler = null;
+                    } finally {
+                        readLock.unlock();
+                    }
                 }
+                // Poll thread: a worker held the read lock across a hop that
+                // needs this thread; keep the handler instead of stalling the
+                // transport (reads still see the closed stream via the closed
+                // flag/stream state). Teardown owns the wrapper by then.
                 // Bytes staged in nonBlockingWriteBuffer by non-blocking
                 // writes are released when this wrapper becomes unreachable
                 // (WriteBuffer.clear() is package-private in
@@ -1467,6 +1584,19 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
         } finally {
             writeLock.unlock();
         }
+    }
+
+
+    /**
+     * Takes {@link #readLock} blocking and reports success. Split out only so
+     * the poll-thread branch above can use {@code tryLock} while the worker
+     * branch keeps the previous blocking behaviour.
+     *
+     * @return always {@code true}
+     */
+    private boolean lockedReadLock() {
+        readLock.lock();
+        return true;
     }
 
 
@@ -1589,8 +1719,10 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
 
     /**
      * SSLSupport implementation for QUIC streams on the quiche transport.
-     * The quiche C API exposes no negotiated cipher suite, legacy session id
-     * or serialized session, and only a leaf peer certificate (not the
+     * The quiche C API exposes no negotiated cipher suite and no legacy TLS
+     * session identifier (its {@code quiche_conn_session()} returns a
+     * serialized TLS session ticket, not a legacy session ID, and is
+     * intentionally not bound), and only a leaf peer certificate (not the
      * Java-style peer chain), so those report "unavailable" ({@code null}),
      * matching what {@code QuicOpenSSLSocketWrapper}'s support does for its
      * unknowns. QUIC always runs over TLS 1.3 (RFC 9001 Section 4.2).
@@ -1600,11 +1732,14 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
      * borrowed DER (leaf only in quiche 0.30.1), the X.509 parse runs on the
      * calling request thread, and later requests reuse the cache. An empty
      * array means "the peer sent no certificate" (matching the OpenSSL/ngtcp2
-     * transports); {@code null} means the chain is unavailable (read/parse
-     * failure, or a certificate larger than the 65,535-byte ceiling, which is
-     * logged once per connection). The ceiling matches quiche's QUIC CRYPTO
-     * stream limit (64 KiB), so an over-limit certificate cannot complete the
-     * handshake anyway; the check is a defensive allocation bound.
+     * transports) and is cached as resolved. {@code null} means the chain is
+     * unavailable: a closed/freed connection at hop time is not cached so a
+     * later call may retry; a parse failure is likewise not cached; a
+     * certificate larger than the 65,535-byte ceiling is an authoritative
+     * unavailable result that is cached and logged once per connection. The
+     * ceiling matches quiche's QUIC CRYPTO stream limit (64 KiB), so an
+     * over-limit certificate cannot complete the handshake anyway; the check is
+     * a defensive allocation bound.
      */
     private static class QuicheSSLSupport implements SSLSupport {
         private final QuicheSocketWrapper wrapper;
@@ -1645,7 +1780,7 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
             PeerCertResult result = wrapper.onPollThread(() -> {
                 QuicheConnectionWrapper c = wrapper.getConnection();
                 if (c == null || c.isClosed() || c.isFreed()) {
-                    return PeerCertResult.NONE;
+                    return PeerCertResult.UNAVAILABLE;
                 }
                 try (Arena localArena = Arena.ofConfined()) {
                     MemorySegment out = localArena.allocate(ValueLayout.ADDRESS);
@@ -1664,12 +1799,19 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                     }
                     byte[] bytes = der.reinterpret(length, localArena, null)
                             .toArray(ValueLayout.JAVA_BYTE);
-                    return new PeerCertResult(bytes, false);
+                    return new PeerCertResult(bytes, false, false);
                 }
             });
+            if (result.unavailable) {
+                // Connection closed/freed before the hop read: unavailable is
+                // not "the peer sent no certificate"; do not cache it and
+                // return null (matching the sibling transports).
+                return null;
+            }
             java.security.cert.X509Certificate[] chain;
+            boolean publish = true;
             if (result.tooLarge) {
-                // Once per connection: the result is cached after this call.
+                // Authoritative unavailable result; log once when published.
                 log.warn(sm.getString("quicheEndpoint.peerCertTooLarge",
                         Long.valueOf(MAX_PEER_CERT_BYTES)));
                 chain = null;
@@ -1693,32 +1835,45 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                     log.warn(sm.getString(
                             "quicheEndpoint.peerCertParseError"), e);
                     chain = null;
+                    // A parse failure is not an authoritative "no certificate"
+                    // result: leave the cache unresolved so a later call retries.
+                    publish = false;
                 }
             }
             if (conn != null) {
-                conn.setCachedPeerCerts(chain);
-                conn.setPeerCertsResolved(true);
+                if (publish) {
+                    conn.cachePeerCertsIfUnresolved(chain);
+                }
+                if (conn.isPeerCertsResolved()) {
+                    return conn.getCachedPeerCerts();
+                }
             }
             return chain;
         }
 
         /**
          * Result of the poll-thread peer-certificate read: the copied DER
-         * bytes, or a marker for "no certificate" / "over the ceiling". The
-         * X.509 parse runs outside the poll thread.
+         * bytes, or a marker for "no certificate" / "over the ceiling" /
+         * "connection unavailable" (closed/freed connection; not cached, so a
+         * later call may retry). The X.509 parse runs outside the poll thread.
          */
         private static final class PeerCertResult {
             private static final PeerCertResult NONE =
-                    new PeerCertResult(null, false);
+                    new PeerCertResult(null, false, false);
             private static final PeerCertResult TOO_LARGE =
-                    new PeerCertResult(null, true);
+                    new PeerCertResult(null, true, false);
+            private static final PeerCertResult UNAVAILABLE =
+                    new PeerCertResult(null, false, true);
 
             private final byte[] der;
             private final boolean tooLarge;
+            private final boolean unavailable;
 
-            private PeerCertResult(byte[] der, boolean tooLarge) {
+            private PeerCertResult(byte[] der, boolean tooLarge,
+                    boolean unavailable) {
                 this.der = der;
                 this.tooLarge = tooLarge;
+                this.unavailable = unavailable;
             }
         }
 

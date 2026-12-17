@@ -45,11 +45,13 @@ class QuicPollItem {
      * acquire and native allocation (and a matching release on close) just to
      * describe one struct. The poll set has a contiguous native array already;
      * writePollItems() writes the struct for each selected item directly into
-     * its compact-subset slot. Access to this item is confined to the QUIC
-     * poll thread, except that {@link #dispose()}/{@link #isDisposed()} may
-     * also run on the stop thread (or the last worker completing a deferred
-     * free) after the poll loop has stopped; that is why {@link #disposed} is
-     * volatile while the other fields are not.
+     * its compact-subset slot. Fields are normally owned by the QUIC poll
+     * thread while the loop runs; after the poll loop has been joined/stopped,
+     * the stop thread and lifecycle cleanup paths (pollSet.clear(),
+     * closeAllStreams(), drained poll tasks and the shutdown drain) may access
+     * them sequentially on a single thread. There is no concurrent access to
+     * the non-volatile fields; {@link #disposed} is volatile because lifecycle
+     * threads can set/observe it across the stop/worker boundary.
      */
 
     /**
@@ -76,12 +78,14 @@ class QuicPollItem {
     private volatile boolean disposed;
 
     /**
-     * Events we want to monitor. Read and written only on the endpoint's poll
-     * thread: workers reach it through a submitted poll task (see
-     * {@code QuicOpenSSLSocketWrapper.resumeInterest()}), so the
-     * read-modify-write in setWantEvents() needs no synchronisation and the
-     * field is deliberately not volatile. All call sites are poll-thread
-     * confined; there is no cross-thread read of this field.
+     * Events we want to monitor. Normally read and written on the endpoint's
+     * poll thread: workers reach it through a submitted poll task (see
+     * {@code QuicOpenSSLSocketWrapper.resumeInterest()}). After the poll thread
+     * is joined/stopped, the single stop thread may also read/write it through
+     * drained poll tasks and the shutdown drain (flushServerUniStreamWrite()).
+     * Those accesses are serialized and never concurrent with the poll thread,
+     * so the read-modify-write in setWantEvents() needs no synchronisation and
+     * the field is deliberately not volatile.
      */
     private long wantEvents;
 
@@ -91,9 +95,11 @@ class QuicPollItem {
     private long revents;
 
     /**
-     * Whether this item is part of the current poll subset. Confined to the
-     * poll thread and managed by {@link QuicPollSet#beginPoll()} /
-     * {@link QuicPollSet#addPollItem(QuicPollItem)}.
+     * Whether this item is part of the current poll subset. Managed by
+     * {@link QuicPollSet#beginPoll()} /
+     * {@link QuicPollSet#addPollItem(QuicPollItem)} on the poll thread and
+     * reset by {@link QuicPollSet#clear()} during stop cleanup after the poll
+     * thread has stopped.
      */
     private boolean pollActive;
 
@@ -134,6 +140,9 @@ class QuicPollItem {
     QuicPollItem(MemorySegment ssl, long events, Object data,
             Runnable interestChangeNotifier) {
         this.ssl = java.util.Objects.requireNonNull(ssl, "ssl");
+        if (ssl.equals(MemorySegment.NULL)) {
+            throw new IllegalArgumentException("ssl must not be NULL");
+        }
         this.wantEvents = events;
         this.revents = 0;
         this.appData = data;

@@ -41,9 +41,12 @@ import org.apache.tomcat.util.res.StringManager;
 /**
  * Linux LP64 implementation of {@link QuicPlatformSupport}.
  * <p>
- * This class is the only place in the OpenSSL QUIC package that knows Linux
- * libc symbol names, Linux socket constants or the Linux {@code sockaddr} and
- * ABI layouts. It supports glibc and musl on the 64-bit Linux architectures
+ * This class is the only production implementation in the OpenSSL QUIC package
+ * that knows Linux libc symbol names, Linux socket constants or the Linux
+ * {@code sockaddr} and ABI layouts. {@code QuicPlatformSupport.Abi} retains an
+ * inert placeholder layout for unavailable platforms, and {@code QuicPoll}
+ * documents its own struct layout constants. It supports glibc and musl on the
+ * 64-bit Linux architectures
  * enumerated in {@code SUPPORTED_ARCHITECTURES} ({@code amd64},
  * {@code aarch64}, {@code riscv64}, {@code ppc64le}/{@code ppc64}), which all
  * use the asm-generic/x86 values for the socket/eventfd flags. Other
@@ -152,6 +155,13 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
 
     private static final Set<String> MISSING_SYMBOLS = new LinkedHashSet<>();
 
+    /**
+     * libc symbols that were found but whose downcall descriptor could not be
+     * bound. Kept separate from {@link #MISSING_SYMBOLS} so a binding failure
+     * is not reported as an absent symbol.
+     */
+    private static final Set<String> FAILED_LIB_BINDINGS = new LinkedHashSet<>();
+
     private static final MethodHandle socket$handle = libc("socket",
             FunctionDescriptor.of(ValueLayout.JAVA_INT,
                     ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
@@ -205,15 +215,29 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
         } else if (ValueLayout.ADDRESS.byteSize() != Long.BYTES) {
             reason = sm.getString("quicPlatform.unsupportedAbi",
                     String.valueOf(ValueLayout.ADDRESS.byteSize() * 8));
-        } else if (!MISSING_SYMBOLS.isEmpty()) {
-            reason = sm.getString("quicPlatform.missingSymbols",
-                    String.join(", ", MISSING_SYMBOLS));
+        } else if (!MISSING_SYMBOLS.isEmpty() ||
+                !FAILED_LIB_BINDINGS.isEmpty()) {
+            if (!MISSING_SYMBOLS.isEmpty() &&
+                    !FAILED_LIB_BINDINGS.isEmpty()) {
+                reason = sm.getString("quicPlatform.symbolBindingFailed",
+                        String.join(", ", MISSING_SYMBOLS),
+                        String.join(", ", FAILED_LIB_BINDINGS));
+            } else if (!MISSING_SYMBOLS.isEmpty()) {
+                reason = sm.getString("quicPlatform.missingSymbols",
+                        String.join(", ", MISSING_SYMBOLS));
+            } else {
+                reason = sm.getString("quicPlatform.failedBindings",
+                        String.join(", ", FAILED_LIB_BINDINGS));
+            }
         } else if (TIMEVAL_LAYOUT.byteSize() != 16 ||
                 // These layouts are defined by this class, so the checks are
                 // defensive invariant assertions for a future edit, not a
                 // runtime ABI probe (the runtime ABI gate is ADDRESS.byteSize()
-                // above).
-                POLLFD_SIZE != 8 || SSL_POLL_ITEM_SIZE != 32 ||
+                // above). Validate field offsets as well as sizes: consumers
+                // read pollfd events/revents and timeval fields directly.
+                POLLFD_SIZE != 8 || POLLFD_EVENTS_OFFSET != 4 ||
+                POLLFD_REVENTS_OFFSET != 6 || TV_SEC_OFFSET != 0 ||
+                TV_USEC_OFFSET != 8 || SSL_POLL_ITEM_SIZE != 32 ||
                 SSL_POLL_ITEM_STRIDE != 32 || DESC_TYPE_OFFSET != 0 ||
                 DESC_VALUE_OFFSET != 8 || SSL_POLL_EVENTS_OFFSET != 16 ||
                 SSL_POLL_REVENTS_OFFSET != 24) {
@@ -228,15 +252,22 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
 
 
     private static MethodHandle libc(String symbol, FunctionDescriptor descriptor) {
+        MemorySegment address;
         try {
-            MemorySegment address = Linker.nativeLinker().defaultLookup().find(symbol)
+            address = Linker.nativeLinker().defaultLookup().find(symbol)
                     .or(() -> SymbolLookup.loaderLookup().find(symbol))
                     .orElseThrow(() -> new UnsatisfiedLinkError(
                             "unresolved libc symbol: " + symbol));
-            return Linker.nativeLinker().downcallHandle(address, descriptor);
         } catch (Throwable t) {
             ExceptionUtils.handleThrowable(t);
             MISSING_SYMBOLS.add(symbol);
+            return null;
+        }
+        try {
+            return Linker.nativeLinker().downcallHandle(address, descriptor);
+        } catch (Throwable t) {
+            ExceptionUtils.handleThrowable(t);
+            FAILED_LIB_BINDINGS.add(symbol + " (" + t + ")");
             return null;
         }
     }
@@ -277,7 +308,10 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
 
     @Override
     Abi abi() {
-        return ABI;
+        // When this platform is unavailable its layouts must not be reported
+        // as a supported ABI; expose the shared placeholder matching the SPI
+        // contract and QuicPlatformUnavailable.
+        return AVAILABLE ? ABI : Abi.placeholder();
     }
 
 
@@ -580,9 +614,11 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
                 // malformed.
                 return result.reinterpret(1024).getString(0);
             } catch (Throwable t) {
-                // strerror() must never turn a classified platform failure
-                // into an assertion (the endpoint's dual-stack fallback relies
-                // on QuicPlatformException).
+                // Rethrow fatal VM errors; for ordinary FFM/read failures keep
+                // the fallback so failure classification cannot turn into an
+                // assertion (the endpoint's dual-stack fallback relies on
+                // QuicPlatformException).
+                ExceptionUtils.handleThrowable(t);
                 return "Unknown error " + error;
             }
         }
@@ -688,12 +724,18 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
                     if (written >= 0L) {
                         return;
                     }
-                    if (errno() != EINTR) {
+                    int error = errno();
+                    if (error != EINTR) {
                         // A lost kick only delays queued work until the next
                         // timed poll-loop iteration, which the mailbox design
                         // already tolerates (including the theoretical
                         // eventfd-overflow EAGAIN). Retry only the transient
-                        // signal interruption.
+                        // signal interruption; diagnose the final write error.
+                        if (log.isDebugEnabled()) {
+                            log.debug(sm.getString(
+                                    "quicEndpoint.wakeupKickWriteFailed",
+                                    Integer.valueOf(error)));
+                        }
                         return;
                     }
                 }
@@ -770,6 +812,14 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
                     }
                     return -1;
                 }
+                if (rc == 0 && finite &&
+                        (deadline == Long.MAX_VALUE ||
+                        System.nanoTime() - deadline < 0)) {
+                    // poll(2) only accepts an int millisecond timeout, so a
+                    // larger finite timeout is clamped to Integer.MAX_VALUE per
+                    // call. Continue polling until the original deadline.
+                    continue;
+                }
                 int events = 0;
                 short wakeRevents = revents(1);
                 short sockRevents = revents(0);
@@ -834,12 +884,30 @@ final class QuicLinuxPlatformSupport extends QuicPlatformSupport {
                 // preferable to closing a reused descriptor.
                 closed = true;
                 if (!fdReleased) {
-                    if (closeFd(wakeFd) == 0) {
-                        fdReleased = true;
-                    } else {
-                        fdReleased = true;
+                    fdReleased = true;
+                    int closeFailure = 0;
+                    Throwable closeCause = null;
+                    try {
+                        if (close$handle == null) {
+                            closeCause = new IllegalStateException(
+                                    "libc close symbol unavailable");
+                        } else {
+                            int rc = (int) close$handle.invokeExact(wakeFd);
+                            if (rc != 0) {
+                                closeFailure = errno();
+                            }
+                        }
+                    } catch (Throwable t) {
+                        ExceptionUtils.handleThrowable(t);
+                        closeCause = t;
+                    }
+                    if (closeFailure != 0) {
                         log.warn(sm.getString(
-                                "quicEndpoint.wakeupCloseError"));
+                                "quicEndpoint.wakeupFdCloseError",
+                                Integer.valueOf(closeFailure)));
+                    } else if (closeCause != null) {
+                        log.warn(sm.getString(
+                                "quicEndpoint.wakeupCloseError"), closeCause);
                     }
                 }
                 try {
