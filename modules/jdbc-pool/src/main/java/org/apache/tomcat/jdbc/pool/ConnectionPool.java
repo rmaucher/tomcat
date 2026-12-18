@@ -280,10 +280,13 @@ public class ConnectionPool {
      * @param prop PoolProperties - all the properties for this connection pool
      *
      * @throws SQLException Pool initialization error
-     * @throws IllegalArgumentException if {@code prop} is a display-only bean/JMX configuration view, or is not a
-     *                                      {@link PoolProperties} implementation
+     * @throws IllegalArgumentException if {@code prop} is {@code null}, is a display-only bean/JMX configuration view,
+     *                                      or is not a {@link PoolProperties} implementation
      */
     public ConnectionPool(PoolConfiguration prop) throws SQLException {
+        if (prop == null) {
+            throw new IllegalArgumentException(MessageFactory.get("connectionPool.poolConfigurationNull"));
+        }
         if (prop instanceof DataSourceProxy || prop instanceof org.apache.tomcat.jdbc.pool.jmx.ConnectionPool) {
             throw new IllegalArgumentException(
                     MessageFactory.get("poolProperties.displayConfigurationNotAllowed"));
@@ -2416,6 +2419,19 @@ public class ConnectionPool {
     }
 
     /**
+     * Terminates the pending transaction before an early return disposition closes a connection. Unresolved XA
+     * branches are not local transactions the pool can unwind with commit() or rollback(); they are left for the
+     * resource manager when the session is closed underneath them.
+     *
+     * @param con the connection about to be closed
+     */
+    private void terminateTransactionBeforeClose(PooledConnection con) {
+        if (!con.hasUnresolvedXaBranches()) {
+            terminateTransaction(con);
+        }
+    }
+
+    /**
      * Determines if a connection should be closed upon return to the pool.
      *
      * @param con    - the connection
@@ -2425,9 +2441,11 @@ public class ConnectionPool {
      */
     protected boolean shouldClose(PooledConnection con, int action) {
         if (con.getConnectionVersion() < getPoolVersion()) {
+            terminateTransactionBeforeClose(con);
             return true;
         }
         if (con.isDiscarded()) {
+            terminateTransactionBeforeClose(con);
             return true;
         }
         try {
@@ -2439,6 +2457,7 @@ public class ConnectionPool {
             return true;
         }
         if (isClosed()) {
+            terminateTransactionBeforeClose(con);
             return true;
         }
         if (con.hasUnresolvedXaBranches()) {
@@ -2557,7 +2576,22 @@ public class ConnectionPool {
         }
         if (isClosed()) {
             // If the connection pool is closed
-            // close the connection instead of returning it
+            // close the connection instead of returning it, but terminate a
+            // configured return transaction first and take the connection out
+            // of the busy queue so a graceful close does not retain it there
+            if (con != null) {
+                busy.remove(con);
+                con.lock();
+                try {
+                    terminateTransactionBeforeClose(con);
+                } catch (Throwable x) {
+                    ExceptionUtils.handleThrowable(x);
+                    log.warn(MessageFactory.get("connectionPool.unableToTerminateTransaction"),
+                            PoolUtilities.maskCredentials(x));
+                } finally {
+                    con.unlock();
+                }
+            }
             release(con);
             return;
         }
@@ -3109,9 +3143,9 @@ public class ConnectionPool {
     }
 
     /**
-     * Purges all connections in the pool. For connections currently in use, these connections will be purged when
-     * returned on the pool. This call also purges connections that are idle and in the pool To only purge used/active
-     * connections see {@link #purgeOnReturn()}
+     * Purges all connections in the pool. Connections currently in use are purged when returned to the pool, and idle
+     * connections are purged immediately. To mark connections stale without immediately scanning and purging the idle
+     * ones see {@link #purgeOnReturn()}.
      */
     public void purge() {
         purgeOnReturn();
@@ -3119,8 +3153,10 @@ public class ConnectionPool {
     }
 
     /**
-     * Purges connections when they are returned from the pool. This call does not purge idle connections until they are
-     * used. To purge idle connections see {@link #purge()}
+     * Marks all connections in the pool stale so that they are purged instead of reused. This call does not
+     * synchronously scan or purge idle connections: connections in use are closed when returned, and idle connections
+     * are retired by a later {@link #checkIdle()}, {@link #testAllIdle()} or pool cleaner pass, or when they are next
+     * borrowed and returned. To purge idle connections immediately see {@link #purge()}.
      */
     public void purgeOnReturn() {
         poolVersion.incrementAndGet();
@@ -3515,10 +3551,45 @@ public class ConnectionPool {
                 done = true;
                 throw x;
             } catch (InterruptedException x) {
-                // The queue waiter deregisters and fails itself when its
-                // caller is interrupted; no setup has claimed a connection
-                // here, so the future is complete from this caller's side.
-                done = true;
+                PooledConnection delivered = null;
+                if (pcFuture.isDone() && !pcFuture.isCancelled()) {
+                    try {
+                        delivered = pcFuture.get();
+                    } catch (InterruptedException y) {
+                        // No item was retrievable; keep the original interruption.
+                    } catch (ExecutionException | CancellationException y) {
+                        // The queue waiter was abandoned or cancelled and produced no item.
+                    }
+                }
+                if (delivered != null && configured.compareAndSet(false, true)) {
+                    // The queue handed a connection to its latch before this
+                    // caller observed the interrupt. Claim it so no other get()
+                    // or cancel() path can also retrieve it, fail the future
+                    // with the interruption and return the connection to the
+                    // pool asynchronously.
+                    done = true;
+                    SQLException interrupted = new SQLException(
+                            MessageFactory.get("connectionPool.poolWaitInterrupted"));
+                    interrupted.initCause(x);
+                    cause = interrupted;
+                    latch.countDown();
+                    final PooledConnection deliveredConnection = delivered;
+                    try {
+                        ConnectionPool.this.cancellator.execute(
+                                () -> discardInterruptedConnection(deliveredConnection));
+                    } catch (RuntimeException y) {
+                        // The executor is unbounded and never shut down, so this
+                        // is defensive. Return the connection inline rather than
+                        // stranding it.
+                        discardInterruptedConnection(deliveredConnection);
+                        log.warn(MessageFactory.get("connectionPool.unableToReturnTimedOutConnection"),
+                                PoolUtilities.maskCredentials(y));
+                    }
+                } else if (delivered == null) {
+                    // The queue waiter deregistered and failed itself when its
+                    // caller was interrupted; no connection was delivered.
+                    done = true;
+                }
                 throw x;
             }
             if (pc != null) {
@@ -3823,7 +3894,23 @@ public class ConnectionPool {
                     }
                 }
             } catch (SQLException x) {
-                log.debug("Unable to discard a timed-out asynchronous connection.",
+                log.debug("Unable to discard an abandoned or interrupted asynchronous connection.",
+                        PoolUtilities.maskCredentials(x));
+            }
+        }
+
+        /**
+         * Returns the connection delivered to an interrupted async waiter to
+         * the pool. The cleanup runs on the cancellation executor, so a driver
+         * operation during the hand-back does not delay the interrupted get().
+         *
+         * @param pooled the connection delivered to the interrupted waiter
+         */
+        private void discardInterruptedConnection(PooledConnection pooled) {
+            try {
+                discardProducedConnection(pooled);
+            } catch (Exception x) {
+                log.warn(MessageFactory.get("connectionPool.unableToReturnTimedOutConnection"),
                         PoolUtilities.maskCredentials(x));
             }
         }

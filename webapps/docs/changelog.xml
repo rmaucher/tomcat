@@ -509,6 +509,23 @@
         replaced with <code>?</code> so different values could result in the
         same digest. (markt)
       </fix>
+      <fix>
+        Fix the session expiry query of <code>DataSourceStore</code> overflowing
+        a 32 bit integer on some databases when a session has a maximum inactive
+        interval longer than about 24.8 days, which stopped expired sessions
+        from being removed from the store. (abernal)
+      </fix>
+      <fix>
+        Provide <code>HTTP_HOST</code> to CGI scripts and SSI pages for HTTP/2
+        requests, which use <code>:authority</code> rather than a
+        <code>host</code> header. (abernal)
+      </fix>
+      <fix>
+        Ensure that Tomcat fails to start if FIPS mode is requested via the
+        <code>OpenSSLLifecycleListener</code> but the FFM based OpenSSL support
+        is not available. Previously, when running on a version of Java earlier
+        than Java 25, the request for FIPS mode was ignored. (markt)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Coyote">
@@ -878,6 +895,32 @@
         start of the read rather than from the time the headers were read.
         (abernal)
       </fix>
+      <fix>
+        When a response sent using sendfile does not complete while the request
+        is being processed, measure the keep-alive timeout from the end of the
+        transfer rather than from the time the request was read, so that the
+        connection is not closed as soon as the transfer completes. (abernal)
+      </fix>
+      <fix>
+        Send the <code>100 (Continue)</code> response before reading the request
+        body when a TLS renegotiation is required to obtain the client
+        certificate for a request that used <code>Expect: 100-continue</code>.
+        Previously the body was read without the 100 response, so a client that
+        waited for it timed out and the request failed authentication.
+        (abernal)
+      </fix>
+      <fix>
+        Accept optional whitespace between the chunk size and the first chunk
+        extension of a chunked request body, as allowed by RFC 9112.
+        (abernal)
+      </fix>
+      <fix>
+        Do not fail a TLS renegotiation with the NIO connector when
+        <code>connectionTimeout</code> is set to <code>0</code> or
+        <code>-1</code> (no timeout).
+        Previously the renegotiation needed to obtain a client certificate
+        failed and the connection was closed. (abernal)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Jasper">
@@ -946,6 +989,11 @@
       <fix>
         Improve robustness of the Jasper compile and idle timers to system
         clock jumps. (dsoumis)
+      </fix>
+      <fix>
+        Register the <code>Param</code> tag plugin in the sample
+        <code>tagPlugins.xml</code> so that <code>c:import</code> with a nested
+        <code>c:param</code> works when the sample is used. (abernal)
       </fix>
     </changelog>
   </subsection>
@@ -1095,6 +1143,20 @@
         by a character from U+E000 to U+FFFF as malformed rather than encoding
         the two characters as if they were a surrogate pair. (dsoumis)
       </fix>
+      <fix>
+        When a server or proxy sends more than one
+        <code>WWW-Authenticate</code> or <code>Proxy-Authenticate</code>
+        header, have the WebSocket client use the first one it supports rather
+        than always the first one, as recommended by RFC 7616 section 3.7.
+        (abernal)
+      </fix>
+      <fix>
+        When the connection for a WebSocket session is closed while the
+        session is waiting for the client to respond to a close frame, for
+        example because the connector has been stopped, complete the close of
+        the session at that point rather than when the session close timeout
+        expires. (markt)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Web applications">
@@ -1188,6 +1250,22 @@
         <code>mapMembers</code> table are now <code>System.nanoTime()</code>
         values. (dsoumis)
       </fix>
+      <fix>
+        Do not notify the other nodes when an entry of a replicated map whose
+        value does not implement <code>Serializable</code>, and was therefore
+        never replicated, is removed, as that removed their own local entry
+        with the same key. A remove received from another node no longer
+        removes such a local entry. (abernal)
+      </fix>
+      <fix>
+        When no namespace is set in the environment, the Kubernetes membership
+        provider now reads the namespace of the pod from the service account
+        namespace file that Kubernetes mounts in every pod, rather than using
+        the <code>tomcat</code> namespace. Previously, a cluster deployed in
+        another namespace without <code>KUBERNETES_NAMESPACE</code> could not
+        list its pods and its nodes never found each other. Pull request
+        <pr>1305</pr> provided by Rajendra Alahari. (abernal)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="jdbc-pool">
@@ -1210,6 +1288,67 @@
         resetting them to the JDBC defaults. The warning about listing
         <code>StatementCache</code> before <code>QueryTimeoutInterceptor</code>
         is no longer needed and has been removed. (abernal)
+      </fix>
+      <fix>
+        Return the pooled connection delivered to an asynchronous borrower
+        when its waiting thread is interrupted after the connection has been
+        handed to the queue latch, instead of leaving the connection and its
+        pool slot unreachable. (remm)
+      </fix>
+      <fix>
+        Apply <code>rollbackOnReturn</code> and <code>commitOnReturn</code>
+        before closing a connection that is purge-stale, discarded, or
+        released by a graceful pool close, instead of skipping the configured
+        transaction termination on those paths. (remm)
+      </fix>
+      <fix>
+        Remove a connection from the busy queue when it is returned to a
+        gracefully closed pool, instead of releasing it while leaving it
+        counted as active and retained by the pool. (remm)
+      </fix>
+      <fix>
+        Track when a driver reports a null catalog as a known connection state
+        in the <code>ConnectionState</code> interceptor, avoiding repeated
+        <code>setCatalog(null)</code> calls and borrow failures while allowing
+        null catalog reads to be cached. (remm)
+      </fix>
+      <fix>
+        Restore a borrower-changed transaction isolation level to the
+        session's initial level after a configured default isolation level
+        has been permanently refused, and fail and retire the connection when
+        that baseline cannot be restored or is unknown, instead of leaking the
+        borrower's isolation setting to the next borrower. (remm)
+      </fix>
+      <fix>
+        Apply the configured catalog, read-only, transaction isolation and
+        auto-commit defaults before running init SQL when the
+        <code>ConnectionState</code> interceptor is configured, instead of
+        running initialization statements before those defaults. (remm)
+      </fix>
+      <fix>
+        Split the <code>jdbcInterceptors</code> definition list only on
+        semicolons outside parenthesized property lists, matching the
+        credential masker grammar so semicolons inside property values do not
+        break interceptor parsing. (remm)
+      </fix>
+      <fix>
+        Return display placeholders instead of raw SQL text from the
+        <code>initSQL</code>, <code>initSQLs</code> and
+        <code>validationQuery</code> bean and JMX attributes, consistent with
+        the configuration dump, while leaving the raw statements accessible
+        through the programmatic configuration objects. (remm)
+      </fix>
+      <fix>
+        Mask passwords containing an unencoded nested <code>://</code> in URL
+        userinfo sections as well, in the credential masker used by
+        configuration dumps, bean and JMX display attributes and log
+        diagnostics. (remm)
+      </fix>
+      <fix>
+        Capture each recycled statement's initial property independently so a
+        failing getter does not discard the others, leave unsupported properties
+        untouched, and handle non-fatal errors during statement decoration or
+        binding without escaping proxy creation. (remm)
       </fix>
     </changelog>
   </subsection>

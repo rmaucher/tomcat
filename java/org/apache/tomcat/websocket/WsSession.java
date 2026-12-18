@@ -37,7 +37,6 @@ import javax.naming.NamingException;
 
 import jakarta.websocket.ClientEndpointConfig;
 import jakarta.websocket.CloseReason;
-import jakarta.websocket.CloseReason.CloseCode;
 import jakarta.websocket.CloseReason.CloseCodes;
 import jakarta.websocket.DeploymentException;
 import jakarta.websocket.Endpoint;
@@ -725,6 +724,31 @@ public class WsSession implements Session {
 
 
     /**
+     * Called when the network connection has been closed by something other than this session, for example because
+     * the connector has been stopped. If the session has sent a close message and is waiting for the remote endpoint
+     * to respond, that response is never going to arrive. The close is completed rather than left for the container's
+     * session close timeout processing, which would keep the session, and the resources associated with it, until that
+     * timeout expired. A session for which the close process has not been started is not affected.
+     */
+    public void onConnectionClosed() {
+        if (state.compareAndSet(State.OUTPUT_CLOSING, State.CLOSING)) {
+            /*
+             * The local close is still being processed in another thread, which may be calling the end point's close
+             * handling. The session has to remain usable until that returns. Update the state so the local close
+             * process will also close the network connection once it has finished, as it does when a close message is
+             * received from the remote endpoint at this point.
+             */
+        } else if (state.compareAndSet(State.OUTPUT_CLOSED, State.CLOSED)) {
+            if (log.isTraceEnabled()) {
+                log.trace(sm.getString("wsSession.closeImmediately", id));
+            }
+            closeConnection();
+        }
+        // The other states are NO-OPs
+    }
+
+
+    /**
      * Called when a close message is received. Should only ever happen once. Also called after a protocol error when
      * the ProtocolHandler needs to force the closing of the connection.
      *
@@ -920,7 +944,7 @@ public class WsSession implements Session {
         Throwable writeFailure = wsRemoteEndpoint.getWriteFailure();
         if (writeFailure == null) {
             flushAndSendCloseMessage(closeReason);
-        } else if (closeReason.getCloseCode() != CloseCodes.CLOSED_ABNORMALLY) {
+        } else if (closeReason.getCloseCode().getCode() != CloseCodes.CLOSED_ABNORMALLY.getCode()) {
             fireEndpointOnError(writeFailure);
         }
     }
@@ -950,15 +974,19 @@ public class WsSession implements Session {
     private void sendCloseMessage(CloseReason closeReason) {
         // 125 is maximum size for the payload of a control message
         ByteBuffer msg = ByteBuffer.allocate(125);
-        CloseCode closeCode = closeReason.getCloseCode();
+        /*
+         * The handling of the close depends on the numeric value of the close code rather than the instance as an
+         * application may use its own CloseCode implementation.
+         */
+        int code = closeReason.getCloseCode().getCode();
         // NO_STATUS_CODE must not be put on the wire, send an empty close frame body instead
-        if (closeCode != CloseCodes.NO_STATUS_CODE) {
+        if (code != CloseCodes.NO_STATUS_CODE.getCode()) {
             // CLOSED_ABNORMALLY and TLS_HANDSHAKE_FAILURE should not be put on the wire
-            if (closeCode == CloseCodes.CLOSED_ABNORMALLY || closeCode == CloseCodes.TLS_HANDSHAKE_FAILURE) {
+            if (code == CloseCodes.CLOSED_ABNORMALLY.getCode() || code == CloseCodes.TLS_HANDSHAKE_FAILURE.getCode()) {
                 // PROTOCOL_ERROR is probably better than GOING_AWAY here
                 msg.putShort((short) CloseCodes.PROTOCOL_ERROR.getCode());
             } else {
-                msg.putShort((short) closeCode.getCode());
+                msg.putShort((short) code);
             }
 
             String reason = closeReason.getReasonPhrase();
@@ -968,7 +996,7 @@ public class WsSession implements Session {
         }
         msg.flip();
         try {
-            if (closeCode == CloseCodes.NORMAL_CLOSURE || closeCode == CloseCodes.NO_STATUS_CODE) {
+            if (code == CloseCodes.NORMAL_CLOSURE.getCode() || code == CloseCodes.NO_STATUS_CODE.getCode()) {
                 wsRemoteEndpoint.sendMessageBlock(Constants.OPCODE_CLOSE, msg, true);
             } else {
                 wsRemoteEndpoint.sendMessageBlock(Constants.OPCODE_CLOSE, msg, true,
@@ -985,7 +1013,7 @@ public class WsSession implements Session {
             // an abnormal closure (usually triggered by a failure to read/write
             // from/to the client). In this case do not trigger the endpoint's
             // error handling
-            if (closeCode != CloseCodes.CLOSED_ABNORMALLY) {
+            if (code != CloseCodes.CLOSED_ABNORMALLY.getCode()) {
                 localEndpoint.onError(this, e);
             }
         }
