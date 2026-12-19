@@ -53,8 +53,10 @@ public interface QuicProtocol {
      * the OpenSSL QUIC implementation (OpenSSL 4.x) that parameter is
      * fixed and cannot be configured via the public API, so the endpoint
      * cannot advertise a value below the transport default. The endpoint
-     * therefore uses the configured value for its own enforcement and warns
-     * when it differs from the value the peer observes. With the quiche
+     * therefore enforces the smaller of the configured value and the limit the
+     * peer observes (the transport limit when the configured value exceeds it)
+     * and warns when the configured value differs from the advertised transport
+     * limit. With the quiche
      * implementation ({@code org.apache.tomcat.util.net.quic.quiche}) the
      * parameter is configurable, so the configured value is what the peer
      * observes; quiche's own default is zero, which allows no bidirectional
@@ -223,7 +225,11 @@ public interface QuicProtocol {
      * typically preceded by a GOAWAY frame).
      *
      * @return The graceful shutdown error code for the application protocol,
-     *         or {@code 0} if the protocol defines none
+     *         which is always carried in the {@code CONNECTION_CLOSE}
+     *         application error code field. {@code 0} is an ordinary
+     *         application error code, not a request to omit the code or frame;
+     *         a protocol wanting a neutral shutdown code should return its
+     *         defined no-error code (for HTTP/3, {@code H3_NO_ERROR})
      */
     default long getGracefulShutdownErrorCode() {
         return 0;

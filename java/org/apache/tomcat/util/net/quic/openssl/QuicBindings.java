@@ -298,9 +298,10 @@ public class QuicBindings {
      *              {@code 0} accepts whichever is pending next. ({@code
      *              SSL_ACCEPT_STREAM_NO_BLOCK} is not used here.) The
      *              directional flags were added in OpenSSL 3.6: an OpenSSL 3.5
-     *              library either ignores them (accepting the next pending
-     *              stream of any direction) or fails the call; callers must
-     *              route by the observed stream type either way.
+     *              library ignores the unknown directional bits and can return
+     *              a stream of either direction; callers must route by the
+     *              observed {@code SSL_get_stream_type()} (which this package
+     *              does).
      * @return The SSL object for the accepted stream, or {@code NULL} if none is pending
      */
     public static MemorySegment SSL_accept_stream(MemorySegment conn, long flags) {
@@ -760,10 +761,11 @@ public class QuicBindings {
             // SSL_get_value_uint() raises SSL_R_STREAM_RECV_ONLY /
             // SSL_R_NO_STREAM when the statistic is unavailable. Callers
             // treat the negative result as a handled condition (keep the
-            // stream and warn at most once), so drain the error-queue entry
-            // here: otherwise it can overwrite an older root cause in the
-            // fixed-size per-thread ERR ring or be misattributed in a later
-            // diagnostic dump.
+            // stream and warn at most once), so clear the whole per-thread
+            // ERR queue here: otherwise the handled failure entry can overwrite
+            // an older entry in the fixed-size ERR ring or be misattributed in
+            // a later diagnostic dump. Callers needing an earlier diagnostic
+            // must capture it before calling this method.
             QuicDiagnostics.clearErrorQueue();
             return -1L;
         }
@@ -1085,8 +1087,10 @@ public class QuicBindings {
     /**
      * {@code int SSL_set_fd(SSL *s, int fd)}
      *
-     * @param s  The connection SSL object
-     * @param fd The file descriptor of the datagram socket backing the connection
+     * @param s  The listener or connection SSL object (must not be a QUIC
+     *           stream SSL object)
+     * @param fd The file descriptor of the datagram socket backing the
+     *           listener/connection
      * @return One on success or zero on failure
      */
     public static int SSL_set_fd(MemorySegment s, int fd) {

@@ -23,7 +23,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 import jakarta.servlet.http.HttpUpgradeHandler;
 
@@ -232,6 +231,8 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      */
     protected AbstractHttp3Protocol(QuicEndpoint<?> endpoint) {
         super(endpoint);
+        setConnectionTimeout(
+                org.apache.coyote.http11.Constants.DEFAULT_CONNECTION_TIMEOUT);
         // HTTP/3 has no sendfile path: response bodies must be written through
         // the output buffer as DATA frames. Disable sendfile so that
         // DefaultServlet uses the buffered copy path.
@@ -812,6 +813,12 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      */
     private volatile HttpParser httpParser = new HttpParser(null, null);
 
+    /**
+     * Serializes updates to the relaxed-character pair and its parser so the
+     * published parser is always built from both newly written values.
+     */
+    private final Object relaxedCharsLock = new Object();
+
 
     /**
      * Returns the characters that are additionally permitted in the request
@@ -822,7 +829,9 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      * @return The additional path characters, or {@code null} if none
      */
     public String getRelaxedPathChars() {
-        return relaxedPathChars;
+        synchronized (relaxedCharsLock) {
+            return relaxedPathChars;
+        }
     }
 
 
@@ -836,8 +845,11 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      *                         for none
      */
     public void setRelaxedPathChars(String relaxedPathChars) {
-        this.relaxedPathChars = relaxedPathChars;
-        this.httpParser = new HttpParser(relaxedPathChars, relaxedQueryChars);
+        synchronized (relaxedCharsLock) {
+            this.relaxedPathChars = relaxedPathChars;
+            this.httpParser = new HttpParser(relaxedPathChars,
+                    relaxedQueryChars);
+        }
     }
 
 
@@ -850,7 +862,9 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      * @return The additional query characters, or {@code null} if none
      */
     public String getRelaxedQueryChars() {
-        return relaxedQueryChars;
+        synchronized (relaxedCharsLock) {
+            return relaxedQueryChars;
+        }
     }
 
 
@@ -864,17 +878,11 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      *                          for none
      */
     public void setRelaxedQueryChars(String relaxedQueryChars) {
-        this.relaxedQueryChars = relaxedQueryChars;
-        // The parser rebuild is not atomic with concurrent relaxed-character
-        // changes: a request racing the update can briefly observe a parser
-        // built from one old and one new value. The race is benign and
-        // self-healing (the next update rebuilds both). This mutable-parser
-        // design is specific to the HTTP/3 parser attributes
-        // (setRelaxedPathChars()/setRelaxedQueryChars() and their getters);
-        // the HTTP/1.1 processor builds its parser once during init() and
-        // never rebuilds it on property changes, so it does not share this
-        // property.
-        this.httpParser = new HttpParser(relaxedPathChars, relaxedQueryChars);
+        synchronized (relaxedCharsLock) {
+            this.relaxedQueryChars = relaxedQueryChars;
+            this.httpParser = new HttpParser(relaxedPathChars,
+                    relaxedQueryChars);
+        }
     }
 
 
@@ -885,15 +893,18 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      * @return the HttpParser
      */
     public HttpParser getHttpParser() {
-        return httpParser;
+        synchronized (relaxedCharsLock) {
+            return httpParser;
+        }
     }
 
 
     /**
-     * The set of incoming request trailer header names that are allowed to be
-     * exposed to the application.
+     * The immutable snapshot of incoming request trailer header names that are
+     * allowed to be exposed to the application. Replacement is a single volatile
+     * publication, so readers never observe a partially updated allow-list.
      */
-    private final Set<String> allowedTrailerHeaders = ConcurrentHashMap.newKeySet();
+    private volatile Set<String> allowedTrailerHeaders = Collections.emptySet();
 
     /**
      * Set the names of incoming request trailer headers that this connector
@@ -907,35 +918,22 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      * @param commaSeparatedHeaders Comma separated list of header names
      */
     public void setAllowedTrailerHeaders(String commaSeparatedHeaders) {
-        // Jump through some hoops so we don't end up with an empty set while
-        // doing updates.
-        Set<String> toRemove = new HashSet<>(allowedTrailerHeaders);
+        Set<String> updated = new HashSet<>();
         if (commaSeparatedHeaders != null) {
-            String[] headers = commaSeparatedHeaders.split(",");
-            boolean added = false;
-            for (String header : headers) {
+            for (String header : commaSeparatedHeaders.split(",")) {
                 String trimmedHeader = header.trim().toLowerCase(Locale.ENGLISH);
-                if (trimmedHeader.isEmpty()) {
+                if (!trimmedHeader.isEmpty()) {
                     // A blank token is not a header name. It must especially
                     // not become an allowed empty field name, and a value that
                     // contains only blank tokens means "allow none".
-                    continue;
-                }
-                added = true;
-                if (toRemove.contains(trimmedHeader)) {
-                    toRemove.remove(trimmedHeader);
-                } else {
-                    allowedTrailerHeaders.add(trimmedHeader);
+                    updated.add(trimmedHeader);
                 }
             }
-            if (!added) {
-                allowedTrailerHeaders.clear();
-            } else {
-                allowedTrailerHeaders.removeAll(toRemove);
-            }
-        } else {
-            allowedTrailerHeaders.clear();
         }
+        // Publish one complete replacement. Concurrent setters therefore
+        // produce one of the requested configurations, never a mixture of the
+        // two read-modify-write sequences.
+        allowedTrailerHeaders = Collections.unmodifiableSet(updated);
     }
 
 
@@ -945,9 +943,8 @@ public abstract class AbstractHttp3Protocol extends AbstractProtocol<QuicStream>
      * @return The allowed trailer headers as a comma-separated string
      */
     public String getAllowedTrailerHeaders() {
-        // Chances of a change during execution of this line are small enough
-        // that a sync is unnecessary.
-        List<String> copy = new ArrayList<>(allowedTrailerHeaders);
+        Set<String> snapshot = allowedTrailerHeaders;
+        List<String> copy = new ArrayList<>(snapshot);
         return StringUtils.join(copy);
     }
 

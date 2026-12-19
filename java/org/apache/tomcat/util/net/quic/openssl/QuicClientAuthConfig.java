@@ -74,9 +74,12 @@ import org.apache.tomcat.util.res.StringManager;
  *     against an explicitly configured trust source.</li>
  * </ul>
  * <p>
- * Trust material comes from exactly one source: the OpenSSL-native
- * {@code caCertificateFile}/{@code caCertificatePath} pair, or a Java
- * truststore / custom {@link X509TrustManager}. The native source uses one
+ * Trust material comes from the OpenSSL-native
+ * {@code caCertificateFile}/{@code caCertificatePath} pair or from Java trust
+ * material; only native CA material cannot be combined with Java trust
+ * material. A custom {@link X509TrustManager} takes precedence over and
+ * ignores truststore attributes, while a Java truststore uses the configured
+ * truststore attributes when no custom manager is named. The native source uses one
  * {@code X509_STORE} per host, optionally loaded with CRLs and CRL-check
  * flags. A Java truststore uses a PKIX trust manager with revocation checking
  * disabled in its parameters; the configured CRL is enforced locally by a
@@ -169,12 +172,18 @@ public final class QuicClientAuthConfig {
     /** The OpenSSL-native CRL hash directory, or {@code null}. */
     public final String certificateRevocationListPath;
 
-    /** Whether the Java PKIX path was asked to enable revocation checking. */
+    /**
+     * Whether {@code SSLHostConfig.revocationEnabled} was configured. QUIC
+     * keeps the JDK PKIX revocation checker disabled and enforces configured
+     * CRLs locally (Java path) or in the native store; retained for validation
+     * and diagnostics.
+     */
     public final boolean revocationEnabled;
 
     /**
-     * Whether the native store or Java trust manager was built from the
-     * OpenSSL-native CA file/path source. Diagnostic-only: the transport does
+     * Whether the trust material is an OpenSSL-native {@code X509_STORE} built
+     * from {@code caCertificateFile}/{@code caCertificatePath} (false for Java
+     * trust managers and ignored modes). Diagnostic-only: the transport does
      * not read this field (the trust source is derivable from
      * {@link #verifyStore} and the CA attributes).
      */
@@ -204,7 +213,8 @@ public final class QuicClientAuthConfig {
 
     /**
      * The Java trust manager used for verification, or {@code null} when the
-     * native store or the {@code OPTIONAL_NO_CA} callback is used.
+     * native store, the {@code OPTIONAL_NO_CA} callback, the {@code NONE} mode
+     * or an ignored mode is used.
      */
     public final X509TrustManager trustManager;
 
@@ -295,11 +305,10 @@ public final class QuicClientAuthConfig {
         if (!javaTrust) {
             // SSLHostConfig.setTrustStore(KeyStore) configures a Java trust
             // source without setting truststoreFile or a custom manager.
-            // Compute it before the mode early returns so the ignored-material
-            // warnings cover in-memory stores uniformly. A blank truststoreFile
-            // raw field is treated as unset by this probe so it cannot trigger
-            // SSLHostConfig.getTruststore() I/O in ignored modes.
-            inMemoryTrust = hasInMemoryTrustStore(hostConfig);
+            // Use the I/O-free flag so a blank truststoreFile cannot trigger
+            // SSLHostConfig.getTruststore() loading or be mistaken for a
+            // configured in-memory truststore.
+            inMemoryTrust = hostConfig.hasInMemoryTruststore();
             javaTrust = inMemoryTrust;
         }
 
@@ -538,7 +547,13 @@ public final class QuicClientAuthConfig {
             throw new IllegalStateException(sm.getString(
                     "quicClientAuth.crlLookupFailed", crlFile));
         }
-        String adjusted = SSLHostConfig.adjustRelativePath(crlFile);
+        String adjusted;
+        try {
+            adjusted = SSLHostConfig.adjustRelativePath(crlFile);
+        } catch (java.io.FileNotFoundException e) {
+            throw new IllegalStateException(sm.getString(
+                    "quicClientAuth.crlLoadFailed", crlFile), e);
+        }
         if (QuicBindings.X509_LOOKUP_ctrl(lookup, QuicBindings.X509_L_FILE_LOAD,
                 arena.allocateFrom(adjusted), QuicBindings.X509_FILETYPE_PEM,
                 MemorySegment.NULL) != 1) {
@@ -556,7 +571,13 @@ public final class QuicClientAuthConfig {
             throw new IllegalStateException(sm.getString(
                     "quicClientAuth.crlLookupFailed", crlPath));
         }
-        String adjusted = SSLHostConfig.adjustRelativePath(crlPath);
+        String adjusted;
+        try {
+            adjusted = SSLHostConfig.adjustRelativePath(crlPath);
+        } catch (java.io.FileNotFoundException e) {
+            throw new IllegalStateException(sm.getString(
+                    "quicClientAuth.crlLoadFailed", crlPath), e);
+        }
         if (QuicBindings.X509_LOOKUP_ctrl(lookup, QuicBindings.X509_L_ADD_DIR,
                 arena.allocateFrom(adjusted), QuicBindings.X509_FILETYPE_PEM,
                 MemorySegment.NULL) != 1) {
@@ -635,7 +656,14 @@ public final class QuicClientAuthConfig {
             return (X509TrustManager) clazz.getConstructor().newInstance();
         }
 
-        KeyStore trustStore = hostConfig.getTruststore();
+        KeyStore trustStore;
+        try {
+            trustStore = hostConfig.getTruststore();
+        } catch (IOException e) {
+            throw new IllegalStateException(sm.getString(
+                    "quicClientAuth.trustStoreLoadFailed", hostName,
+                    truststoreFile == null ? "none" : truststoreFile), e);
+        }
         if (trustStore == null) {
             throw new IllegalStateException(sm.getString(
                     "quicClientAuth.trustStoreLoadFailed", hostName,
@@ -667,7 +695,12 @@ public final class QuicClientAuthConfig {
         TrustManagerFactory tmf = TrustManagerFactory.getInstance(algorithm);
         Collection<? extends CRL> crls = null;
         if (crlFile != null) {
-            crls = getCRLs(crlFile);
+            try {
+                crls = getCRLs(crlFile);
+            } catch (IOException | CertificateException | CRLException e) {
+                throw new IllegalStateException(sm.getString(
+                        "quicClientAuth.crlLoadFailed", crlFile), e);
+            }
             // LocalCrlTrustManager evaluates every configured CRL as a
             // complete CRL. A delta CRL only lists revocations since its base
             // CRL, so treating it as complete would under-report revocations
@@ -1083,27 +1116,6 @@ public final class QuicClientAuthConfig {
             }
         }
         QuicBindings.OPENSSL_sk_free(names);
-    }
-
-
-    private static boolean hasInMemoryTrustStore(SSLHostConfig hostConfig) {
-        try {
-            return hostConfig.getTruststore() != null;
-        } catch (IOException ioe) {
-            if (hostConfig.getTruststoreFile() != null &&
-                    trimToNull(hostConfig.getTruststoreFile()) == null) {
-                // A blank truststoreFile raw field is treated as unset here:
-                // SSLHostConfig.getTruststore() would otherwise attempt I/O on
-                // the blank path even in modes that ignore the Java truststore.
-                return false;
-            }
-            // getTruststore() only performs I/O when truststoreFile is set,
-            // and callers short-circuit that non-blank case before calling
-            // this method.
-            throw new IllegalStateException(sm.getString(
-                    "quicClientAuth.trustStoreLoadFailed",
-                    hostConfig.getHostName(), "in-memory"), ioe);
-        }
     }
 
 

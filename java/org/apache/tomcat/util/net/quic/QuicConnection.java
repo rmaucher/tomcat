@@ -60,8 +60,10 @@ public interface QuicConnection {
      * control stream's known-frame limit).
      * <p>
      * Transports that always allocate the full read buffer for such a stream
-     * return that configured size. A transport that starts with a smaller
-     * buffer and grows it on demand must still return the grown window,
+     * return that effective read buffer size (including any transport-specific
+     * minimum floor, which may exceed the raw configured property value). A
+     * transport that starts with a smaller buffer and grows it on demand must
+     * still return the grown window,
      * because the buffer grows to it once full; callers compare against the
      * larger of this value and the current buffer capacity.
      *
@@ -110,11 +112,15 @@ public interface QuicConnection {
      * the two cases cannot be distinguished here, so callers must treat an
      * empty result as "no usable server name". Implementations sanitize the
      * client-controlled value: a malformed name (out-of-range length, control
-     * or non-ASCII characters) is treated like a missing SNI and reported as
-     * an empty string.
+     * or non-ASCII characters) is reported as an empty string by this method.
+     * That report does not define handshake policy: transports may reject a
+     * malformed SNI fail-closed during the handshake (the OpenSSL transport
+     * does) instead of proceeding as if no SNI was sent. Implementations
+     * normalize returned host names to lower case.
      *
-     * @return The requested host name, or an empty string if none was sent
-     *         or the value could not be determined; never {@code null}
+     * @return The requested host name in lower case, or an empty string if
+     *         none was sent, the value could not be determined, or it was
+     *         malformed; never {@code null}
      */
     String getSniHostName();
 
@@ -188,7 +194,10 @@ public interface QuicConnection {
      * will succeed. When the stream is in a terminal state that can never
      * accept the data, the transport consumes the buffer entirely and reports
      * every byte as accepted, so the caller drops its pending state instead
-     * of retrying forever.
+     * of retrying forever. A connection that has begun closing (a
+     * {@code CONNECTION_CLOSE} has been queued) is terminal for writes as well:
+     * transports consume the remaining buffer, advance its position to the
+     * limit and return the remaining length without invoking a native send.
      * <p>
      * An implementation may throw an unchecked exception when the native write
      * fails. The buffer position is restored before the exception propagates,

@@ -38,6 +38,28 @@ public interface OutputBuffer {
 
 
     /**
+     * Marks the beginning of a logical application write. Protocols that queue non-blocking output may use this
+     * boundary to treat all frames produced by one application write as a unit even when the connector splits the
+     * write into several {@link #doWrite(ByteBuffer)} calls. Implementations that do not need this information may
+     * ignore it. The default implementation is a NO-OP.
+     */
+    default void startWriteBatch() {
+        // NO-OP
+    }
+
+
+    /**
+     * Marks the end of a logical application write previously started with {@link #startWriteBatch()}. The default
+     * implementation is a NO-OP.
+     *
+     * @throws IOException If finalizing the write reveals a terminal output failure
+     */
+    default void endWriteBatch() throws IOException {
+        // NO-OP
+    }
+
+
+    /**
      * Bytes written to the underlying socket. This includes the effects of chunking, compression, etc.
      *
      * @return Bytes written for the current request

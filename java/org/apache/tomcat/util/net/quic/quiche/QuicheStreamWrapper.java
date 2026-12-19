@@ -92,7 +92,7 @@ public class QuicheStreamWrapper implements QuicStream {
      * poll thread; {@link #hasBufferedReadData()} may read its position from
      * worker threads as a racy-but-harmless hint (see that method's javadoc).
      */
-    private ByteBuffer readBuffer;
+    private volatile ByteBuffer readBuffer;
 
     /**
      * Write buffer for pending data to send on the stream.
@@ -199,7 +199,11 @@ public class QuicheStreamWrapper implements QuicStream {
      * Creates a new stream wrapper.
      *
      * @param streamId   The QUIC stream ID
-     * @param connection The parent connection
+     * @param connection The parent connection; production callers pass a
+     *                   non-null connection, while defensive/test construction
+     *                   with {@code null} is tolerated (interest-release
+     *                   notifications in {@link #setDeregistered()} are then
+     *                   skipped)
      * @param buffer     The read buffer
      */
     public QuicheStreamWrapper(long streamId, QuicheConnectionWrapper connection,
@@ -297,6 +301,15 @@ public class QuicheStreamWrapper implements QuicStream {
 
 
     /**
+     * Discards any Java-side prefetched read bytes. Used when the read side
+     * is locally aborted so later reads and probes see an empty buffer.
+     */
+    void clearReadBuffer() {
+        readBuffer = ByteBuffer.allocate(0);
+    }
+
+
+    /**
      * Grows the read buffer to the given capacity, retaining the bytes
      * currently buffered (put mode). Called on the poll thread only, before
      * the buffered bytes are handed to the protocol manager.
@@ -328,7 +341,10 @@ public class QuicheStreamWrapper implements QuicStream {
 
 
     /**
-     * Sets the current read state.
+     * Sets the current read state. Any state other than {@link ReadState#OK}
+     * also latches the volatile {@code readPending} readiness hint so parked
+     * readers and re-arm sweeps observe the terminal condition even after the
+     * native readable edge is gone.
      *
      * @param state The read state
      */
@@ -351,11 +367,13 @@ public class QuicheStreamWrapper implements QuicStream {
 
 
     /**
-     * Records that the peer's FIN was observed, transitioning the read state.
-     * A terminal reset state is never downgraded to FINISHED: quiche reports
-     * a reset stream as finished once the one-shot reset error has been
-     * consumed, and losing the reset would turn an aborted body into a clean
-     * end of stream.
+     * Records that the peer's FIN was observed, transitioning the read state
+     * to {@link ReadState#FINISHED} and latching the volatile {@code readPending}
+     * readiness hint so parked readers and re-arm sweeps observe the terminal
+     * condition. A terminal reset/close state is never downgraded to FINISHED:
+     * quiche reports a reset stream as finished once the one-shot reset error
+     * has been consumed, and losing the reset would turn an aborted body into a
+     * clean end of stream.
      */
     public void setFinReceived() {
         ReadState state = this.readState;
@@ -566,7 +584,10 @@ public class QuicheStreamWrapper implements QuicStream {
 
 
     /**
-     * Marks the stream as freed (transport state gone). Idempotent.
+     * Marks the stream as freed (transport state gone) and latches the volatile
+     * {@code readPending} readiness hint so a parked reader observes the
+     * terminal state even if the native readable edge was already consumed.
+     * Idempotent.
      */
     public void setFreed() {
         this.freed = true;
@@ -588,7 +609,14 @@ public class QuicheStreamWrapper implements QuicStream {
 
 
     /**
-     * Marks this stream as deregistered from the endpoint.
+     * Marks this stream as deregistered from the endpoint. Idempotent. In
+     * addition to setting the flag, this latches the volatile {@code readPending}
+     * readiness hint, clears the {@code socketWrapper} back-pointer to break the
+     * wrapper/stream cycle, and releases any still-latched read/write interest
+     * registrations on the parent connection (skipped if the wrapper was
+     * constructed with a {@code null} connection). Callers that may race with
+     * read/write notifications rely on the atomic interest-latch transition so
+     * exactly one side releases the connection's re-arm registration.
      */
     public void setDeregistered() {
         this.deregistered = true;
@@ -608,11 +636,14 @@ public class QuicheStreamWrapper implements QuicStream {
         // balanced; the CAS makes this race-free against the notify path
         // that normally clears the latch (exactly one of them sees the
         // true→false transition and releases the re-arm registration).
-        if (clearWriteInterest()) {
-            connection.releaseWriteRearm(this);
-        }
-        if (clearReadInterest()) {
-            connection.removeReadInterestRearm(this);
+        QuicheConnectionWrapper conn = this.connection;
+        if (conn != null) {
+            if (clearWriteInterest()) {
+                conn.releaseWriteRearm(this);
+            }
+            if (clearReadInterest()) {
+                conn.removeReadInterestRearm(this);
+            }
         }
     }
 

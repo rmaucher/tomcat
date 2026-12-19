@@ -33,7 +33,9 @@ import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
@@ -375,56 +377,71 @@ class QuicheCertificateManager {
                     hostName));
         }
         String cipherSuites = sslHostConfig.getCipherSuites();
-        if (cipherSuites != null &&
-                !SSLHostConfig.DEFAULT_TLS_CIPHERS_13.equals(cipherSuites)) {
-            // quiche 0.30.1 exposes no cipher-list control; silently serving
-            // the fixed built-in TLS 1.3 suites would ignore an explicit
-            // administrator restriction. Follow the fail-closed policy used
-            // for the other unsupported TLS settings.
+        if (cipherSuites != null) {
+            // quiche 0.30.1 exposes no cipher-list control and always serves
+            // the fixed built-in TLS 1.3 suite set. Accept that set in any
+            // order, but reject subsets, unknown suites or exclusions rather
+            // than silently ignoring an administrator restriction.
+            Set<String> expected = new HashSet<>();
+            for (String suite : SSLHostConfig.DEFAULT_TLS_CIPHERS_13.split(":")) {
+                expected.add(suite);
+            }
+            Set<String> requested = new HashSet<>();
+            for (String value : cipherSuites.split(":")) {
+                String suite = value.trim();
+                if (suite.isEmpty()) {
+                    continue;
+                }
+                if (!expected.contains(suite) || !requested.add(suite)) {
+                    throw new IOException(sm.getString(
+                            "quicheEndpoint.cipherSuitesUnsupported", hostName));
+                }
+            }
+            if (!requested.equals(expected)) {
+                throw new IOException(sm.getString(
+                        "quicheEndpoint.cipherSuitesUnsupported", hostName));
+            }
+        }
+        String groups = sslHostConfig.getGroups();
+        if (sslHostConfig.isGroupsExplicitlyConfigured() &&
+                groups != null && !groups.trim().isEmpty()) {
+            // quiche 0.30.1's binding exposes no named-group configuration,
+            // so silently using BoringSSL's default group list would discard
+            // an explicit security-related restriction. Fail closed.
             throw new IOException(sm.getString(
-                    "quicheEndpoint.cipherSuitesUnsupported", hostName));
+                    "quicheEndpoint.groupsUnsupported", hostName, groups));
         }
         SSLHostConfig.CertificateVerification verification =
                 sslHostConfig.getCertificateVerification();
         String caFile = trimToNull(sslHostConfig.getCaCertificateFile());
         String caPath = trimToNull(sslHostConfig.getCaCertificatePath());
+        boolean nativeTrust = caFile != null || caPath != null;
         String rawTruststoreFile = sslHostConfig.getTruststoreFile();
         String truststoreFile = trimToNull(rawTruststoreFile);
-        if (rawTruststoreFile != null && truststoreFile == null) {
-            // A whitespace-only truststoreFile is treated as unset by the trim
-            // convention, but SSLHostConfig.getTruststore() inspects the raw
-            // field and would perform I/O on the blank path. Reject it with an
-            // accurate diagnostic before any raw-field probe.
-            throw new IOException(sm.getString(
-                    "quicheEndpoint.blankTruststoreFile", hostName));
-        }
         String trustManagerClassName =
                 trimToNull(sslHostConfig.getTrustManagerClassName());
+        String jvmDefaultTruststore =
+                System.getProperty("javax.net.ssl.trustStore");
         // A truststoreFile inherited from the javax.net.ssl.trustStore JVM
         // default is not a host configuration and is irrelevant to the quiche
         // transport (which has no Java trust path); only a value that differs
-        // from the JVM default blocks the native-CA configuration. The
-        // distinction is made by comparison here rather than by adding an
-        // "explicitly set" flag to SSLHostConfig. An explicitly configured
-        // value that happens to equal the JVM default is indistinguishable
-        // (accepted corner case: the transport cannot use it either way, and
-        // OPTIONAL still requires a native CA).
+        // from the JVM default blocks the native-CA configuration. For an
+        // inherited blank value compare the raw strings as well so an explicit
+        // blank truststoreFile (raw value non-null while the JVM property is
+        // unset) is still rejected below.
         boolean truststoreInherited = isInheritedJvmDefaultTruststore(
-                truststoreFile, System.getProperty("javax.net.ssl.trustStore"));
+                truststoreFile, jvmDefaultTruststore) ||
+                (truststoreFile == null && rawTruststoreFile != null &&
+                        rawTruststoreFile.equals(jvmDefaultTruststore));
+        boolean truststoreFileBlank = rawTruststoreFile != null &&
+                truststoreFile == null && !truststoreInherited;
+        boolean inMemoryTrust = sslHostConfig.hasInMemoryTruststore();
+        // An explicitly blank or otherwise non-inherited truststoreFile must
+        // not hide an in-memory KeyStore. Only the deliberate inherited JVM
+        // default exception suppresses that Java trust source.
         boolean javaTrust = (truststoreFile != null && !truststoreInherited) ||
-                trustManagerClassName != null;
-        if (!javaTrust && truststoreFile == null) {
-            // SSLHostConfig.setTrustStore(KeyStore) is a Java trust source
-            // even though it sets neither of the string attributes above.
-            // Only consult getTruststore() when no file is configured:
-            // getTruststore() loads truststoreFile, so consulting it for an
-            // inherited JVM-default file would defeat the exclusion above
-            // (and make an unrelated JVM flag block OPTIONAL endpoints).
-            // The corner case "inherited file plus an in-memory KeyStore" is
-            // therefore ignored; quiche cannot use either source anyway, and
-            // OPTIONAL still requires a native CA.
-            javaTrust = sslHostConfig.getTruststore() != null;
-        }
+                trustManagerClassName != null ||
+                (inMemoryTrust && !truststoreInherited);
         String crlFile =
                 trimToNull(sslHostConfig.getCertificateRevocationListFile());
         String crlPath =
@@ -436,6 +453,18 @@ class QuicheCertificateManager {
             // the handshake.
             throw new IOException(sm.getString(
                     "quicheEndpoint.ocspUnsupported", hostName));
+        }
+
+        // A blank truststoreFile is only an error when it would be the Java
+        // trust source (no native CA, custom manager or in-memory KeyStore)
+        // and client-auth verification is not disabled. NONE modes ignore
+        // trust material; native-CA/custom-manager configurations never
+        // consult the blank file.
+        if (truststoreFileBlank && trustManagerClassName == null &&
+                !nativeTrust && !inMemoryTrust &&
+                verification != SSLHostConfig.CertificateVerification.NONE) {
+            throw new IOException(sm.getString(
+                    "quicheEndpoint.blankTruststoreFile", hostName));
         }
 
         switch (verification) {
@@ -899,6 +928,11 @@ class QuicheCertificateManager {
      *                     file permissions cannot be restricted
      */
     private File materializeKeyPem(String keyFile) throws IOException {
+        // A JVM crash or SIGKILL between temp-file creation and the normal
+        // cleanup can leave this owner-only (0600) private-key PEM behind in
+        // java.io.tmpdir; no in-process cleanup can run in that case. The
+        // normal success path deletes it immediately after the native load,
+        // and failure paths delete it in materializePem()'s finally.
         return materializePem(readConfigFileBytes(keyFile), "quiche-key-", true);
     }
 
@@ -958,7 +992,7 @@ class QuicheCertificateManager {
                 sb.append(encoder.encodeToString(certificate.getEncoded()));
                 sb.append("\n-----END CERTIFICATE-----\n");
             } catch (CertificateException e) {
-                throw new IOException(sm.getString("quicheEndpoint.certParseError",
+                throw new IOException(sm.getString("quicheEndpoint.certEncodeError",
                         certificate.getSubjectX500Principal().getName()), e);
             }
         }

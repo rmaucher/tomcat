@@ -702,7 +702,9 @@
   password and algorithm attributes) and <strong>trustManagerClassName</strong>
   are supported trust sources. An <code>optional</code> host without an
   explicit trust source uses the OpenSSL default verify paths and logs a
-  warning; if those are not usable the connector fails to start.
+  warning; if those are not usable the default store is left empty (the
+  connector still starts) and presented client certificates are rejected at
+  handshake.
   A <code>required</code> host without an explicit trust source, or a
   <code>required</code> host that also configures pre-shared keys, is rejected
   at bind time. <strong>certificateVerificationDepth</strong> is applied to the
@@ -712,9 +714,14 @@
   load <strong>certificateRevocationListFile</strong> and/or
   <strong>certificateRevocationListPath</strong> (a hash-named OpenSSL CRL
   directory), enable the native CRL-check flags, and fail the handshake when a
-  CRL is missing, cannot be parsed or has expired. A Java truststore path uses
-  a PKIX trust manager with the configured CRL and CRL-only revocation options
-  (<code>PREFER_CRLS</code> and <code>NO_FALLBACK</code>); the
+  CRL is missing, cannot be parsed or has expired. A Java truststore path keeps
+  the JDK PKIX revocation checker disabled (<code>setRevocationEnabled(false)</code>)
+  and enforces the configured CRL file locally after chain validation through
+  <code>LocalCrlTrustManager</code>; delta and empty CRL files are rejected at
+  build time, and the local check covers only certificates presented by the
+  peer (intermediates supplied by the truststore itself are not
+  revocation-checked). Non-PKIX trust-manager algorithms cannot be combined
+  with a CRL file. The
   <strong>certificateRevocationListPath</strong> attribute is OpenSSL-native
   only and is rejected with a Java truststore or custom trust manager. A
   custom trust manager must enforce CRL checking itself; combining it with

@@ -52,25 +52,29 @@ import java.io.Serial;
  * <ul>
  * <li>Blocked streams (field section requires entries not yet inserted,
  * RFC 9204 Sections 2.2.1 and 2.1.2): {@link QpackBlockedException}. When
- * blocking is enabled and the required inserts arrive within the configured
- * timeout/allowance, the caller blocks the stream and re-decodes it; when
- * blocking is disabled (the default), the allowance is exhausted, the wait
- * times out, or the section blocks again, the caller maps it to a connection
- * error of type {@code H3_QPACK_DECOMPRESSION_FAILED}.</li>
+ * blocking is enabled, the caller first blocks the stream waiting for the
+ * required inserts, bounded by {@code qpackBlockedStreamTimeoutMs} and the
+ * per-connection blocked-stream slot allowance ({@code qpackBlockedStreams}),
+ * and re-decodes the section once they have arrived; when blocking is disabled
+ * (the default), the slot allowance is exhausted, the wait times out, or the
+ * section blocks again, the caller maps it to a connection error of type
+ * {@code H3_QPACK_DECOMPRESSION_FAILED}.</li>
  * <li>Oversize decode values (an integer or string larger than this
  * implementation can decode, RFC 9204 Section 7.4):
  * {@link QpackValueTooLargeException} - a <em>stream</em> error of type
  * {@code QPACK_DECOMPRESSION_FAILED} when met on a request stream, still
  * a connection error of the appropriate type on the encoder or decoder
  * stream.</li>
- * <li>Size-limit violations on a request stream (decoded field section
- * exceeds the advertised {@code max_field_section_size}, defined in RFC 9114
- * Section 7.2.4.1, or the local connector header-count limit configured via
- * {@code AbstractProtocol.maxHeaderCount}): {@link Http3Exception} with
- * {@code H3_MESSAGE_ERROR} - fail only the affected stream. RFC 9114 Section
- * 4.2.2 describes header-size constraints and permits an HTTP 431 response;
- * the {@code H3_MESSAGE_ERROR} stream-reset classification is Tomcat's local
- * policy under RFC 9114 Section 4.1.2's malformed-message rule.</li>
+ * <li>Size/count violations on a request-stream field section: the applicable
+ * limits are the advertised {@code max_field_section_size} (RFC 9114 Section
+ * 7.2.4.1) and {@code AbstractProtocol.maxHeaderCount} for request header
+ * sections, and {@code AbstractHttp3Protocol.maxTrailerSize} /
+ * {@code maxTrailerCount} (negative disables the check) for trailer sections.
+ * The decoder throws {@link Http3Exception} with {@code H3_MESSAGE_ERROR} -
+ * fail only the affected stream. RFC 9114 Section 4.2.2 describes header-size
+ * constraints and permits an HTTP 431 response; the {@code H3_MESSAGE_ERROR}
+ * stream-reset classification is Tomcat's local policy under RFC 9114 Section
+ * 4.1.2's malformed-message rule.</li>
  * </ul>
  */
 public class QpackException extends Exception {

@@ -92,8 +92,11 @@ public class Ngtcp2StreamWrapper implements QuicStream {
 
     /**
      * Read buffer for data received from the stream (put-mode protocol).
+     * Replaced when a client unidirectional stream's buffer grows or shrinks;
+     * the field is volatile so readers on other threads see the current
+     * buffer instance.
      */
-    private final ByteBuffer readBuffer;
+    private volatile ByteBuffer readBuffer;
 
     /**
      * Write buffer for pending data to send on the stream.
@@ -307,6 +310,53 @@ public class Ngtcp2StreamWrapper implements QuicStream {
      */
     public ByteBuffer getReadBuffer() {
         return readBuffer;
+    }
+
+
+    /**
+     * Discards any Java-side prefetched read bytes. Used when the read side
+     * is locally aborted so later reads and probes see an empty buffer.
+     */
+    void clearReadBuffer() {
+        readBuffer = ByteBuffer.allocate(0);
+    }
+
+
+    /**
+     * Grows the read buffer to the given capacity, retaining the bytes
+     * currently buffered (put mode). Called on the poll thread only, before
+     * the buffered bytes are handed to the protocol manager.
+     *
+     * @param newCapacity The new capacity; ignored when not larger than the
+     *                    current capacity (the method is a no-op then)
+     */
+    public void growReadBuffer(int newCapacity) {
+        ByteBuffer current = readBuffer;
+        if (current == null || newCapacity <= current.capacity()) {
+            return;
+        }
+        ByteBuffer grown = ByteBuffer.allocate(newCapacity);
+        current.flip();
+        grown.put(current);
+        readBuffer = grown;
+    }
+
+
+    /**
+     * Shrinks an empty read buffer to the given capacity. Used after an
+     * unknown client unidirectional stream has been identified as discarded
+     * and consumed all buffered bytes.
+     *
+     * @param newCapacity The new capacity; ignored when the buffer is null,
+     *                    not empty, or already no larger than this value
+     */
+    public void shrinkReadBuffer(int newCapacity) {
+        ByteBuffer current = readBuffer;
+        if (current == null || current.position() != 0 ||
+                current.capacity() <= newCapacity) {
+            return;
+        }
+        readBuffer = ByteBuffer.allocate(newCapacity);
     }
 
 

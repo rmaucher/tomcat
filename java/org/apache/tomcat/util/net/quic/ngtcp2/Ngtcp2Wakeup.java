@@ -288,10 +288,12 @@ final class Ngtcp2Wakeup {
      *         spin the CPU).
      */
     int await(long timeoutMs) {
-        // The wake primitive is released only after the poll loop has stopped,
-        // but guard the native segments anyway: a violated close-after-loop
-        // contract must fail the wait (-1) instead of touching memory from a
-        // released arena (the quiche and OpenSSL twins have the same guard).
+        // Best-effort late detection only: the wake primitive is released only
+        // after the poll loop has stopped, and this volatile check converts a
+        // wait on an already-closed primitive into -1 without touching a
+        // released arena. It does not protect against a concurrent close(); a
+        // close-after-poll-loop contract violation remains prohibited (the
+        // quiche and OpenSSL twins have the same guard).
         if (closed) {
             return -1;
         }
@@ -359,6 +361,14 @@ final class Ngtcp2Wakeup {
                 }
                 return -1;
             }
+            if (rc == 0 && finite &&
+                    (deadline == Long.MAX_VALUE ||
+                            System.nanoTime() - deadline < 0)) {
+                // poll(2) only accepts an int millisecond timeout, so a larger
+                // finite timeout is clamped to Integer.MAX_VALUE per call.
+                // Continue polling until the original deadline.
+                continue;
+            }
             int events = 0;
             if (ready(SLOT_WAKE)) {
                 events |= EVENT_WAKE;
@@ -393,7 +403,9 @@ final class Ngtcp2Wakeup {
      */
     void consumeWake() {
         if (closed) {
-            // Released wake primitive: nothing can be legitimately pending.
+            // Best-effort late detection of an already-closed primitive. This
+            // does not protect against a concurrent close(); the
+            // close-after-poll-loop contract remains required.
             return;
         }
         try {

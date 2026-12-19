@@ -145,8 +145,8 @@ public class QuicStreamWrapper implements QuicStream {
      * parked" - the deferred drain runs on a live poll thread, where a waiter
      * can be parked - but that a released claim is always observable by the
      * waiter: every stream the deferred drain can claim was deregistered before
-     * it was queued (all QuicOpenSSLEndpoint.queueStreamDrain call sites
-     * deregister first), and a waiter that loses the CAS re-checks
+     * it was queued (all QuicNativeMailbox.queueStreamDrain call sites, used by
+     * QuicOpenSSLEndpoint, deregister first), and a waiter that loses the CAS re-checks
      * isFreed()/isDeregistered()/wrapper.isClosed() before deciding to stay
      * parked, so it releases its active-handler reference instead of waiting
      * for a wake that never comes. For the freeSslIfIdle() shutdown and
@@ -237,8 +237,13 @@ public class QuicStreamWrapper implements QuicStream {
     private volatile boolean concluded;
 
     /**
-     * Whether the native SSL object has been freed.
-     * Prevents double-free from both explicit cleanup and Cleaner.
+     * One-shot ownership/attempt flag for freeing the native SSL object. Set
+     * to {@code true} before {@code SSL_free()} is invoked; a failed
+     * {@code SSL_free()} leaves it {@code true} even though the native object
+     * may still be alive, and records the failure on the owning connection's
+     * sticky {@code streamFreeFailed} flag. Callers must therefore consult that
+     * connection failure flag (not {@link #isFreed()} alone) before assuming
+     * native resources were released.
      * <p>
      * An {@link AtomicBoolean} shared with the Cleaner's {@link State} so the
      * State can check/set the flag WITHOUT holding a strong reference to this
@@ -451,12 +456,21 @@ public class QuicStreamWrapper implements QuicStream {
      * configured re-assembly window. Must be called on the poll thread when no
      * caller holds the old buffer for further use.
      *
-     * @param capacity The requested capacity; ignored when not larger than
-     *                 the current capacity
+     * @param capacity The requested capacity; ignored when {@code <= 0}.
+     *                 Allocates a buffer of the requested capacity when the
+     *                 read buffer has not been allocated yet, otherwise ignored
+     *                 when not larger than the current capacity
      */
     public void growReadBuffer(int capacity) {
+        if (capacity <= 0) {
+            return;
+        }
         ByteBuffer current = readBuffer;
-        if (current == null || capacity <= current.capacity()) {
+        if (current == null) {
+            readBuffer = ByteBuffer.allocate(capacity);
+            return;
+        }
+        if (capacity <= current.capacity()) {
             return;
         }
         ByteBuffer grown = ByteBuffer.allocate(capacity);
@@ -472,11 +486,13 @@ public class QuicStreamWrapper implements QuicStream {
      * re-assembly buffer each. Must be called on the poll thread when the
      * buffer holds no unconsumed bytes.
      *
-     * @param capacity The requested capacity; ignored when not smaller than
-     *                 the current capacity. Throws {@link IllegalStateException}
-     *                 when a smaller replacement would discard unconsumed bytes
-     *                 (the buffer must be an empty put-mode buffer with
-     *                 position 0 and limit equal to capacity).
+     * @param capacity The requested capacity; ignored when {@code <= 0}, when
+     *                 the read buffer is {@code null}, or when not smaller
+     *                 than the current capacity. The caller must pass an empty
+     *                 freshly-compacted put-mode buffer (position 0, limit ==
+     *                 capacity); a flipped full read-mode buffer has the same
+     *                 position/limit values and cannot be distinguished here, so
+     *                 callers must not shrink while unconsumed bytes exist.
      */
     public void shrinkReadBuffer(int capacity) {
         ByteBuffer current = readBuffer;
@@ -485,9 +501,9 @@ public class QuicStreamWrapper implements QuicStream {
             return;
         }
         if (current.position() != 0 || current.limit() != current.capacity()) {
-            // Require an empty put-mode buffer: position==0 and limit==capacity.
-            // A read-mode/flipped buffer with unconsumed bytes in
-            // [position, limit) must not be silently discarded.
+            // Defensive check for an obviously non-empty/read-mode buffer;
+            // ByteBuffer has no queryable mode flag, so callers must guarantee
+            // a freshly compacted empty put-mode buffer.
             throw new IllegalStateException(
                     "shrinkReadBuffer requires an empty put-mode buffer: "
                             + "position=" + current.position() +
@@ -577,22 +593,22 @@ public class QuicStreamWrapper implements QuicStream {
      *
      * @param state The native stream read state constant
      *
-     * @return The mapped read state
+     * @return The mapped read state, or {@code null} for
+     *         {@code SSL_STREAM_STATE_NONE}/unknown values (a failed state
+     *         query or a non-stream object); callers must not overwrite a
+     *         cached terminal state with that result
      */
     static ReadState mapNativeState(int state) {
         return switch (state) {
-            // WRONG_DIR means "not readable in this direction"; it cannot
-            // be reported for a read-eligible stream (R events are only
-            // delivered for read-capable streams), so it - like the
-            // SSL_STREAM_STATE_NONE sentinel the default covers - is
-            // harmless and maps to OK. Listing it explicitly documents the
-            // invariant the default relied on.
+            // WRONG_DIR means "not readable in this direction"; it cannot be
+            // reported for a read-eligible stream (R events are only delivered
+            // for read-capable streams), so it maps to the neutral OK state.
             case QuicPoll.SSL_STREAM_STATE_OK, QuicPoll.SSL_STREAM_STATE_WRONG_DIR -> ReadState.OK;
             case QuicPoll.SSL_STREAM_STATE_FINISHED -> ReadState.FINISHED;
             case QuicPoll.SSL_STREAM_STATE_RESET_LOCAL -> ReadState.RESET_LOCAL;
             case QuicPoll.SSL_STREAM_STATE_RESET_REMOTE -> ReadState.RESET_REMOTE;
             case QuicPoll.SSL_STREAM_STATE_CONN_CLOSED -> ReadState.CONN_CLOSED;
-            default -> ReadState.OK;
+            default -> null;
         };
     }
 
@@ -659,11 +675,14 @@ public class QuicStreamWrapper implements QuicStream {
 
 
     /**
-     * Checks if the native SSL object has been freed. Native operations
-     * against a freed SSL object are undefined; code paths that may race
-     * with connection teardown must check this first and fail fast.
+     * Checks whether the one-shot native SSL free has been claimed. Native
+     * operations against a freed SSL object are undefined; code paths that may
+     * race with connection teardown must check this first and fail fast. This
+     * flag remains {@code true} if {@code SSL_free()} threw, leaving the native
+     * SSL possibly alive; callers must also check the owning connection's
+     * sticky stream-free failure flag before assuming resources are released.
      *
-     * @return true if the stream's native SSL object has been freed
+     * @return true if the stream's native SSL free was claimed
      */
     @Override
     public boolean isFreed() {
@@ -698,7 +717,10 @@ public class QuicStreamWrapper implements QuicStream {
      * the Cleaner race. A stream SSL holds a reference on the owning
      * connection, so it must be freed before the connection SSL (per
      * SSL_new_stream(3)); {@code SSL_free} on the connection does not free its
-     * streams.
+     * streams. A throwing {@code SSL_free()} leaves the freed flag set and
+     * records the failure on the owning connection's sticky
+     * {@code streamFreeFailed} flag; the native object may still be alive and
+     * the connection must be retained accordingly.
      */
     public void freeSslOnce() {
         freeSslOnce(ssl, freed,
@@ -851,10 +873,12 @@ public class QuicStreamWrapper implements QuicStream {
     /**
      * A deferred native free request for a stream whose wrapper became
      * phantom-reachable before any close path freed it. The free decision is
-     * made on the endpoint's poll thread (where the stream teardown sequence
-     * {@code setClosed()} → {@code closeAllStreams()} → {@code SSL_free(conn)}
-     * also runs), so it can no longer interleave with connection teardown and
-     * double-free the stream. Reaching the request means the wrapper was
+     * made on the endpoint's poll thread, or on the single permitted cleanup
+     * thread after the poll loop has stopped/joined (where the stream teardown
+     * sequence {@code setClosed()} → {@code closeAllStreams()} →
+     * {@code SSL_free(conn)} also runs), so it can no longer interleave with
+     * connection teardown and double-free the stream. Reaching the request
+     * means the wrapper was
      * phantom-reachable: no worker task can be using the stream, so no
      * processing claim is needed for the free to be safe. Carries only the
      * shared flags (never the wrapper or connection) so nothing keeps the
@@ -899,8 +923,9 @@ public class QuicStreamWrapper implements QuicStream {
         // connection) so a deferred free failure can retain the connection.
         private final AtomicBoolean connectionStreamFreeFailed;
         // The endpoint's poll-thread queue for deferred stream frees (NOT the
-        // endpoint) so the free decision is serialized with connection
-        // teardown. May be null if no endpoint was available.
+        // endpoint) so the free decision is serialized with connection teardown
+        // on the poll thread or the single permitted cleanup thread after the
+        // poll loop has stopped. May be null if no endpoint was available.
         private final ConcurrentLinkedQueue<DeferredStreamFree> cleanerStreamFrees;
 
         State(MemorySegment ssl, AtomicBoolean freed,

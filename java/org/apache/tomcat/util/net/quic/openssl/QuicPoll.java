@@ -217,11 +217,10 @@ public final class QuicPoll {
     /**
      * {@code SSL_accept_stream()} flag for accepting unidirectional streams
      * only (OpenSSL 3.6+). An OpenSSL 3.5 library defines only
-     * {@code SSL_ACCEPT_STREAM_NO_BLOCK}; it either ignores the unknown
-     * directional bits or fails the call (not verifiable here, only the 4.x
-     * source was available). Call sites must therefore route per-stream
-     * handling by the observed {@code SSL_get_stream_type()}, not by the flag
-     * they passed.
+     * {@code SSL_ACCEPT_STREAM_NO_BLOCK}; it ignores the unknown directional
+     * bits and can return a stream of either direction. Call sites must
+     * therefore route per-stream handling by the observed
+     * {@code SSL_get_stream_type()}, not by the flag they passed.
      */
     public static final long SSL_ACCEPT_STREAM_UNI = 2L;
     /**
@@ -275,7 +274,8 @@ public final class QuicPoll {
     public static boolean isWriteStateClosed(int writeState) {
         return writeState == SSL_STREAM_STATE_RESET_LOCAL ||
                 writeState == SSL_STREAM_STATE_RESET_REMOTE ||
-                writeState == SSL_STREAM_STATE_CONN_CLOSED;
+                writeState == SSL_STREAM_STATE_CONN_CLOSED ||
+                writeState == SSL_STREAM_STATE_WRONG_DIR;
     }
 
     /**
@@ -320,12 +320,19 @@ public final class QuicPoll {
      * @param flags       {@code SSL_POLL_*} flags, 0 or
      *                    {@link #SSL_POLL_FLAG_NO_HANDLE_EVENTS}
      * @param resultCount Output parameter for number of items with events
-     *     A non-negative timeout uses the calling thread's confined scratch
-     *     arena (timeval); callers that terminate the thread must invoke
-     *     {@link #releaseThreadScratch()} (or keep the thread long-lived and
-     *     release it at loop shutdown).
      *
-     * @return Per {@code SSL_poll(3)} (OpenSSL 3.5+): return 1 with
+     * @throws IllegalArgumentException if {@code count < 0}, {@code nativeArray}
+     *         is null/NULL while {@code count > 0}, {@code nativeArray} is
+     *         smaller than {@code count * STRIDE}, or {@code resultCount} is
+     *         null/NULL or smaller than 8 bytes
+     *
+     * @implNote A non-negative timeout uses the calling thread's confined
+     *           scratch arena (timeval); callers that terminate the thread
+     *           must invoke the public {@link #releaseThreadScratch()} (or keep
+     *           the thread long-lived and release it at loop shutdown).
+     *
+     * @return Per {@code SSL_poll(3)} (added in OpenSSL 3.3; blocking mode
+     *         and EL/IC events require OpenSSL 3.5+): return 1 with
      *         {@code resultCount == 0} means timeout; return 1 with
      *         {@code resultCount != 0} means events are available; return 0
      *         with {@code resultCount != 0} means at least one item has
@@ -471,7 +478,7 @@ public final class QuicPoll {
      * for the remainder of the process lifetime, because confined-arena
      * memory is never reclaimed by garbage collection.
      */
-    static void releaseThreadScratch() {
+    public static void releaseThreadScratch() {
         PollScratch scratch = POLL_SCRATCH.get();
         if (scratch == null) {
             return;

@@ -16,6 +16,7 @@
  */
 package org.apache.tomcat.util.net.quic;
 
+import java.lang.reflect.Field;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -172,6 +173,78 @@ public class TestQuicNativeMailbox {
         Assert.assertFalse(mailbox.submitPollTask(() -> {
             // Never expected to run.
         }));
+    }
+
+
+    @Test
+    public void testSubmissionFromBeforeCloseOpenIsRejected() throws Exception {
+        assertCloseOpenSubmissionRejected(false);
+    }
+
+
+    @Test
+    public void testDeferredFromBeforeCloseOpenIsRejected() throws Exception {
+        assertCloseOpenSubmissionRejected(true);
+    }
+
+
+    private static void assertCloseOpenSubmissionRejected(boolean deferred)
+            throws Exception {
+        TestMailbox mailbox = new TestMailbox();
+        Field lockField = QuicNativeMailbox.class.getDeclaredField("submitLock");
+        lockField.setAccessible(true);
+        Object submitLock = lockField.get(mailbox);
+        AtomicBoolean accepted = new AtomicBoolean();
+        AtomicBoolean ran = new AtomicBoolean();
+        Thread submitter = new Thread(() -> {
+            if (deferred) {
+                accepted.set(mailbox.addDeferred(() -> ran.set(true)));
+            } else {
+                accepted.set(mailbox.submitPollTask(() -> ran.set(true)));
+            }
+        }, "mailbox-close-open-submitter");
+        submitter.setDaemon(true);
+        try {
+            synchronized (submitLock) {
+                submitter.start();
+                long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS);
+                while (submitter.getState() != Thread.State.BLOCKED &&
+                        System.nanoTime() < deadline) {
+                    Thread.sleep(1L);
+                }
+                Assert.assertEquals("Submitter did not reach submitLock",
+                        Thread.State.BLOCKED, submitter.getState());
+                // Reentrant lifecycle calls force close()->open() to complete
+                // while the submission is parked before its in-lock check.
+                mailbox.close();
+                mailbox.open();
+            }
+            submitter.join(TIMEOUT_MS);
+            Assert.assertFalse("Submitter did not finish", submitter.isAlive());
+            Assert.assertFalse("A pre-close submission must not survive reopen",
+                    accepted.get());
+            Assert.assertFalse("A rejected task must not remain queued",
+                    mailbox.drainPollTasks());
+            Assert.assertFalse("A rejected task must not execute", ran.get());
+        } finally {
+            if (submitter.isAlive()) {
+                submitter.interrupt();
+            }
+            mailbox.close();
+        }
+    }
+
+
+    private static final class TestMailbox extends QuicNativeMailbox {
+        TestMailbox() {
+            super(s -> {
+                // No confinement assertion in this unit test.
+            });
+        }
+
+        boolean addDeferred(Runnable insertion) {
+            return addDeferredWhileOpen(insertion);
+        }
     }
 
 

@@ -123,11 +123,13 @@ public class QuicheConnectionWrapper implements QuicConnection {
      * request attribute first asks for it. quiche 0.30.1 exposes only the
      * peer's leaf certificate, so the chain has at most one element. Peer
      * certificates cannot change during a connection, so the cache needs no
-     * invalidation and dies with this wrapper. {@code null} means "resolved
-     * but unavailable" (native read/parse failure, or over the size ceiling);
-     * an empty array means "the peer sent no certificate". The array is
-     * replaced atomically; the accessors clone it so a caller cannot mutate
-     * the cache.
+     * invalidation and dies with this wrapper. An empty array means "the peer
+     * sent no certificate". {@code null} with {@code peerCertsResolved == true}
+     * means the chain was authoritatively resolved as unavailable (currently
+     * only the over-the-size-ceiling result); a parse failure or a read on a
+     * closed/freed connection leaves {@code peerCertsResolved == false} so a
+     * later call retries. The array is replaced atomically; the accessors clone
+     * it so a caller cannot mutate the cache.
      */
     private volatile X509Certificate[] cachedPeerCerts;
 
@@ -522,9 +524,13 @@ public class QuicheConnectionWrapper implements QuicConnection {
      * The value is normally read on the poll thread during connection setup
      * and cached, so this method does not make a native call on the calling
      * (worker) thread. Only if the cache is still {@code null} (the setup-time
-     * read did not populate it) is the native read hopped to the poll thread;
-     * a successful hop caches the result, while a failed hop returns an empty
-     * string without caching it, so a later call may retry.
+     * read did not populate it) is the native read hopped to the poll thread; a
+     * hop that reads a live connection caches the result. A hop that finds the
+     * connection closed/freed returns {@code ""} without caching it (and later
+     * calls return {@code ""} immediately via the closed/freed check), while a
+     * hop that fails before execution (timeout/rejection) returns {@code ""}
+     * without caching it, allowing a later call to retry while the connection
+     * is live.
      * <p>
      * An empty string is returned both when the client sent no SNI and when
      * the value could not be obtained; callers must treat an empty result
@@ -858,10 +864,11 @@ public class QuicheConnectionWrapper implements QuicConnection {
      * Explicit cleanup paths call this method; the Cleaner's {@code State}
      * applies the same compare-and-set protocol inline (it holds only the
      * pointer and the shared free state, not this wrapper) with one bounded
-     * retry, so a failed free is retried exactly once more by the last
-     * practical cleaner pass. A failed free leaves
-     * {@link #FREE_STATE_FAILED}; a later explicit call (or the Cleaner) may
-     * retry it, while a successful or concurrent call is a no-op.
+     * retry, so a catchable failed free is retried exactly once more by the last
+     * practical cleaner pass (a non-recoverable VirtualMachineError propagates
+     * through ExceptionUtils.handleThrowable() before the retry). A failed free
+     * leaves {@link #FREE_STATE_FAILED}; a later explicit call (or the Cleaner)
+     * may retry it, while a successful or concurrent call is a no-op.
      * <p>
      * Retrying is safe for quiche specifically: {@code quiche_conn_free} is a
      * total {@code void} C free reached through a symbol resolved at
@@ -973,9 +980,11 @@ public class QuicheConnectionWrapper implements QuicConnection {
      */
     private byte[] closePacket;
     private long closeBytesRecv;
-    private int closeNumPktsRecv;
+    private long closeNumPktsRecv;
     private long closeBytesSent;
-    private int closeNextPktsRecv = 1;
+    private long closeNextPktsRecv = 1;
+
+    private static final long MAX_CLOSE_PKT_THRESHOLD = Long.MAX_VALUE / 2;
 
 
     /**
@@ -1013,7 +1022,11 @@ public class QuicheConnectionWrapper implements QuicConnection {
             return null;
         }
         closeBytesSent = sentCredit;
-        closeNextPktsRecv *= 2;
+        if (closeNextPktsRecv <= MAX_CLOSE_PKT_THRESHOLD) {
+            closeNextPktsRecv *= 2;
+        } else {
+            closeNextPktsRecv = Long.MAX_VALUE;
+        }
         return closePacket;
     }
 
@@ -1386,18 +1399,11 @@ public class QuicheConnectionWrapper implements QuicConnection {
         if (len == 0) {
             return 0;
         }
-        // Reuse a per-connection copy instead of allocating a fresh byte[] on
-        // every QPACK decoder-instruction flush.
-        if (writeScratch == null || writeScratch.length < len) {
-            writeScratch = new byte[Math.max(len, 1024)];
-        }
-        byte[] bytes = writeScratch;
         // Resolve and cast the stream before advancing the caller's buffer:
         // a stream-type contract violation must not leave the position
         // advanced, because the position-restoring try below only covers
         // native write failures.
         QuicheStreamWrapper s = (QuicheStreamWrapper) stream;
-        data.get(bytes, 0, len);
         if (isClosed() || isFreed() || isClosing() ||
                 s.isFreed() || s.isDeregistered()) {
             // The connection/stream went away while the caller held the data:
@@ -1413,7 +1419,9 @@ public class QuicheConnectionWrapper implements QuicConnection {
                 // stream's tx_cap is zero under congestion, so the stream_finished
                 // gate below is load-bearing (dropping it would drop QPACK decoder
                 // instructions). See quiche 0.30.1 stream_do_send.
-                // A positive capacity smaller than the buffer is a partial write,
+                // A zero capacity accepts nothing and must be retried later;
+                // return before allocating/copying the pending buffer. A
+                // positive capacity smaller than the buffer is a partial write,
                 // not a reason to accept nothing: send the prefix the peer's
                 // stream/connection credit currently admits, so receiving it can
                 // release more credit instead of stalling until the window happens
@@ -1423,10 +1431,20 @@ public class QuicheConnectionWrapper implements QuicConnection {
                 // INVALID_STREAM_STATE). Attempt the full send there and classify
                 // the result: STREAM_LIMIT/FLOW_CONTROL/DONE are retryable, while
                 // STOPPED/RESET/INVALID_STREAM_STATE/FINAL_SIZE are terminal.
+                if (capacity == 0) {
+                    return 0;
+                }
                 int toSend = len;
                 if (capacity > 0 && capacity < len) {
                     toSend = (int) capacity;
                 }
+                // Reuse a per-connection copy instead of allocating a fresh byte[] on
+                // every QPACK decoder-instruction flush.
+                if (writeScratch == null || writeScratch.length < len) {
+                    writeScratch = new byte[Math.max(len, 1024)];
+                }
+                byte[] bytes = writeScratch;
+                data.get(bytes, 0, len);
                 MemorySegment dataSeg = localArena.allocate(toSend);
                 dataSeg.asByteBuffer().put(bytes, 0, toSend);
                 MemorySegment errPtr = localArena.allocate(ValueLayout.JAVA_LONG);
@@ -1737,10 +1755,12 @@ public class QuicheConnectionWrapper implements QuicConnection {
             // explicit teardown path can still run against the connection, so
             // reaching this point means the connection is already gone from
             // the endpoint's maps and no poll-loop iteration can touch it.
-            // A failed free is retried once here: the wrapper is unreachable,
-            // so this pass is the last practical chance to release the native
-            // connection. The retry is safe for quiche (see freeConnOnce()):
-            // quiche_conn_free cannot partially execute and throw.
+            // A catchable failed free is retried once here: the wrapper is
+            // unreachable, so this pass is the last practical chance to release
+            // the native connection. The retry is safe for quiche (see
+            // freeConnOnce()): quiche_conn_free cannot partially execute and
+            // throw. A non-recoverable VirtualMachineError is rethrown by
+            // ExceptionUtils.handleThrowable() before the retry.
             int state = freeState.get();
             if (state != FREE_STATE_LIVE && state != FREE_STATE_FAILED) {
                 return;
@@ -1751,14 +1771,18 @@ public class QuicheConnectionWrapper implements QuicConnection {
             try {
                 QuicheBindings.quiche_conn_free(conn);
                 freeState.set(FREE_STATE_FREED);
+                return;
             } catch (Throwable t) {
                 freeState.set(FREE_STATE_FAILED);
-                log.warn(sm.getString("quicheEndpoint.cleanerFreeFailed",
-                        Long.toHexString(conn.address())), t);
+                if (log.isDebugEnabled()) {
+                    log.debug(sm.getString("quicheEndpoint.cleanerFreeRetrying",
+                            Long.toHexString(conn.address())), t);
+                }
                 ExceptionUtils.handleThrowable(t);
             }
             // Retry the failed attempt once (the CLEANER thread swallows a
-            // Throwable escaping run(), so handle it locally).
+            // Throwable escaping run(), so handle it locally). The leak warning
+            // is emitted only if this last attempt also fails.
             if (!freeState.compareAndSet(FREE_STATE_FAILED,
                     FREE_STATE_IN_PROGRESS)) {
                 return;

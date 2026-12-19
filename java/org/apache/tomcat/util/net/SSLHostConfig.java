@@ -1432,6 +1432,18 @@ public class SSLHostConfig implements Serializable {
 
 
     /**
+     * Whether this host configuration carries an in-memory {@link KeyStore}
+     * rather than a truststore locator. Used by diagnostics helpers that must
+     * not perform truststore file I/O.
+     *
+     * @return {@code true} if an in-memory truststore is configured
+     */
+    public boolean hasInMemoryTruststore() {
+        return truststore != null;
+    }
+
+
+    /**
      * Returns the truststore.
      *
      * @return the truststore

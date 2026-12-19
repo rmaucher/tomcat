@@ -585,6 +585,65 @@ public class TestQuicClientAuth extends Http3TestBase {
 
 
     @Test
+    public void testQuicheBlankTruststoreFileWithNativeCaAccepted()
+            throws Exception {
+        Assume.assumeTrue("quiche-specific", endpointIsQuiche());
+        SSLHostConfig host = clientAuthHost(null, "OPTIONAL", CLIENT_CA, null);
+        host.setTruststoreFile("");
+        startHttp3Server(host);
+        assertResponse(clientRequest("/simple", null, null, null, 0));
+    }
+
+
+    @Test
+    public void testQuicheReorderedCipherSuitesAccepted() throws Exception {
+        Assume.assumeTrue("quiche-specific", endpointIsQuiche());
+        SSLHostConfig host = clientAuthHost(null, "OPTIONAL", CLIENT_CA, null);
+        host.setCipherSuites("TLS_AES_128_GCM_SHA256:"
+                + "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256");
+        startHttp3Server(host);
+        assertResponse(clientRequest("/simple", null, null, null, 0));
+    }
+
+
+    @Test
+    public void testQuicheExplicitNamedGroupsRejected() throws Exception {
+        Assume.assumeTrue("quiche-specific", endpointIsQuiche());
+        SSLHostConfig host = clientAuthHost(null, "OPTIONAL", CLIENT_CA, null);
+        host.setGroups("X25519:P-256");
+        assertConnectorNotStarted(host);
+    }
+
+
+    @Test
+    public void testBlankTruststoreFileWithNativeCaAccepted() throws Exception {
+        Assume.assumeFalse("The quiche transport supports native CA locations only",
+                endpointIsQuiche());
+        // A blank truststoreFile must not be misclassified as an in-memory
+        // Java truststore; the native CA source must still be accepted.
+        SSLHostConfig host = clientAuthHost(null, "OPTIONAL", CLIENT_CA, null);
+        host.setTruststoreFile("");
+        startHttp3Server(host);
+        assertResponse(clientRequest("/simple", null, null, null, 0));
+    }
+
+
+    @Test
+    public void testBlankTruststoreFileWithoutTrustSourceRejected()
+            throws Exception {
+        Assume.assumeFalse("The quiche transport supports native CA locations only",
+                endpointIsQuiche());
+        // With no native CA, custom manager or genuine in-memory truststore,
+        // a blank truststoreFile must fail the bind rather than constructing
+        // an empty Java trust manager.
+        SSLHostConfig host = clientAuthHost(null, "OPTIONAL", null, null);
+        host.setTruststoreFile("");
+        host.setTruststoreAlgorithm("SunX509");
+        assertConnectorNotStarted(host);
+    }
+
+
+    @Test
     public void testCrlPathWithJavaTrustRejected() throws Exception {
         SSLHostConfig host = clientAuthHost(null, "OPTIONAL", null, null);
         host.setTruststoreFile(createTrustStore("config-fail.jks"));
@@ -628,6 +687,17 @@ public class TestQuicClientAuth extends Http3TestBase {
         Assume.assumeTrue("quiche-specific limitation", endpointIsQuiche());
         SSLHostConfig truststore = clientAuthHost(null, "OPTIONAL", CLIENT_CA,
                 null);
+        truststore.setTrustStore(createInMemoryTrustStore());
+        assertConnectorNotStarted(truststore);
+    }
+
+
+    @Test
+    public void testQuicheBlankTruststoreWithInMemoryTrustRejected() throws Exception {
+        Assume.assumeTrue("quiche-specific limitation", endpointIsQuiche());
+        SSLHostConfig truststore = clientAuthHost(null, "OPTIONAL", CLIENT_CA,
+                null);
+        truststore.setTruststoreFile("");
         truststore.setTrustStore(createInMemoryTrustStore());
         assertConnectorNotStarted(truststore);
     }

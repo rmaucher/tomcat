@@ -130,11 +130,12 @@ public class QuicConnectionWrapper implements QuicConnection {
 
     /**
      * Sentinel returned by {@link #readSniHostNameNative(MemorySegment)} for an
-     * SNI that is present but contains characters that are not valid in a host
-     * name (ISO controls, line/paragraph separators, or Unicode format/bidi
-     * controls). It cannot collide with a real SNI because OpenSSL rejects
-     * embedded NUL bytes. Callers distinguish it from {@code null}, which means
-     * the client sent no SNI.
+     * SNI that is present but empty, contains non-ASCII characters or contains
+     * characters that are not valid in a host name (ISO controls,
+     * line/paragraph separators, or Unicode format/bidi controls). It cannot
+     * collide with a real SNI because OpenSSL rejects embedded NUL bytes.
+     * Callers distinguish it from {@code null}, which means the client sent no
+     * SNI.
      */
     static final String INVALID_SNI = "\u0000";
 
@@ -287,13 +288,15 @@ public class QuicConnectionWrapper implements QuicConnection {
      * connection, not of an individual QUIC stream, so every stream wrapper
      * that shares this connection reports the same values. Caching them here
      * (rather than on each stream wrapper) means the native reads and - for the
-     * peer chain - the X.509 parsing are performed once per connection instead
-     * of once per stream. All values are resolved on the poll thread; the fields
-     * are volatile so the cached result is visible to the worker threads that
-     * read them. Successful peer-certificate publication uses
-     * {@link #cachePeerCertsIfUnresolved(X509Certificate[])} so concurrent
-     * resolvers converge atomically on the first valid chain and a failed/null
-     * resolution is never published as resolved.
+     * peer chain - the X.509 parsing normally happen once per connection instead
+     * of once per stream. Cipher-suite and session-ID native reads and caching
+     * happen on the poll thread; the peer-chain native DER read happens on the
+     * poll thread while X.509 parsing and publication happen on the calling
+     * worker thread(s) through
+     * {@link #cachePeerCertsIfUnresolved(X509Certificate[])}. The fields are
+     * volatile, and synchronized first-valid-chain publication makes concurrent
+     * resolvers converge atomically on the first chain; a failed/null resolution
+     * is never published as resolved.
      */
     private volatile String cachedCipherSuite;
     private volatile X509Certificate[] cachedPeerCerts;
@@ -604,7 +607,9 @@ public class QuicConnectionWrapper implements QuicConnection {
      * thread. If the cache was never populated ({@code null}) the native read
      * is hopped to the poll thread once and cached; with no endpoint to hop to
      * (early setup) or an unreachable poll thread the native object is not
-     * touched.
+     * touched, except that the endpoint's stop thread may execute the native
+     * read inline after the poll loop has stopped (serialized by the endpoint's
+     * native-access policy).
      * <p>
      * An empty cached value is re-read while {@link #isSniResolved()} is
      * {@code false}, because it may only mean the setup-time ClientHello was
@@ -772,7 +777,8 @@ public class QuicConnectionWrapper implements QuicConnection {
      *         client sent no SNI or sent a malformed name. Malformed names are
      *         never returned or logged through this path. A native binding
      *         failure propagates unwrapped (only {@link #getSniHostName()}
-     *         converts hop failures to an empty string).
+     *         converts non-fatal hop failures to an empty string; fatal binding
+     *         failures are rethrown as {@link Error}).
      */
     String readSniHostName() {
         String name = readSniHostNameNative(ssl);
@@ -1316,7 +1322,7 @@ public class QuicConnectionWrapper implements QuicConnection {
         QuicStreamWrapper s = (QuicStreamWrapper) stream;
         QuicConnectionWrapper conn = (QuicConnectionWrapper) s.getConnection();
         if (s.isFreed() || s.isDeregistered() || (conn != null &&
-                (conn.isClosed() || conn.isFreed() ||
+                (conn.isClosing() || conn.isClosed() || conn.isFreed() ||
                         conn.hasConnectionFreeFailure()))) {
             // The stream or its connection has already been torn down. Do not
             // touch the stream SSL; report all bytes as consumed so the
@@ -1500,6 +1506,11 @@ public class QuicConnectionWrapper implements QuicConnection {
      * poll loop has stopped, or on the last worker completing a deferred free,
      * provided the caller has established that no live poll thread can race
      * the native release.
+     * <p>
+     * Balancing discarded claim-retry waiters' active-handler references does
+     * not complete or schedule a deferred native connection free; a caller
+     * that defers or may defer the free must subsequently drive it itself
+     * ({@link #freeConnectionOrDefer()} / {@link #freeSslOnce()}).
      */
     public void closeAllStreams() {
         boolean failed = hasStreamFreeFailure();

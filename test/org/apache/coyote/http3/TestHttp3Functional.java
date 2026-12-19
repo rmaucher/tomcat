@@ -35,10 +35,14 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -53,6 +57,7 @@ import java.util.logging.Logger;
 import java.util.zip.GZIPInputStream;
 
 
+import jakarta.servlet.ReadListener;
 import jakarta.servlet.RequestDispatcher;
 import jakarta.servlet.ServletConnection;
 import jakarta.servlet.ServletException;
@@ -3581,6 +3586,170 @@ public class TestHttp3Functional extends Http3TestBase {
 
 
     @Test
+    public void testLargeConnectorNonBlockingWriteAcceptedAsOneBatch()
+            throws Exception {
+        // A single large write through the connector OutputBuffer is sliced
+        // into 8 KiB chunks, each reaching Http3OutputBuffer through a
+        // separate Response.doWrite() call. With the transport stalled, the
+        // chunks must still be accounted as one logical application write and
+        // not be rejected by the aggregate queue limit.
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        Http3Processor processor = new Http3Processor(protocol, TEST_ADAPTER);
+        processor.setStreamId(0);
+
+        AtomicBoolean stalled = new AtomicBoolean(true);
+        ControlledQuicSocketWrapper wrapper =
+                new ControlledQuicSocketWrapper() {
+                    @Override
+                    protected boolean flushNonBlocking() throws IOException {
+                        if (stalled.get()) {
+                            return true;
+                        }
+                        return super.flushNonBlocking();
+                    }
+
+                    @Override
+                    public boolean canWrite() {
+                        return stalled.get() || super.canWrite();
+                    }
+                };
+        Method setWrapper = AbstractProcessor.class.getDeclaredMethod(
+                "setSocketWrapper", SocketWrapperBase.class);
+        setWrapper.setAccessible(true);
+        setWrapper.invoke(processor, wrapper);
+        setWriteListener(processor);
+
+        byte[] body = new byte[300 * 1024];
+        org.apache.catalina.connector.Response connectorResponse =
+                new org.apache.catalina.connector.Response(
+                        processor.getRequest().getResponse());
+        connectorResponse.getOutputStream().write(body);
+
+        Assert.assertEquals("A single large connector write must be accepted "
+                + "as one logical batch", -1, wrapper.resetCode);
+        stalled.set(false);
+        while (processor.flushBufferedWrite()) {
+            // Drain the queued frames into the controlled wrapper.
+        }
+        Assert.assertTrue("The large connector write must reach the transport",
+                wrapper.sentBytes >= 256 * 1024);
+    }
+
+
+    @Test
+    public void testLargeCompressedConnectorNonBlockingWriteAcceptedAsOneBatch()
+            throws Exception {
+        // Compression emits many small DATA frames from the gzip sink. All
+        // frames produced by one application write must belong to the same
+        // logical batch so incompressible data larger than the queue limit is
+        // not rejected even while the transport is stalled.
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        Http3Processor processor = new Http3Processor(protocol, TEST_ADAPTER);
+        processor.setStreamId(0);
+
+        AtomicBoolean stalled = new AtomicBoolean(true);
+        ControlledQuicSocketWrapper wrapper =
+                new ControlledQuicSocketWrapper() {
+                    @Override
+                    protected boolean flushNonBlocking() throws IOException {
+                        if (stalled.get()) {
+                            return true;
+                        }
+                        return super.flushNonBlocking();
+                    }
+
+                    @Override
+                    public boolean canWrite() {
+                        return stalled.get() || super.canWrite();
+                    }
+                };
+        Method setWrapper = AbstractProcessor.class.getDeclaredMethod(
+                "setSocketWrapper", SocketWrapperBase.class);
+        setWrapper.setAccessible(true);
+        setWrapper.invoke(processor, wrapper);
+        setWriteListener(processor);
+
+        Field outputBufferField = Http3Processor.class.getDeclaredField(
+                "outputBuffer");
+        outputBufferField.setAccessible(true);
+        Object outputBuffer = outputBufferField.get(processor);
+        Method enableCompression = outputBuffer.getClass().getDeclaredMethod(
+                "enableCompression");
+        enableCompression.setAccessible(true);
+        enableCompression.invoke(outputBuffer);
+
+        byte[] body = incompressibleBytes(300 * 1024);
+        org.apache.catalina.connector.Response connectorResponse =
+                new org.apache.catalina.connector.Response(
+                        processor.getRequest().getResponse());
+        connectorResponse.getOutputStream().write(body);
+
+        Assert.assertEquals("A single large compressed connector write "
+                + "must be accepted as one logical batch", -1,
+                wrapper.resetCode);
+        stalled.set(false);
+        while (processor.flushBufferedWrite()) {
+            // Drain the queued compressed frames into the controlled wrapper.
+        }
+        Assert.assertTrue("The compressed response must reach the transport",
+                wrapper.sentBytes >= 256 * 1024);
+    }
+
+
+    @Test
+    public void testLargeCompressedDirectWriteAcceptedAsOneBatch()
+            throws Exception {
+        // A direct large compressed doWrite emits all compressed frames before
+        // its flush. Even with a writable wrapper, the frames produced while
+        // compressing the single write must be accepted as one batch.
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        Http3Processor processor = new Http3Processor(protocol, TEST_ADAPTER);
+        processor.setStreamId(0);
+
+        ControlledQuicSocketWrapper wrapper =
+                new ControlledQuicSocketWrapper();
+        Method setWrapper = AbstractProcessor.class.getDeclaredMethod(
+                "setSocketWrapper", SocketWrapperBase.class);
+        setWrapper.setAccessible(true);
+        setWrapper.invoke(processor, wrapper);
+        setWriteListener(processor);
+
+        Field outputBufferField = Http3Processor.class.getDeclaredField(
+                "outputBuffer");
+        outputBufferField.setAccessible(true);
+        Object outputBuffer = outputBufferField.get(processor);
+        Method enableCompression = outputBuffer.getClass().getDeclaredMethod(
+                "enableCompression");
+        enableCompression.setAccessible(true);
+        enableCompression.invoke(outputBuffer);
+
+        ByteBuffer body = ByteBuffer.wrap(incompressibleBytes(300 * 1024));
+        processor.getRequest().getResponse().doWrite(body);
+
+        Assert.assertEquals("A large compressed direct write must not reset "
+                + "the stream", -1, wrapper.resetCode);
+        while (processor.flushBufferedWrite()) {
+            // The controlled wrapper stages 64 KiB at a time.
+        }
+        Assert.assertTrue("The compressed response must reach the transport",
+                wrapper.sentBytes >= 256 * 1024);
+    }
+
+
+    private static byte[] incompressibleBytes(int length) {
+        byte[] data = new byte[length];
+        int state = 0x12345678;
+        for (int i = 0; i < length; i++) {
+            state ^= state << 13;
+            state ^= state >>> 17;
+            state ^= state << 5;
+            data[i] = (byte) state;
+        }
+        return data;
+    }
+
+
+    @Test
     public void testNonBlockingFinDeferredUntilQueueDrained()
             throws Exception {
         AbstractHttp3Protocol protocol = newHttp3Protocol();
@@ -5739,6 +5908,63 @@ public class TestHttp3Functional extends Http3TestBase {
                 + "entries", protocol.isTrailerHeaderAllowed("cookie"));
         Assert.assertFalse("A list of blank tokens must not allow an empty "
                 + "field name", protocol.isTrailerHeaderAllowed(""));
+    }
+
+
+    @Test
+    public void testAllowedTrailerHeadersConcurrentReplacementIsAtomic()
+            throws Exception {
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        protocol.setAllowedTrailerHeaders("a,b");
+        Set<String> first = Set.of("a", "b");
+        Set<String> second = Set.of("c", "d");
+        CountDownLatch start = new CountDownLatch(1);
+        AtomicInteger writersRemaining = new AtomicInteger(2);
+        ExecutorService executor = Executors.newFixedThreadPool(3);
+        try {
+            Future<?> firstWriter = executor.submit(() -> {
+                start.await();
+                try {
+                    for (int i = 0; i < 5000; i++) {
+                        protocol.setAllowedTrailerHeaders("a,b");
+                    }
+                } finally {
+                    writersRemaining.decrementAndGet();
+                }
+                return null;
+            });
+            Future<?> secondWriter = executor.submit(() -> {
+                start.await();
+                try {
+                    for (int i = 0; i < 5000; i++) {
+                        protocol.setAllowedTrailerHeaders("c,d");
+                    }
+                } finally {
+                    writersRemaining.decrementAndGet();
+                }
+                return null;
+            });
+            Future<?> reader = executor.submit(() -> {
+                start.await();
+                while (writersRemaining.get() > 0) {
+                    String allowed = protocol.getAllowedTrailerHeaders();
+                    Set<String> actual = new HashSet<>();
+                    if (!allowed.isEmpty()) {
+                        actual.addAll(Arrays.asList(allowed.split(",")));
+                    }
+                    if (!first.equals(actual) && !second.equals(actual)) {
+                        throw new AssertionError("Mixed trailer allow-list: " + allowed);
+                    }
+                }
+                return null;
+            });
+            start.countDown();
+            firstWriter.get(10, TimeUnit.SECONDS);
+            secondWriter.get(10, TimeUnit.SECONDS);
+            reader.get(10, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
 
@@ -8445,6 +8671,102 @@ public class TestHttp3Functional extends Http3TestBase {
         Assert.assertTrue("Padding frames before a DATA frame must not hide "
                 + "its payload from the readiness check",
                 processor.isReadyForRead());
+    }
+
+
+    private static void setReadListener(Http3Processor processor)
+            throws Exception {
+        Field listenerField = processor.getRequest().getClass()
+                .getDeclaredField("listener");
+        listenerField.setAccessible(true);
+        listenerField.set(processor.getRequest(), new ReadListener() {
+            @Override
+            public void onDataAvailable() {
+                // NO-OP
+            }
+
+            @Override
+            public void onAllDataRead() {
+                // NO-OP
+            }
+
+            @Override
+            public void onError(Throwable throwable) {
+                // NO-OP
+            }
+        });
+    }
+
+
+    private static Http3Processor newProcessorWithStubWrapper(
+            StubReadSocketWrapper wrapper) throws Exception {
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        Http3Processor processor = new Http3Processor(protocol, TEST_ADAPTER);
+        processor.setStreamId(0);
+        Method setWrapper = AbstractProcessor.class.getDeclaredMethod(
+                "setSocketWrapper", SocketWrapperBase.class);
+        setWrapper.setAccessible(true);
+        setWrapper.invoke(processor, wrapper);
+        return processor;
+    }
+
+
+    @Test
+    public void testNonBlockingReadinessDrainsWrapperPartialHeader()
+            throws Exception {
+        StubReadSocketWrapper wrapper = new StubReadSocketWrapper();
+        Http3Processor processor = newProcessorWithStubWrapper(wrapper);
+        setReadListener(processor);
+
+        // A partial frame header still sitting in the transport wrapper must
+        // be drained non-blockingly and must not make the ReadListener ready
+        // (which would let the next read pump and park for the read timeout).
+        wrapper.enqueue(new byte[] { 0x40 });
+        Assert.assertFalse("A partial frame header in the wrapper must not "
+                + "be reported ready in non-blocking mode",
+                processor.isReadyForRead());
+        Assert.assertTrue("The readiness probe must drain buffered wrapper "
+                + "bytes non-blockingly", wrapper.readCount.get() > 0);
+    }
+
+
+    @Test
+    public void testNonBlockingPartialDataReadReturnsBufferedBytes()
+            throws Exception {
+        StubReadSocketWrapper wrapper = new StubReadSocketWrapper();
+        wrapper.setReadTimeout(50);
+        Http3Processor processor = newProcessorWithStubWrapper(wrapper);
+        setReadListener(processor);
+
+        // Header declares five DATA bytes; only one is currently buffered.
+        // The readiness probe must report ready, and the read must deliver
+        // that one byte immediately without pumping or waiting for the rest.
+        wrapper.enqueue(new byte[] { 0x00, 0x05, (byte) 'x' });
+        Assert.assertTrue("A partial DATA payload with buffered bytes must be "
+                + "ready in non-blocking mode", processor.isReadyForRead());
+
+        AtomicReference<ByteBuffer> delivered = new AtomicReference<>();
+        ApplicationBufferHandler handler = new ApplicationBufferHandler() {
+            @Override
+            public void setByteBuffer(ByteBuffer buffer) {
+                delivered.set(buffer);
+            }
+
+            @Override
+            public ByteBuffer getByteBuffer() {
+                return delivered.get();
+            }
+
+            @Override
+            public void expand(int newSize) {
+                // NO-OP
+            }
+        };
+        int n = processor.getRequest().getInputBuffer().doRead(handler);
+        Assert.assertEquals("The buffered prefix of the DATA frame must be "
+                + "delivered immediately", 1, n);
+        Assert.assertNotNull(delivered.get());
+        Assert.assertEquals((byte) 'x', delivered.get().get());
     }
 
 

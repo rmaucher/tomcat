@@ -137,15 +137,18 @@ public final class Constants {
     public static final long MAX_FIELD_SECTION_SIZE_FOR_FRAME_LIMIT =
             maxDecodedFieldSectionSizeForFrameLimit();
 
+    private static final long FIELD_SECTION_WIRE_SLACK =
+            2L * Qpack.MAX_IRP_ENCODED_LENGTH + 12L;
+
 
     /**
      * Returns the worst-case wire size (the maximum undecoded length) of a
      * field section whose decoded size is at most {@code decodedLimit}
      * bytes. The bound is 15/4 of the decoded size plus 32 bytes of slack
      * (the two maximum-length prefix IRPs plus per-line/per-entry overhead).
-     * The multiplication is integer-truncated toward zero, but the fixed
-     * slack more than covers the lost rounding bytes, so the result stays a
-     * conservative upper bound for every non-negative limit. A negative limit
+     * The division by 4 truncates toward zero, but the fixed slack more than
+     * covers the lost fractional byte, so the result stays a conservative
+     * upper bound for every non-negative limit. A negative limit
      * is clamped to zero so the configured-limit paths agree. The frame-length preflight uses this
      * function; the settings clamp uses its inverse,
      * {@link #maxDecodedFieldSectionSizeForFrameLimit()}, evaluated once at
@@ -158,11 +161,10 @@ public final class Constants {
         if (decodedLimit < 0) {
             decodedLimit = 0;
         }
-        if (decodedLimit > (Long.MAX_VALUE - 32L) / 15L) {
+        if (decodedLimit > (Long.MAX_VALUE - FIELD_SECTION_WIRE_SLACK) / 15L) {
             return Long.MAX_VALUE;
         }
-        return decodedLimit * 15L / 4L +
-                2L * Qpack.MAX_IRP_ENCODED_LENGTH + 12L;
+        return decodedLimit * 15L / 4L + FIELD_SECTION_WIRE_SLACK;
     }
 
 
@@ -174,8 +176,7 @@ public final class Constants {
      * @return The largest decodable field-section size for a single frame
      */
     public static long maxDecodedFieldSectionSizeForFrameLimit() {
-        return (MAX_FRAME_LENGTH -
-                (2L * Qpack.MAX_IRP_ENCODED_LENGTH + 12L)) * 4L / 15L;
+        return (MAX_FRAME_LENGTH - FIELD_SECTION_WIRE_SLACK) * 4L / 15L;
     }
 
     /**

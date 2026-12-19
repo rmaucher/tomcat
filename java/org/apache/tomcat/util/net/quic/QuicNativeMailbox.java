@@ -38,9 +38,11 @@ import org.apache.tomcat.util.res.StringManager;
  * deferred stream-drain and Cleaner stream/connection-free queues
  * ({@code org.apache.tomcat.util.net.quic.openssl.QuicNativeMailbox}); the
  * ngtcp2 endpoint uses this base class directly, and the quiche transport
- * uses it too (quiche streams carry no native handle; the final
- * {@code quiche_conn} free is performed by the connection wrapper's
- * Cleaner).
+ * uses it too (quiche streams carry no native handle; the connection wrapper
+ * owns the {@code quiche_conn} free through its shared
+ * {@code freeState}/{@code freeConnOnce()} paths, with the Cleaner as a
+ * fallback for connections that become unreachable before an explicit cleanup
+ * runs).
  * <p>
  * The drain performs native work and must run on the poll thread, or on any
  * single thread while the poll loop has stopped; a confinement check is applied
@@ -65,6 +67,13 @@ public class QuicNativeMailbox {
     private volatile boolean closed;
 
     /**
+     * Identifies the current open/close generation. Submissions capture it
+     * before the closed fast path and must still match under submitLock, so a
+     * submission parked across close()->open() cannot enter the new generation.
+     */
+    private volatile long generation;
+
+    /**
      * Guards the check-vs-act of {@link #submitPollTask} against
      * {@link #close()}: without it, a submission that checked {@code closed}
      * as {@code false} could add its task after the close's discard ran,
@@ -86,16 +95,17 @@ public class QuicNativeMailbox {
      * true) is rejected without waiting for the reopen to finish. The in-lock
      * check provides atomicity only for submissions that reach the lock.
      * <p>
-     * The fast path is a mitigation, not an atomic guarantee: a submission
-     * that reads a stale {@code closed == false} immediately before close()'s
-     * store and then blocks on submitLock can still invert the order. Safety
-     * therefore relies on the endpoint invariants that (a) the stop/unbind
-     * and start threads call close()/open() before taking their native-access
-     * lock, (b) a late worker reaches a native-access-lock-held submission
-     * only after its own submit already observed {@code closed == true}, and
-     * (c) discard listeners run on the close/open thread, where submitLock is
-     * reentrant. A new native-access-lock-held submission path must preserve
-     * that invariant.
+     * The fast path is a lock-order mitigation, not an atomic guarantee: a
+     * submission that reads a stale {@code closed == false} immediately before
+     * close()'s store can still block on submitLock. The generation captured
+     * on entry is rechecked under that lock, so a close/open cycle rejects the
+     * stale submission instead of admitting it into the new generation. Callers
+     * must still preserve the endpoint invariants that (a) the stop/unbind and
+     * start threads call close()/open() before taking their native-access lock,
+     * (b) a late worker reaches a native-access-lock-held submission only after
+     * its own submit already observed {@code closed == true}, and (c) discard
+     * listeners run on the close/open thread, where submitLock is reentrant. A
+     * new native-access-lock-held submission path must preserve that invariant.
      */
     private final Object submitLock = new Object();
 
@@ -216,12 +226,13 @@ public class QuicNativeMailbox {
         // close()'s store can still block on submitLock; see the submitLock
         // field doc for the caller invariant that keeps this safe). The
         // in-lock check below keeps the close-vs-insert atomicity for the open
-        // case.
+        // case and rejects submissions parked across a close/open cycle.
+        long submissionGeneration = generation;
         if (closed) {
             return false;
         }
         synchronized (submitLock) {
-            if (closed) {
+            if (closed || submissionGeneration != generation) {
                 return false;
             }
             insertion.run();
@@ -272,6 +283,7 @@ public class QuicNativeMailbox {
         if (task == null) {
             throw new NullPointerException("task");
         }
+        long submissionGeneration = generation;
         // Fast-path rejection of a closed mailbox without taking submitLock.
         // close()/open() hold that lock across discardPollTasks(), whose
         // discard listeners may re-enter the endpoint's native-access drains;
@@ -283,8 +295,8 @@ public class QuicNativeMailbox {
         // an atomic guarantee: a submission that reads a stale closed == false
         // immediately before close()'s store can still block on submitLock;
         // the submitLock field doc records the caller invariants that keep
-        // that safe. The in-lock check below still provides the
-        // submit-vs-close atomicity for the open case.
+        // that safe. The in-lock generation check also rejects submissions
+        // parked across a close/open cycle.
         if (closed) {
             return false;
         }
@@ -292,7 +304,7 @@ public class QuicNativeMailbox {
         // submitLock): the waker callback runs outside the lock so a slow
         // kick never serializes submissions.
         synchronized (submitLock) {
-            if (closed) {
+            if (closed || submissionGeneration != generation) {
                 return false;
             }
             pollTasks.add(task);
@@ -321,15 +333,21 @@ public class QuicNativeMailbox {
     /**
      * Closes the mailbox at the end of the endpoint stop: queued tasks are
      * discarded (their target connections are freed by the stop path) and
-     * later submissions are rejected until {@link #open()}.
+     * later submissions are rejected until {@link #open()}. A
+     * confinement-check failure drops all queued tasks without notifying their
+     * {@link DiscardListener}s.
+     * <p>
+     * A discard listener's own failure is normally not propagated: without a
+     * task failure handler it is logged and only unswallowed
+     * {@code VirtualMachineError}s are rethrown; with one it is handed to the
+     * handler, and only a failure thrown by the handler itself propagates.
      *
-     * @throws Error if a discard listener, the task failure handler, or the
-     *         confinement check rethrows a fatal failure; the queue has
-     *         already been fully drained and the mailbox remains closed
-     * @throws RuntimeException if a discard listener, the task failure
-     *         handler, or the confinement check rethrows a runtime exception;
-     *         the queue has already been fully drained and the mailbox remains
-     *         closed
+     * @throws Error if the confinement check or the task failure handler
+     *         rethrows a fatal failure; the queue has already been fully
+     *         drained and the mailbox remains closed
+     * @throws RuntimeException if the confinement check or the task failure
+     *         handler rethrows a runtime exception; the queue has already been
+     *         fully drained and the mailbox remains closed
      */
     public void close() {
         // Keep the discard and the closed=true write atomic against both
@@ -339,22 +357,29 @@ public class QuicNativeMailbox {
         // silently discarded without onDiscard() notification.
         synchronized (submitLock) {
             closed = true;
+            generation++;
             discardPollTasks();
         }
     }
 
 
     /**
-     * Re-opens the mailbox for a new endpoint start, discarding anything a
-     * racing stop-path submission may have left behind.
+     * Re-opens the mailbox for a new endpoint start, unconditionally discarding
+     * any queued tasks (including when the mailbox is already open) so a
+     * racing stop-path submission cannot survive. A confinement-check failure
+     * drops all queued tasks without notifying their {@link DiscardListener}s.
+     * <p>
+     * A discard listener's own failure is normally not propagated: without a
+     * task failure handler it is logged and only unswallowed
+     * {@code VirtualMachineError}s are rethrown; with one it is handed to the
+     * handler, and only a failure thrown by the handler itself propagates.
      *
-     * @throws Error if a discard listener, the task failure handler, or the
-     *         confinement check rethrows a fatal failure; the queue has
-     *         already been fully drained and the mailbox is left open
-     * @throws RuntimeException if a discard listener, the task failure
-     *         handler, or the confinement check rethrows a runtime exception;
-     *         the queue has already been fully drained and the mailbox is left
-     *         open
+     * @throws Error if the confinement check or the task failure handler
+     *         rethrows a fatal failure; the queue has already been fully
+     *         drained and the mailbox is left open
+     * @throws RuntimeException if the confinement check or the task failure
+     *         handler rethrows a runtime exception; the queue has already been
+     *         fully drained and the mailbox is left open
      */
     public void open() {
         // Keep the discard and the reopen atomic against submissions that
@@ -375,9 +400,12 @@ public class QuicNativeMailbox {
                 discardPollTasks();
             } finally {
                 // discardPollTasks() drains the whole queue before rethrowing
-                // the first failure, so the mailbox must be open afterwards
-                // even when that failure propagates: a failed reopen must not
-                // leave the mailbox permanently closed.
+                // a remembered failure (preferring an Error over an earlier
+                // non-Error), so the mailbox must be open afterwards even when
+                // that failure propagates: a failed reopen must not leave the
+                // mailbox permanently closed. Invalidate submissions captured
+                // during the discard before publishing the new open generation.
+                generation++;
                 closed = false;
             }
         }
@@ -387,7 +415,10 @@ public class QuicNativeMailbox {
     /**
      * Drops all queued poll tasks without running them. A task implementing
      * {@link DiscardListener} is notified so the references it holds are
-     * balanced even though its body never runs.
+     * balanced even though its body never runs, unless the confinement check
+     * itself fails: in that case every queued task is still drained to keep the
+     * mailbox empty, but no {@link DiscardListener} is notified and the
+     * confinement failure is rethrown after the drain.
      * <p>
      * Must be called while holding {@link #submitLock} (as {@link #close()} and
      * {@link #open()} do), so a concurrent submission cannot add a task that

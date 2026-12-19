@@ -349,7 +349,16 @@ public class OutputBuffer extends Writer {
             return;
         }
 
-        writeBytes(b, off, len);
+        coyoteResponse.startWriteBatch();
+        Throwable failure = null;
+        try {
+            writeBytes(b, off, len);
+        } catch (Throwable t) {
+            failure = t;
+            throw t;
+        } finally {
+            endWriteBatch(failure);
+        }
 
     }
 
@@ -366,8 +375,37 @@ public class OutputBuffer extends Writer {
             return;
         }
 
-        writeBytes(from);
+        coyoteResponse.startWriteBatch();
+        Throwable failure = null;
+        try {
+            writeBytes(from);
+        } catch (Throwable t) {
+            failure = t;
+            throw t;
+        } finally {
+            endWriteBatch(failure);
+        }
 
+    }
+
+
+    /**
+     * Closes the logical write batch started for this application write, propagating a terminal failure from the
+     * Coyote output buffer while preserving any original failure.
+     *
+     * @param failure The failure thrown by the write body, or {@code null}
+     * @throws IOException If finalizing the batch fails and no earlier failure is present
+     */
+    private void endWriteBatch(Throwable failure) throws IOException {
+        try {
+            coyoteResponse.endWriteBatch();
+        } catch (IOException ioe) {
+            if (failure != null) {
+                failure.addSuppressed(ioe);
+            } else {
+                throw new ClientAbortException(ioe);
+            }
+        }
     }
 
 
@@ -525,7 +563,16 @@ public class OutputBuffer extends Writer {
             return;
         }
 
-        append(c, off, len);
+        coyoteResponse.startWriteBatch();
+        Throwable failure = null;
+        try {
+            append(c, off, len);
+        } catch (Throwable t) {
+            failure = t;
+            throw t;
+        } finally {
+            endWriteBatch(failure);
+        }
         charsWritten += len;
 
     }
@@ -545,14 +592,23 @@ public class OutputBuffer extends Writer {
             throw new NullPointerException(sm.getString("outputBuffer.writeNull"));
         }
 
-        int sOff = off;
-        int sEnd = off + len;
-        while (sOff < sEnd) {
-            int n = transfer(s, sOff, sEnd - sOff, cb);
-            sOff += n;
-            if (sOff < sEnd && isFull(cb)) {
-                flushCharBuffer();
+        coyoteResponse.startWriteBatch();
+        Throwable failure = null;
+        try {
+            int sOff = off;
+            int sEnd = off + len;
+            while (sOff < sEnd) {
+                int n = transfer(s, sOff, sEnd - sOff, cb);
+                sOff += n;
+                if (sOff < sEnd && isFull(cb)) {
+                    flushCharBuffer();
+                }
             }
+        } catch (Throwable t) {
+            failure = t;
+            throw t;
+        } finally {
+            endWriteBatch(failure);
         }
 
         charsWritten += len;

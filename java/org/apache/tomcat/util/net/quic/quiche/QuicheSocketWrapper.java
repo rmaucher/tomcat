@@ -197,19 +197,45 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
 
     @Override
     public boolean hasBufferedReadData() {
-        if (super.hasBufferedReadData()) {
-            return true;
+        if (isClosed()) {
+            return false;
         }
         if (pendingReadBytes != null) {
             return true;
         }
-        // The stream's prefetch buffer is a second, wrapper-owned read buffer
-        // that the endpoint fills on the poll thread; bytes left there are
-        // served by the next read from this wrapper and must count for the
-        // HTTP/3 clean-FIN probe, as they do for the OpenSSL transport.
+        SocketBufferHandler handler = socketBufferHandler;
+        if (readLock.tryLock()) {
+            try {
+                handler = socketBufferHandler;
+                if (handler != null && !handler.isReadBufferEmpty()) {
+                    return true;
+                }
+                QuicheStreamWrapper stream = getSocket();
+                return stream != null && !stream.isFreed() &&
+                        !stream.isDeregistered() &&
+                        stream.hasBufferedReadData();
+            } finally {
+                readLock.unlock();
+            }
+        }
+        // Lock busy (worker owns the handler buffer and may itself be waiting
+        // for the poll thread): answer only from data observable without
+        // blocking.
+        if (handler != null && !handler.isReadBufferEmpty()) {
+            return true;
+        }
         QuicheStreamWrapper stream = getSocket();
         return stream != null && !stream.isFreed() && !stream.isDeregistered() &&
                 stream.hasBufferedReadData();
+    }
+
+
+    @Override
+    public boolean hasDataToWrite() {
+        if (isClosed() || socketBufferHandler == null) {
+            return false;
+        }
+        return super.hasDataToWrite();
     }
 
 
@@ -352,6 +378,12 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
             // The endpoint is shutting down and no longer signals waiters.
             return false;
         }
+        if (isClosed() || liveStream() == null) {
+            // A terminal wrapper/stream/connection state may have been
+            // signalled before this waiter registered its baseline; let the
+            // caller retry so it observes EOF/error instead of parking.
+            return true;
+        }
         long seq = readWakeups().get();
         Thread self = Thread.currentThread();
         QuicheStreamWrapper stream = rearmStream();
@@ -367,17 +399,24 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
             // OPEN_READ is delivered when data arrives. awaitWritable() has
             // always done the equivalent.
             registerReadInterest();
-            if (stream != null) {
-                QuicheSocketWrapper wrapper = stream.getSocketWrapper();
-                if (stream.hasReadPending() ||
-                        (wrapper != null && wrapper.hasBufferedReadData())) {
-                    // Prefetched bytes or a terminal read state arrived after
-                    // the failed read but before the waiter could be parked.
-                    // Return immediately so the caller retries against the
-                    // local buffer instead of waiting for a native edge that
-                    // has already been consumed.
-                    return true;
-                }
+            if (isClosed() || liveStream() == null) {
+                // Re-check after twice registering the waiter: a teardown that
+                // marked the stream/connection terminal before signalling is
+                // observable here even though its wake-up preceded our
+                // sequence baseline.
+                return true;
+            }
+            QuicheSocketWrapper wrapper = stream == null ? null :
+                    stream.getSocketWrapper();
+            if (stream != null &&
+                    (stream.hasReadPending() ||
+                            (wrapper != null && wrapper.hasBufferedReadData()))) {
+                // Prefetched bytes or a terminal read state arrived after
+                // the failed read but before the waiter could be parked.
+                // Return immediately so the caller retries against the
+                // local buffer instead of waiting for a native edge that
+                // has already been consumed.
+                return true;
             }
             if (!endpoint.isEndpointRunning() || System.nanoTime() >= deadlineNanos) {
                 return false;
@@ -412,6 +451,13 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
             // The endpoint is shutting down and no longer signals waiters.
             return false;
         }
+        if (isClosed() || liveStream() == null) {
+            // A terminal wrapper/stream/connection state may have been
+            // signalled before this waiter registered its baseline; let the
+            // caller retry so it observes the terminal write state instead of
+            // parking until the timeout.
+            return true;
+        }
         long seq = writeWakeups().get();
         Thread self = Thread.currentThread();
         QuicheStreamWrapper stream = rearmStream();
@@ -423,6 +469,9 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
         try {
             pumpConnectionEvents();
             registerWriteInterest();
+            if (isClosed() || liveStream() == null) {
+                return true;
+            }
             if (!endpoint.isEndpointRunning() || System.nanoTime() >= deadlineNanos) {
                 return false;
             }
@@ -560,11 +609,13 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
                 if (nRead == 0) {
                     int limit = socketBufferHandler.getReadBufferSize();
                     if (to.remaining() >= limit) {
-                        // Direct path: read straight from the QUIC stream into
-                        // the caller's buffer, capped per call by
-                        // DIRECT_READ_STAGING_LIMIT (16 KiB); the caller loops
-                        // for the remainder. See the staging-limit comment at
-                        // the constant for why the staging is bounded.
+                        // Direct path: bypass the socket read buffer and read
+                        // via a fresh per-call staging buffer bounded by
+                        // DIRECT_READ_STAGING_LIMIT (16 KiB), then copy the
+                        // result into the caller's buffer; the caller loops for
+                        // the remainder. Staging avoids touching the caller's
+                        // buffer from an abandoned poll task; see the
+                        // staging-limit comment at the constant.
                         nRead = fillReadBufferDirectCopy(to);
                     } else {
                         nRead = fillReadBuffer();
@@ -719,6 +770,25 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
 
         QuicheConnectionWrapper conn = stream.getConnection();
 
+        // Stable per-call terminal-state mapping (same discipline as the
+        // OpenSSL wrapper, which re-checks the stream state on every call):
+        // once FIN was consumed, quiche removes the completed stream from
+        // the connection, so a second native read would no longer report EOF
+        // but fail with INVALID_STREAM_STATE. Report the cached state
+        // instead, so reads after EOF always return -1 (or the recorded
+        // reset/close as EOFException) rather than a spurious IOException.
+        // Check the terminal state before serving prefetched bytes so a
+        // locally aborted read never delivers post-abort data.
+        QuicStream.ReadState readState = stream.getReadState();
+        if (readState == QuicStream.ReadState.RESET_LOCAL ||
+                readState == QuicStream.ReadState.RESET_REMOTE ||
+                readState == QuicStream.ReadState.CONN_CLOSED) {
+            // Check the terminal state before the FIN cache: a FIN that
+            // arrived before a later reset must not mask the reset as a
+            // clean EOF.
+            throw new EOFException(sm.getString("socketWrapper.quicStreamClosed"));
+        }
+
         // Serve pre-read data from the stream's buffer first. The endpoint
         // may have pre-read stream data immediately after discovering the
         // stream so the handler sees the first bytes without another hop.
@@ -747,23 +817,6 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
         // No locally prefetched bytes: the readiness hint can be cleared if
         // the stream is still in the OK state (a FIN/reset/close keeps it).
         stream.clearReadPendingIfEmpty();
-
-        // Stable per-call terminal-state mapping (same discipline as the
-        // OpenSSL wrapper, which re-checks the stream state on every call):
-        // once FIN was consumed, quiche removes the completed stream from
-        // the connection, so a second native read would no longer report EOF
-        // but fail with INVALID_STREAM_STATE. Report the cached state
-        // instead, so reads after EOF always return -1 (or the recorded
-        // reset/close as EOFException) rather than a spurious IOException.
-        QuicStream.ReadState readState = stream.getReadState();
-        if (readState == QuicStream.ReadState.RESET_LOCAL ||
-                readState == QuicStream.ReadState.RESET_REMOTE ||
-                readState == QuicStream.ReadState.CONN_CLOSED) {
-            // Check the terminal state before the FIN cache: a FIN that
-            // arrived before a later reset must not mask the reset as a
-            // clean EOF.
-            throw new EOFException(sm.getString("socketWrapper.quicStreamClosed"));
-        }
         if (stream.isFinReceived()) {
             return -1;
         }
@@ -941,13 +994,27 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
             return false;
         }
         writeLock.lock();
+        boolean doneValue;
         try {
             Boolean done = onPollThread(
                     () -> endpoint.shutdownRead(stream, errorCode));
-            return done != null && done;
+            doneValue = done != null && done;
         } finally {
             writeLock.unlock();
         }
+        if (doneValue) {
+            // Drop Java-side retained bytes so post-abort reads, probes and
+            // hasBufferedReadData() are terminal/empty instead of serving
+            // prefetched data or waiting for a native edge that never comes.
+            readLock.lock();
+            try {
+                pendingReadBytes = null;
+            } finally {
+                readLock.unlock();
+            }
+            signalReadWaiter();
+        }
+        return doneValue;
     }
 
 
@@ -1810,10 +1877,10 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
             }
             java.security.cert.X509Certificate[] chain;
             boolean publish = true;
-            if (result.tooLarge) {
-                // Authoritative unavailable result; log once when published.
-                log.warn(sm.getString("quicheEndpoint.peerCertTooLarge",
-                        Long.valueOf(MAX_PEER_CERT_BYTES)));
+            boolean tooLarge = result.tooLarge;
+            if (tooLarge) {
+                // Authoritative unavailable result; logged below only by the
+                // caller that actually publishes the resolved cache entry.
                 chain = null;
             } else if (result.der == null) {
                 // Match the OpenSSL/ngtcp2 transports: an empty array means
@@ -1842,7 +1909,11 @@ public class QuicheSocketWrapper extends QuicSocketWrapper
             }
             if (conn != null) {
                 if (publish) {
-                    conn.cachePeerCertsIfUnresolved(chain);
+                    boolean published = conn.cachePeerCertsIfUnresolved(chain);
+                    if (tooLarge && published) {
+                        log.warn(sm.getString("quicheEndpoint.peerCertTooLarge",
+                                Long.valueOf(MAX_PEER_CERT_BYTES)));
+                    }
                 }
                 if (conn.isPeerCertsResolved()) {
                     return conn.getCachedPeerCerts();

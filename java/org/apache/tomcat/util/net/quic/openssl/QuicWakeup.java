@@ -55,9 +55,11 @@ final class QuicWakeup {
     private final QuicPlatformSupport.Wakeup delegate;
 
     /**
-     * Set before the delegate is released so a late {@link #await(long)} or
-     * {@link #consumeWake()} cannot touch a descriptor the kernel may already
-     * have reused.
+     * Set before the delegate is released as a best-effort late-detection
+     * flag: an {@link #await(long)} or {@link #consumeWake()} that observes it
+     * avoids touching a descriptor the kernel may already have reused. It does
+     * not serialize against a concurrent {@link #close()}; concurrent close is
+     * prohibited by the stopped-poll-loop-before-close lifecycle contract.
      */
     private volatile boolean closed;
 
@@ -135,8 +137,12 @@ final class QuicWakeup {
      */
     int await(long timeoutMs) {
         if (closed) {
-            // The wake primitive has been released; report a wait failure
-            // instead of touching a descriptor the kernel may have reused.
+            // Best-effort late detection of an already-closed primitive: report
+            // a wait failure without touching the released delegate. This does
+            // not protect against a concurrent close(), nor does this method
+            // hold a monitor across poll(2) (which would block kick()/close()
+            // for the wait duration); the lifecycle contract requires close
+            // only after the poll loop has stopped.
             return -1;
         }
         return delegate.await(timeoutMs);
@@ -151,6 +157,8 @@ final class QuicWakeup {
      */
     void consumeWake() {
         if (closed) {
+            // Best-effort late detection; concurrent close() remains prohibited
+            // by the stopped-poll-loop-before-close lifecycle contract.
             return;
         }
         delegate.consume();

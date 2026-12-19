@@ -19,6 +19,7 @@ package org.apache.tomcat.util.net.quic;
 import java.io.EOFException;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
@@ -48,7 +49,8 @@ import org.apache.tomcat.util.res.StringManager;
  */
 public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
 
-    private static final StringManager sm = StringManager.getManager(QuicSocketWrapper.class);
+    private static final StringManager quicSm =
+            StringManager.getManager(QuicSocketWrapper.class);
 
     /**
      * How long a blocking operation waits for QUIC flow control to recover
@@ -101,6 +103,42 @@ public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
      */
     protected QuicSocketWrapper(QuicStream stream, AbstractEndpoint<QuicStream,?> endpoint) {
         super(stream, endpoint);
+    }
+
+
+    /**
+     * Reads with an absolute operation deadline. Transports without a
+     * deadline-aware native hop retain the ordinary read behavior; the
+     * OpenSSL transport overrides this to bound each native hop by the
+     * remaining deadline.
+     *
+     * @param block whether to wait for data
+     * @param to destination buffer
+     * @param deadlineNanos absolute {@link System#nanoTime()} deadline, or zero
+     *                      for the transport default
+     * @return bytes read, zero for would-block, or -1 for EOF
+     * @throws IOException if the read fails
+     */
+    public int read(boolean block, ByteBuffer to, long deadlineNanos) throws IOException {
+        return read(block, to);
+    }
+
+
+    /**
+     * Array form of {@link #read(boolean, ByteBuffer, long)}.
+     *
+     * @param block whether to wait for data
+     * @param b destination array
+     * @param off offset into the destination array
+     * @param len maximum number of bytes to read
+     * @param deadlineNanos absolute {@link System#nanoTime()} deadline, or zero
+     *                      for the transport default
+     * @return bytes read, zero for would-block, or -1 for EOF
+     * @throws IOException if the read fails
+     */
+    public int read(boolean block, byte[] b, int off, int len,
+            long deadlineNanos) throws IOException {
+        return read(block, b, off, len);
     }
 
 
@@ -487,7 +525,7 @@ public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
     /**
      * Fallback wait for a caller that is itself the transport's poll thread
      * and therefore cannot be signalled by the poll loop (inline processing
-     * during shutdown): a fixed-interval pause, bounded by the deadline.
+     * during shutdown): pauses up to 1 ms without sleeping past the deadline.
      *
      * @param deadlineNanos Absolute deadline from {@link System#nanoTime()}
      *
@@ -495,10 +533,16 @@ public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
      *         not interrupted
      */
     protected boolean pauseBriefly(long deadlineNanos) {
-        try {
-            Thread.sleep(1);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        if (Thread.currentThread().isInterrupted()) {
+            return false;
+        }
+        long remaining = deadlineNanos - System.nanoTime();
+        if (remaining <= 0) {
+            return false;
+        }
+        LockSupport.parkNanos(Math.min(remaining,
+                java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(1)));
+        if (Thread.currentThread().isInterrupted()) {
             return false;
         }
         return System.nanoTime() < deadlineNanos;
@@ -544,7 +588,7 @@ public abstract class QuicSocketWrapper extends SocketWrapperBase<QuicStream> {
      */
     protected void checkNotClosed() throws EOFException {
         if (closed.get() || socketBufferHandler == null) {
-            throw new EOFException(sm.getString("socketWrapper.quicStreamClosed"));
+            throw new EOFException(quicSm.getString("socketWrapper.quicStreamClosed"));
         }
     }
 }

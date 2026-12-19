@@ -46,9 +46,11 @@ import java.nio.ByteBuffer;
 public interface QuicStream {
 
     /**
-     * The state of the read side of a QUIC stream (RFC 9000 Section 3.2),
-     * extended with a local {@link #CONN_CLOSED} state for the case where the
-     * owning connection is gone.
+     * The state of the read side of a QUIC stream, based on RFC 9000 Section
+     * 3.2 and extended with local transport states: {@link #RESET_LOCAL} (the
+     * read direction was aborted or shut down locally, for example via
+     * {@code STOP_SENDING} or an equivalent read shutdown) and
+     * {@link #CONN_CLOSED} (the owning connection is gone).
      */
     enum ReadState {
         /**
@@ -107,17 +109,21 @@ public interface QuicStream {
 
 
     /**
-     * Returns whether the transport resources backing this stream have been
-     * released. Operations against a freed stream are undefined; code paths
-     * that may race with stream teardown must check this first and fail
-     * fast. Implementations must make the transition to freed and the native
-     * release mutually exclusive, but the check is advisory: a {@code false}
-     * read does not guarantee that the stream stays alive for the duration of
-     * the subsequent operation, and a post-check failure must be treated as
-     * fatal rather than retried.
+     * Returns whether release of this stream has been claimed/tombstoned.
+     * Operations against a freed stream are undefined; code paths that may
+     * race with stream teardown must check this first and fail fast.
+     * Implementations must make the transition to freed and the native release
+     * mutually exclusive, but the check is advisory: a {@code false} read does
+     * not guarantee that the stream stays alive for the duration of the
+     * subsequent operation, and a post-check failure must be treated as fatal
+     * rather than retried. A {@code true} result guarantees callers must not
+     * use the stream, but a failed native release (implementation-specific)
+     * may leave the flag true while the native object is retained; such
+     * implementations must record the failure separately and keep the owning
+     * connection retained.
      *
-     * @return {@code true} if the stream's transport resources have been
-     *         released
+     * @return {@code true} if release of the stream has been claimed, so the
+     *         stream must not be used
      */
     boolean isFreed();
 
@@ -145,12 +151,15 @@ public interface QuicStream {
      * Returns the data the transport has queued as pending to be written on
      * this stream in read mode, or {@code null} when no data is pending. The
      * pending bytes are {@code [position, limit)}. The buffer is owned by the
-     * transport; readers must not mutate it in any way - position, limit,
-     * mark or contents - because the transport still has to send exactly the
-     * bytes in {@code [position, limit)}; reading must use only non-mutating
-     * operations such as relative or absolute {@code get()}, {@code remaining()}
-     * and {@code hasRemaining()}. Consuming bytes is done
-     * by the transport's write path, not by the caller. The buffer is the
+     * transport; readers must not leave its position, limit, mark or contents
+     * mutated, because the transport still has to send exactly the bytes in
+     * {@code [position, limit)}. Non-mutating reads use absolute
+     * {@code get(int)} (or a {@code duplicate()} view for bulk copies),
+     * {@code remaining()} and {@code hasRemaining()}. A relative {@code get()}
+     * advances {@code position} and must not be left changed by protocol
+     * callers; transport-internal code that saves and restores the position
+     * must do so only on the thread that owns the buffer. Consuming bytes is
+     * done by the transport's write path, not by the caller. The buffer is the
      * transport's live object: its position/limit may change between calls and
      * callers must not cache the reference across a write. The transport must
      * guarantee visibility for every thread that consumes the reference:

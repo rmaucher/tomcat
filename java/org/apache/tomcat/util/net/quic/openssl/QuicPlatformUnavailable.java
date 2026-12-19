@@ -17,6 +17,7 @@
 package org.apache.tomcat.util.net.quic.openssl;
 
 import java.net.InetAddress;
+import java.nio.ByteOrder;
 
 
 /**
@@ -114,7 +115,10 @@ final class QuicPlatformUnavailable extends QuicPlatformSupport {
 
     @Override
     int decodePeerPort(int rawPort) {
-        return rawPort;
+        // Match the Linux implementation's network-to-host byte-order decode;
+        // the placeholder has no native state but the contract is still valid.
+        return ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN ?
+                ((rawPort & 0xFF) << 8) | (rawPort >>> 8) : rawPort;
     }
 
     @Override

@@ -680,9 +680,11 @@ public class QuicPollSet {
      * after {@link #clear()}. Idempotent. Every entry point that touches the
      * native array or mutates membership fails fast after close; the
      * read-only accessors ({@link #get(long)}, {@link #size()},
-     * {@link #itemAt(int)}, {@link #getPollCount()}, {@link #pollItemAt(int)})
-     * and {@link #beginPoll()} operate on the (already cleared) Java-side
-     * state and do not check {@code closed}.
+     * {@link #itemAt(int)}, {@link #getPollCount()}, {@link #pollItemAt(int)}),
+     * {@link #beginPoll()}, {@link #consumeChanged()} and the callback setters
+     * {@link #setEvictedItemListener(Consumer)} /
+     * {@link #setLiveItemTest(Predicate)} operate on the (already cleared)
+     * Java-side state and do not check {@code closed}.
      */
     public void close() {
         if (closed) {
@@ -766,12 +768,7 @@ public class QuicPollSet {
         } catch (Throwable t) {
             // Do not leave the new arena open or replace the current array
             // when the allocation failed; keep the old generation intact.
-            try {
-                newArena.close();
-            } catch (Throwable closeFailure) {
-                ExceptionUtils.handleThrowable(closeFailure);
-                // Ignore - the original allocation failure is more useful.
-            }
+            closeQuietly(newArena);
             throw t;
         }
         arrayArena = newArena;

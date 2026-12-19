@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -230,16 +231,21 @@ public class QuicCertConfig {
      * Loads all configured certificates and pre-shared keys into a new
      * {@link QuicCertConfig}.
      * <p>
-     * Individual certificate failures are logged and skipped. A host without
-     * certificates is accepted when it is pre-shared-key-only. A host that
-     * configures both certificates and pre-shared keys but whose certificates
-     * all fail to load is rejected (the build fails), because serving it would
-     * silently change its authentication mode to pre-shared-key-only. A host
-     * that configures neither a loadable certificate nor pre-shared keys also
-     * rejects the whole build. The method returns {@code null} (after logging
-     * the specific error) when the build cannot produce a usable snapshot;
+     * Individual certificate <em>load</em> failures are logged and skipped,
+     * while a certificate/key pair validation failure rejects the entry and
+     * therefore fails the build. A host without certificates is accepted when
+     * it is pre-shared-key-only. A host that configures both certificates and
+     * pre-shared keys but whose certificates all fail to load is rejected (the
+     * build fails), because serving it would silently change its authentication
+     * mode to pre-shared-key-only. A host that configures neither a loadable
+     * certificate nor pre-shared keys also rejects the whole build. The method
+     * returns {@code null} (after logging the specific error) when the build
+     * cannot produce a usable snapshot; fatal {@link Error}s (for example
+     * generated-binding AssertionError/LinkageError or VirtualMachineError)
+     * propagate even when the return-null path is selected.
      * {@link #buildCertConfigOrThrow(SSLHostConfig, SSLHostConfig[])} is the
-     * variant that propagates the specific failure instead.
+     * variant that propagates ordinary configuration failures as an exception
+     * instead.
      *
      * @param defaultHostConfig The configuration of the default host, whose
      *                          certificates and pre-shared keys are used when
@@ -262,7 +268,9 @@ public class QuicCertConfig {
      * {@link IllegalStateException} containing the specific reason instead of
      * returning {@code null}. Used by the OpenSSL endpoint so a bind/reload
      * error names the real failure (for example unsupported required client
-     * authentication) instead of a generic "no certificate" message.
+     * authentication) instead of a generic "no certificate" message. Fatal
+     * {@link Error}s (for example generated-binding AssertionError/LinkageError
+     * or VirtualMachineError) propagate from this method as well.
      *
      * @param defaultHostConfig The configuration of the default host
      * @param hostConfigs       The configurations of all hosts
@@ -437,9 +445,18 @@ public class QuicCertConfig {
                 OpenSSLPreSharedKeySelector pskSelector = null;
                 Set<SSLHostConfigPreSharedKey> psks = hostConfig.getPreSharedKeys();
                 if (!psks.isEmpty()) {
-                    // Duplicate identities within a host are a configuration
-                    // error: the selector rejects them and the build fails.
-                    pskSelector = new OpenSSLPreSharedKeySelector(psks);
+                    // Duplicate or incomplete pre-shared-key configuration is a
+                    // configuration error: preserve the selector's specific
+                    // reason in the build failure instead of wrapping it in the
+                    // generic build-failure message.
+                    try {
+                        pskSelector = new OpenSSLPreSharedKeySelector(psks);
+                    } catch (IllegalArgumentException e) {
+                        failBuild(sm.getString(
+                                "certificateLoader.pskConfigError",
+                                hostConfig.getHostName(), e.getMessage()),
+                                throwOnFailure, loaded, loadedClientAuth, arena);
+                    }
                     pskByHost.put(hostName, pskSelector);
                     if (clientAuth.verification !=
                             SSLHostConfig.CertificateVerification.NONE) {
@@ -564,68 +581,119 @@ public class QuicCertConfig {
                     defaultPskSelector, clientAuthByHost, defaultClientAuth, pskOnly,
                     defaultHostConfig.getCipherSuites(), arena);
         } catch (IllegalStateException e) {
-            freeLoadedClientAuths(loadedClientAuth);
-            freeLoadedEntries(loaded);
-            CertificateLoader.closeQuietly(arena);
+            Throwable fatal = cleanupFailedBuild(loaded, loadedClientAuth,
+                    arena);
+            if (fatal != null) {
+                fatal.addSuppressed(e);
+                throw (Error) fatal;
+            }
+            log.error(sm.getString("certificateLoader.certificateBuildError"), e);
             if (throwOnFailure) {
                 throw e;
             }
-            log.error(sm.getString("certificateLoader.certificateBuildError"), e);
             return null;
         } catch (Throwable t) {
             // Release everything loaded so far before propagating, including a
             // VirtualMachineError: the entries and arena already own native
             // memory and must not leak because handleThrowable() rethrows the
-            // VM error.
-            freeLoadedClientAuths(loadedClientAuth);
-            freeLoadedEntries(loaded);
-            CertificateLoader.closeQuietly(arena);
-            ExceptionUtils.handleThrowable(t);
+            // VM error. Cleanup phases are isolated so one fatal Error does not
+            // skip releasing the remaining entries or closing the arena.
+            Throwable fatal = cleanupFailedBuild(loaded, loadedClientAuth,
+                    arena);
             // Preserve generated-binding AssertionError/LinkageError and other
             // fatal Errors instead of wrapping them as a configuration failure,
             // so the endpoint's fatal-binding policy can fail the generation
             // closed (recordFatalBindingFailure filters binding-origin errors).
             if (t instanceof Error) {
+                if (fatal != null && fatal != t) {
+                    t.addSuppressed(fatal);
+                }
                 throw (Error) t;
             }
+            if (fatal != null) {
+                fatal.addSuppressed(t);
+                throw (Error) fatal;
+            }
+            log.error(sm.getString("certificateLoader.certificateBuildError"), t);
             if (throwOnFailure) {
                 throw new IllegalStateException(
                         sm.getString("certificateLoader.certificateBuildError"), t);
             }
-            log.error(sm.getString("certificateLoader.certificateBuildError"), t);
             return null;
         }
     }
 
 
     /**
-     * Records a build failure. When {@code throwOnFailure} is {@code false},
-     * this method releases the partially built entries and closes the arena
-     * before returning {@code null}. When it is {@code true}, the method throws
-     * before releasing;
-     * {@link #buildCertConfigInternal(SSLHostConfig, SSLHostConfig[], boolean)}'s
-     * outer catch owns the release and rethrows, so the material is released
-     * exactly once.
+     * Throws an {@link IllegalStateException} for a build failure; the enclosing
+     * catch owns the one-and-only cleanup and error log. Always throwing avoids
+     * re-entering cleanup when a cleanup step itself fails (which could
+     * double-free already-released native entries).
      *
-     * @param message        The specific failure message
-     * @param throwOnFailure Whether to throw or return {@code null}
-     * @param loaded         Entries loaded before the failure
-     * @param loadedClientAuth Client-auth snapshots built before the failure
-     * @param arena          The snapshot arena
+     * @param message The specific failure message
      *
-     * @return {@code null} when not throwing
+     * @return never returns
      */
     private static QuicCertConfig failBuild(String message, boolean throwOnFailure,
             List<CertificateEntry> loaded,
             List<QuicClientAuthConfig> loadedClientAuth, Arena arena) {
-        log.error(message);
-        if (throwOnFailure) {
-            throw new IllegalStateException(message);
+        throw new IllegalStateException(message);
+    }
+
+
+    /**
+     * Releases every resource loaded by a failed build, attempting all cleanup
+     * phases even if an earlier phase throws a fatal {@link Error}. Ordinary
+     * failures are logged and ignored; the first fatal Error is returned (with
+     * later fatal Errors attached as suppressed) so the caller can propagate it
+     * after cleanup completes.
+     *
+     * @param loaded           Entries loaded before the failure
+     * @param loadedClientAuth Client-auth snapshots built before the failure
+     * @param arena            The snapshot arena
+     *
+     * @return The first fatal cleanup Error, or {@code null} if none occurred
+     */
+    private static Throwable cleanupFailedBuild(List<CertificateEntry> loaded,
+            List<QuicClientAuthConfig> loadedClientAuth, Arena arena) {
+        Throwable fatal = null;
+        Set<CertificateEntry> processed = Collections.newSetFromMap(
+                new IdentityHashMap<CertificateEntry, Boolean>());
+        for (QuicClientAuthConfig clientAuth : loadedClientAuth) {
+            if (clientAuth == null) {
+                continue;
+            }
+            try {
+                freeClientAuth(clientAuth);
+            } catch (Throwable t) {
+                fatal = noteCleanupFailure(fatal, t);
+            }
         }
-        freeLoadedClientAuths(loadedClientAuth);
-        freeLoadedEntries(loaded);
+        for (CertificateEntry entry : loaded) {
+            if (entry == null || !processed.add(entry)) {
+                continue;
+            }
+            try {
+                CertificateLoader.freeCertEntry(entry);
+            } catch (Throwable t) {
+                fatal = noteCleanupFailure(fatal, t);
+            }
+        }
         CertificateLoader.closeQuietly(arena);
-        return null;
+        return fatal;
+    }
+
+
+    private static Throwable noteCleanupFailure(Throwable fatal, Throwable t) {
+        if (t instanceof Error) {
+            if (fatal == null) {
+                return t;
+            }
+            fatal.addSuppressed(t);
+            return fatal;
+        }
+        log.warn(sm.getString("certificateLoader.freeError"), t);
+        return fatal;
     }
 
 
@@ -703,45 +771,6 @@ public class QuicCertConfig {
 
 
     /**
-     * Releases the native trust material of the client-auth snapshots built
-     * before a failed build.
-     *
-     * @param clientAuths The snapshots to release
-     */
-    private static void freeLoadedClientAuths(
-            List<QuicClientAuthConfig> clientAuths) {
-        for (QuicClientAuthConfig clientAuth : clientAuths) {
-            freeClientAuth(clientAuth);
-        }
-    }
-
-
-    /**
-     * Releases the native objects of the given entries (each entry appears
-     * exactly once in the list built by {@link #buildCertConfig}, so no
-     * de-duplication is needed). An ordinary failure frees the remaining
-     * entries rather than aborting the cleanup loop; fatal Errors (including
-     * VirtualMachineError and generated-binding AssertionError/LinkageError)
-     * propagate and abort the loop.
-     *
-     * @param entries The entries to release
-     */
-    private static void freeLoadedEntries(List<CertificateEntry> entries) {
-        for (CertificateEntry entry : entries) {
-            try {
-                CertificateLoader.freeCertEntry(entry);
-            } catch (Throwable t) {
-                ExceptionUtils.handleThrowable(t);
-                if (t instanceof Error) {
-                    throw (Error) t;
-                }
-                log.warn(sm.getString("certificateLoader.freeError"), t);
-            }
-        }
-    }
-
-
-    /**
      * Returns a short, log-safe description of where the private key for a
      * certificate is loaded from. For PEM configurations with a separate key
      * file, that is the key file the operator set; otherwise (key embedded in
@@ -794,21 +823,38 @@ public class QuicCertConfig {
 
 
     /**
-     * Removes the userinfo component from an absolute URI for logging, leaving
-     * the locator recognizable (scheme, host, path) without credentials. A
-     * plain file path is returned unchanged.
+     * Removes the userinfo component from an absolute URI (including opaque
+     * URIs wrapping a hierarchical URI, such as {@code jar:https://...}) or a
+     * scheme-less network-path reference ({@code //user:pass@host/path}) for
+     * logging, leaving the locator recognizable (scheme, host, path) without
+     * credentials. A plain file path is returned unchanged.
      *
      * @param locator The configured certificate/keystore locator
      *
      * @return The locator with any URI userinfo omitted
      */
     private static String redactUriUserInfo(String locator) {
+        return redactUriUserInfo(locator, 0);
+    }
+
+
+    private static String redactUriUserInfo(String locator, int depth) {
         try {
             URI uri = new URI(locator);
+            if (uri.isOpaque()) {
+                String ssp = uri.getRawSchemeSpecificPart();
+                if (uri.getScheme() != null && depth < 4 &&
+                        (ssp.startsWith("//") || ssp.indexOf("://") >= 0)) {
+                    return uri.getScheme() + ":" +
+                            redactUriUserInfo(ssp, depth + 1);
+                }
+                return stripUserInfoFallback(locator);
+            }
             // Use the raw authority so registry-based authorities (for example
-            // hosts containing '_' or an empty host) and scheme-less
-            // network-path references (//user:pass@host/path) are redacted too;
-            // URI.getRawUserInfo() is null for those forms.
+            // hosts containing '_' or an empty host) are redacted too;
+            // URI.getRawAuthority() is needed because getRawUserInfo() returns
+            // null for those forms. Scheme-less network-path references
+            // (//user:pass@host/path) are handled the same way.
             String authority = uri.getRawAuthority();
             if (authority == null || authority.lastIndexOf('@') < 0) {
                 return locator;
@@ -840,10 +886,11 @@ public class QuicCertConfig {
 
 
     /**
-     * Best-effort userinfo strip for a locator that is not a valid URI. Only a
-     * scheme-qualified value can carry userinfo; a plain file path is returned
-     * unchanged. The userinfo is the authority component before the last '@'
-     * that precedes any path, query or fragment.
+     * Best-effort userinfo strip for a locator that is not a valid URI.
+     * Supports scheme-qualified authorities ({@code scheme://user:pass@host})
+     * and scheme-less network-path references ({@code //user:pass@host});
+     * a plain file path is returned unchanged. The userinfo is the authority
+     * component before the last '@' that precedes any path, query or fragment.
      *
      * @param locator The locator string
      *
@@ -892,9 +939,10 @@ public class QuicCertConfig {
      * does not match the certificate, the entry is rejected. A non-fatal
      * exception escaping the check itself (for example a broken generated
      * binding) also rejects the entry fail-closed after logging the cause;
-     * fatal binding Errors (AssertionError/LinkageError) and VirtualMachineErrors
-     * propagate so the endpoint's fatal-binding policy can fail the generation
-     * closed.
+     * generated-binding AssertionError/LinkageError and non-recoverable
+     * VirtualMachineErrors propagate so the endpoint's fatal-binding policy can
+     * fail the generation closed; StackOverflowError is treated as a
+     * recoverable check failure and rejects the entry fail-closed.
      *
      * @param entry The loaded certificate/private-key entry
      *

@@ -355,6 +355,14 @@ final class QuicWakeup {
                 }
                 return -1;
             }
+            if (rc == 0 && finite &&
+                    (deadline == Long.MAX_VALUE ||
+                            System.nanoTime() - deadline < 0)) {
+                // poll(2) only accepts an int millisecond timeout, so a larger
+                // finite timeout is clamped to Integer.MAX_VALUE per call.
+                // Continue polling until the original deadline.
+                continue;
+            }
             int events = 0;
             if (ready(SLOT_WAKE)) {
                 events |= EVENT_WAKE;
@@ -479,10 +487,10 @@ final class QuicWakeup {
      * continues. consumeWake() ignores the eventfd read return value, and the
      * socket receive passes treat negative recv results without data, so
      * neither read surfaces the error to the poll loop; persistent error
-     * events behave like ready events and rely on the endpoint's bounded wait
-     * and other handling rather than the events &lt; 0 backoff path. POLLNVAL
-     * is still surfaced as a wait failure by await() when no descriptor is
-     * ready.
+     * events are reported as ready on every poll and therefore are not bounded
+     * by the endpoint's wait timeout or its events &lt; 0 backoff path.
+     * POLLNVAL is still surfaced as a wait failure by await() when no
+     * descriptor is ready.
      */
     private boolean ready(int slot) {
         short revents = pollfds.get(ValueLayout.JAVA_SHORT,

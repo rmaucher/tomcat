@@ -32,6 +32,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.apache.juli.logging.Log;
 import org.apache.juli.logging.LogFactory;
@@ -119,11 +120,13 @@ public class Http3ConnectionManager implements QuicConnectionManager {
     /**
      * Interval for rate-limiting the warning about a configured QPACK table
      * capacity clamped by the connection read-buffer retention window. The
-     * configuration is per endpoint rather than per connection, so a
-     * misconfiguration must not emit one WARN for every accepted connection.
+     * rate limit is intentionally JVM-global so connection churn across
+     * endpoints cannot flood the log; an {@link AtomicLong} CAS ensures only
+     * one concurrent connection emits the warning at an interval boundary.
      */
     private static final long QPACK_CAPACITY_WARN_INTERVAL_MS = 60_000;
-    private static volatile long lastQpackCapacityClampWarnMs;
+    private static final AtomicLong lastQpackCapacityClampWarnMs =
+            new AtomicLong(0L);
 
     /**
      * Maximum number of QPACK instructions (encoder and decoder streams
@@ -227,13 +230,17 @@ public class Http3ConnectionManager implements QuicConnectionManager {
             // the warning so connection churn on a misconfiguration cannot
             // flood the log while retaining the per-connection snapshot clamp.
             long now = System.currentTimeMillis();
-            if (now - lastQpackCapacityClampWarnMs >=
-                    QPACK_CAPACITY_WARN_INTERVAL_MS) {
-                lastQpackCapacityClampWarnMs = now;
-                log.warn(sm.getString("http3ConnectionManager.qpackCapacityClamped",
-                        Long.valueOf(configuredQpackMaxTableCapacity),
-                        Long.valueOf(instructionWindow),
-                        Long.valueOf(maxCapacityFitting)));
+            long last = lastQpackCapacityClampWarnMs.get();
+            while (now - last >= QPACK_CAPACITY_WARN_INTERVAL_MS) {
+                if (lastQpackCapacityClampWarnMs.compareAndSet(last, now)) {
+                    log.warn(sm.getString(
+                            "http3ConnectionManager.qpackCapacityClamped",
+                            Long.valueOf(configuredQpackMaxTableCapacity),
+                            Long.valueOf(instructionWindow),
+                            Long.valueOf(maxCapacityFitting)));
+                    break;
+                }
+                last = lastQpackCapacityClampWarnMs.get();
             }
             this.settingsQpackMaxTableCapacity = maxCapacityFitting;
         } else {
@@ -1221,9 +1228,10 @@ public class Http3ConnectionManager implements QuicConnectionManager {
      * HTTP/3.</li>
      * <li>An ID beyond the client-initiated bidirectional stream limit
      * only SHOULD be an H3_ID_ERROR, and correctly evaluating the limit
-     * requires knowledge of the transport-level stream window. The ID is
-     * therefore not range-checked here; the pending-update buffer applies the
-     * connection's concurrent-stream limit (floored at 16 and capped at
+     * requires knowledge of the transport-level stream window. The element ID
+     * itself is therefore not range-checked here; the pending-update buffer
+     * caps the number of buffered elements using the connection's
+     * concurrent-stream limit (floored at 16 and capped at
      * MAX_PENDING_PRIORITY_UPDATES) in ConnectionState.applyPriorityUpdate.</li>
      * <li>The push-stream variant (0xF0701) MUST reference a promised push
      * stream. This implementation does not implement push and never sends
@@ -1394,14 +1402,14 @@ public class Http3ConnectionManager implements QuicConnectionManager {
                 // buffer: the buffer is the entire retention window, so the
                 // instruction can never complete and must fail the
                 // connection instead of stalling the stream forever.
-                // (Instructions whose declared lengths are individually
-                // bounded by QpackDecoder.encodedLiteralBudget() fit the
-                // default 16 KiB read buffer when qpackMaxTableCapacity has
-                // its default value (4096); a configured larger table
-                // capacity raises that budget above the default read buffer,
-                // so this check also covers a reduced readBufferSize and any
-                // instruction form the handler rewinds without a length
-                // check.)
+                // (The constructor's capacity clamp keeps
+                // QpackDecoder.encodedLiteralBudget() plus instruction
+                // overhead within the endpoint's configured read-buffer window,
+                // so bounded instruction forms normally retry only after
+                // additional bytes arrive. A reduced readBufferSize at runtime
+                // can invalidate that assumption, and this check also covers
+                // any instruction form whose handler rewinds without a length
+                // bound.)
                 long retained = data.limit() - data.position();
                 // Charge every incomplete re-parse attempt. The handler
                 // rewinds and re-parses the retained prefix on each new read
@@ -2225,6 +2233,17 @@ public class Http3ConnectionManager implements QuicConnectionManager {
          */
         public void releaseBlockedStreamSlot() {
             synchronized (this) {
+                if (blockedStreams <= 0) {
+                    // The interface requires exactly-once pairing. Keep the
+                    // fail-safe clamp so an unmatched release cannot make the
+                    // counter negative and over-admit blocked streams.
+                    if (log.isDebugEnabled()) {
+                        log.debug(sm.getString(
+                                "http3ConnectionManager.blockedStreamSlotUnderflow",
+                                connection.getConnectionId()));
+                    }
+                    return;
+                }
                 blockedStreams--;
             }
         }

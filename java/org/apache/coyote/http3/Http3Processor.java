@@ -2264,9 +2264,23 @@ class Http3Processor extends AbstractProcessor
      */
     private int readWithPump(SocketWrapperBase<?> socketWrapper, ByteBuffer inputBuffer) throws IOException {
         lastReadEndedWithException = false;
+        QuicSocketWrapper quicWrapper = quicWrapper(socketWrapper);
+        long deadline = 0L;
+        if (quicWrapper != null) {
+            // The initial non-blocking read and every pump retry share one
+            // deadline. A shorter configured read timeout also bounds the
+            // initial native hop, not just the later park/wait.
+            long pumpTimeoutMs = PUMP_RETRY_TIMEOUT_MS;
+            long configuredReadTimeout = socketWrapper.getReadTimeout();
+            if (configuredReadTimeout > 0 && configuredReadTimeout < pumpTimeoutMs) {
+                pumpTimeoutMs = configuredReadTimeout;
+            }
+            deadline = deadlineFromNow(pumpTimeoutMs);
+        }
         int n;
         try {
-            n = socketWrapper.read(false, inputBuffer);
+            n = quicWrapper != null ? quicWrapper.read(false, inputBuffer, deadline) :
+                    socketWrapper.read(false, inputBuffer);
         }
         catch (EOFException eoe) {
             // The stream was reset or the connection was closed (for
@@ -2275,22 +2289,18 @@ class Http3Processor extends AbstractProcessor
             lastReadEndedWithException = true;
             return -1;
         }
+        catch (SocketTimeoutException e) {
+            // A non-blocking read reports would-block when its native hop
+            // reaches the shared deadline. The pump loop will observe that
+            // deadline and return the same result.
+            n = 0;
+        }
         if (n != 0) {
             return n;
         }
-        QuicSocketWrapper quicWrapper = quicWrapper(socketWrapper);
         if (quicWrapper == null) {
             return n;
         }
-        // A configured read timeout shorter than the pump-retry bound must
-        // also bound each pump call; otherwise the configured timeout could
-        // be exceeded by up to PUMP_RETRY_TIMEOUT_MS.
-        long pumpTimeoutMs = PUMP_RETRY_TIMEOUT_MS;
-        long configuredReadTimeout = socketWrapper.getReadTimeout();
-        if (configuredReadTimeout > 0 && configuredReadTimeout < pumpTimeoutMs) {
-            pumpTimeoutMs = configuredReadTimeout;
-        }
-        long deadline = deadlineFromNow(pumpTimeoutMs);
         while (n == 0) {
             // An interrupted thread must fail the read rather than return
             // "would block": the caller's outer retry loop would otherwise
@@ -2300,15 +2310,20 @@ class Http3Processor extends AbstractProcessor
                 throw interruptedRead();
             }
             // Pump, arm interest and park until the poll thread signals a
-            // read event / terminal state or the deadline passes.
-            if (!quicWrapper.awaitReadableData(deadline)) {
-                if (Thread.currentThread().isInterrupted()) {
-                    throw interruptedRead();
+            // read event / terminal state or the shared deadline passes.
+            try {
+                if (!quicWrapper.awaitReadableData(deadline)) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw interruptedRead();
+                    }
+                    break;
                 }
+            } catch (SocketTimeoutException e) {
+                // The pump itself reached the non-blocking operation deadline.
                 break;
             }
             try {
-                n = socketWrapper.read(false, inputBuffer);
+                n = quicWrapper.read(false, inputBuffer, deadline);
             }
             catch (EOFException eoe) {
                 // The stream was reset or the connection was closed while
@@ -2316,6 +2331,9 @@ class Http3Processor extends AbstractProcessor
                 // report end of stream.
                 lastReadEndedWithException = true;
                 return -1;
+            }
+            catch (SocketTimeoutException e) {
+                n = 0;
             }
         }
         return n;
@@ -3989,6 +4007,9 @@ class Http3Processor extends AbstractProcessor
             return true;
         }
         Http3InputBuffer h3Input = (Http3InputBuffer) request.getInputBuffer();
+        if (h3Input.available() > 0) {
+            return true;
+        }
         // A local protocol error, connection-level failure or aborted stream
         // must wake the async reader so its next read reports the error
         // rather than waiting for a socket event that will never arrive.
@@ -4085,6 +4106,60 @@ class Http3Processor extends AbstractProcessor
             SocketWrapperBase<?> socketWrapper = getSocketWrapper();
             if (socketWrapper != null) {
                 try {
+                    if (request.getReadListener() != null) {
+                        // Non-blocking mode must not trust the raw wrapper
+                        // probe: it reports ready for a partial frame header or
+                        // partial DATA payload that would make the next read
+                        // pump and block. Drain already-buffered wrapper bytes
+                        // non-blockingly, then re-evaluate frame-aware
+                        // readiness.
+                        int n = refillInputBuffer(socketWrapper, inputBuffer,
+                                false);
+                        if (n < 0) {
+                            h3Input.markStreamClosed();
+                            if (!h3Input.isTrailersReceived() &&
+                                    !h3Input.isBodyComplete()) {
+                                return true;
+                            }
+                        } else {
+                            if (consumePaddingFrames()) {
+                                return true;
+                            }
+                            if (h3Input.getPartialDataRemaining() > 0) {
+                                if (h3Input.available() > 0 ||
+                                        (inputBufferHasData &&
+                                                inputBuffer.hasRemaining())) {
+                                    return true;
+                                }
+                            } else if (h3Input.pendingSkipRemaining == 0 &&
+                                    h3Input.trailerPayload == null) {
+                                if (hasBufferedDataPayload() &&
+                                        !h3Input.isStreamClosed() &&
+                                        !h3Input.isTrailersReceived()) {
+                                    return true;
+                                }
+                                if (hasReadableFrameInInputBuffer() &&
+                                        !h3Input.isStreamClosed() &&
+                                        !h3Input.isTrailersReceived()) {
+                                    return true;
+                                }
+                            }
+                        }
+                        // Re-check terminal states observed by the non-blocking
+                        // drain (and buffered body/replay bytes).
+                        if (isStreamReset(socketWrapper) ||
+                                isStreamConnectionClosed(socketWrapper) ||
+                                (isStreamFin(socketWrapper) &&
+                                        !h3Input.isTrailersReceived() &&
+                                        !h3Input.isBodyComplete()) ||
+                                h3Input.available() > 0) {
+                            return true;
+                        }
+                        if (!isRequestBodyFullyRead()) {
+                            registerReadInterest();
+                        }
+                        return false;
+                    }
                     if (socketWrapper.isReadyForRead()) {
                         return true;
                     }
@@ -7873,6 +7948,18 @@ class Http3Processor extends AbstractProcessor
 
 
         /**
+         * Whether reads are being driven by a Servlet {@code ReadListener}
+         * (non-blocking mode). Matches {@code CoyoteInputStream}'s
+         * definition of non-blocking mode.
+         *
+         * @return {@code true} if a read listener is registered
+         */
+        private boolean isNonBlockingRead() {
+            return processor.request.getReadListener() != null;
+        }
+
+
+        /**
          * Records the number of DATA frame payload bytes that are still
          * outstanding in the stream after a partially-read frame. The streaming
          * read ({@link #readMoreData}) will read and deliver these bytes before
@@ -8003,10 +8090,10 @@ class Http3Processor extends AbstractProcessor
 
 
         /**
-         * Starts buffering a trailer section payload. The buffer starts at
-         * the configured initial payload size and grows only as payload bytes
-         * arrive, so a declared frame length cannot force a full allocation
-         * before the payload is received.
+         * Starts buffering a trailer section payload. The buffer starts at the
+         * fixed initial payload size ({@code INITIAL_FRAME_PAYLOAD_SIZE}, 8
+         * KiB) and grows only as payload bytes arrive, so a declared frame
+         * length cannot force a full allocation before the payload is received.
          *
          * @param frameLength the declared total payload length
          */
@@ -8109,7 +8196,8 @@ class Http3Processor extends AbstractProcessor
             // FINISHED is a clean end. The exception flag remains the fallback
             // when the stream wrapper has already been released.
             streamAborted = !streamFin &&
-                    (processor.lastReadEndedWithException || streamAvailable);
+                    (processor.lastReadEndedWithException || streamAvailable ||
+                            processor.isStreamConnectionClosed(socketWrapper));
             if (streamAborted) {
                 // A connection close or stream reset abandons any field
                 // sections that were not processed. Queue the QPACK Stream
@@ -8225,32 +8313,40 @@ class Http3Processor extends AbstractProcessor
                     !bodyComplete) {
                 SocketWrapperBase<?> socketWrapper = processor.getSocketWrapper();
                 if (socketWrapper != null) {
-                    long stallMs = socketWrapper.getReadTimeout() > 0
-                            ? socketWrapper.getReadTimeout() : MAX_BODY_READ_STALL_MS;
-                    long deadline = deadlineFromNow(stallMs);
-                    while (totalRead == 0 && !streamClosed && !trailersReceived &&
-                            !bodyComplete && nanosRemaining(deadline) > 0) {
+                    if (isNonBlockingRead()) {
+                        // Non-blocking ReadListener reads must never pump or
+                        // wait for a full frame/body; deliver only what is
+                        // currently buffered and leave the remainder
+                        // outstanding.
                         totalRead = readMoreData(socketWrapper, out);
-                    }
-                    if (totalRead == 0 && !streamClosed && !trailersReceived &&
-                            !bodyComplete) {
-                        // A stall is not end of stream: the QUIC stream is
-                        // still open and the declared body may be incomplete.
-                        // Returning -1 here made a truncated content-length
-                        // request look complete to the application. Record
-                        // the abort explicitly (the caller resets the stream
-                        // immediately below) rather than calling
-                        // markStreamClosed(), which classifies a transport
-                        // end that has not been observed.
-                        setStreamAborted();
-                        Http3Error error = processor.requestContentLength >
-                                processor.totalDataReceived
-                                        ? Http3Error.H3_REQUEST_INCOMPLETE
-                                        : Http3Error.H3_REQUEST_CANCELLED;
-                        processor.handleStreamError(socketWrapper, error);
-                        throw new SocketTimeoutException(sm.getString(
-                                "http3Processor.inputBuffer.readTimeout",
-                                Long.valueOf(processor.streamId)));
+                    } else {
+                        long stallMs = socketWrapper.getReadTimeout() > 0
+                                ? socketWrapper.getReadTimeout() : MAX_BODY_READ_STALL_MS;
+                        long deadline = deadlineFromNow(stallMs);
+                        while (totalRead == 0 && !streamClosed && !trailersReceived &&
+                                !bodyComplete && nanosRemaining(deadline) > 0) {
+                            totalRead = readMoreData(socketWrapper, out);
+                        }
+                        if (totalRead == 0 && !streamClosed && !trailersReceived &&
+                                !bodyComplete) {
+                            // A stall is not end of stream: the QUIC stream is
+                            // still open and the declared body may be incomplete.
+                            // Returning -1 here made a truncated content-length
+                            // request look complete to the application. Record
+                            // the abort explicitly (the caller resets the stream
+                            // immediately below) rather than calling
+                            // markStreamClosed(), which classifies a transport
+                            // end that has not been observed.
+                            setStreamAborted();
+                            Http3Error error = processor.requestContentLength >
+                                    processor.totalDataReceived
+                                            ? Http3Error.H3_REQUEST_INCOMPLETE
+                                            : Http3Error.H3_REQUEST_CANCELLED;
+                            processor.handleStreamError(socketWrapper, error);
+                            throw new SocketTimeoutException(sm.getString(
+                                    "http3Processor.inputBuffer.readTimeout",
+                                    Long.valueOf(processor.streamId)));
+                        }
                     }
                 } else {
                     // The processor has been detached from its stream (for
@@ -8490,11 +8586,10 @@ class Http3Processor extends AbstractProcessor
         private int readMoreData(SocketWrapperBase<?> socketWrapper, ByteBuffer dst) throws IOException {
             int read = 0;
             ByteBuffer inputBuf = processor.inputBuffer;
-            // An application read may block until body data arrives or the
-            // stream ends; doRead() drives the QUIC state machine while it
-            // waits. Returning 0 to Catalina for a non-zero-length read would
-            // make InputBuffer.readByte() consume an empty buffer.
-            boolean pump = true;
+            // A blocking application read drives the QUIC state machine while
+            // it waits; a non-blocking ReadListener read must use a single
+            // non-blocking refill and never pump/park.
+            boolean pump = !isNonBlockingRead();
 
             // If an ignored (unknown/reserved) frame's payload skip was
             // interrupted, drain the remainder before parsing any further
@@ -8588,7 +8683,7 @@ class Http3Processor extends AbstractProcessor
                     // start of the header, so refillForHeader's compact() cannot
                     // discard a partially consumed type byte and the bytes are
                     // re-parsed as a header on the next iteration.
-                    if (!refillForHeader(inputBuf, socketWrapper)) {
+                    if (!refillForHeader(inputBuf, socketWrapper, pump)) {
                         if (streamClosed &&
                                 processor.isStreamFin(socketWrapper) &&
                                 processor.hasPartialFrameData()) {
@@ -8762,19 +8857,15 @@ class Http3Processor extends AbstractProcessor
          * @return true if data was read, false if the stream ended or the read
          *         would-block after the deadline
          */
-        private boolean refillForHeader(ByteBuffer inputBuf, SocketWrapperBase<?> socketWrapper) throws IOException {
+        private boolean refillForHeader(ByteBuffer inputBuf, SocketWrapperBase<?> socketWrapper,
+                boolean pump) throws IOException {
             // refillInputBuffer flips before returning so the compacted tail
             // (an incomplete frame header) stays in read mode and is re-parsed
             // once more data arrives, instead of being lost or re-exposed as
-            // stale bytes.
-            // Always pump here. This method is reached from readMoreData(),
-            // which is only called from the synchronous doRead() path: the
-            // application is blocked waiting for body data, so pumping and
-            // parking on the transport wake-up is correct even when the
-            // request is asynchronous. Disabling the pump for async requests
-            // made the doRead() stall/retry loop spin on a partial frame
-            // header because readMoreData() returned 0 without ever parking.
-            int n = processor.refillInputBuffer(socketWrapper, inputBuf, true);
+            // stale bytes. Pump only for blocking reads: a non-blocking
+            // ReadListener read must not wait on the transport wake-up, while
+            // a blocking read pumps and parks until data or the deadline.
+            int n = processor.refillInputBuffer(socketWrapper, inputBuf, pump);
             if (n < 0) {
                 markStreamClosed();
                 return false;
@@ -8819,33 +8910,64 @@ class Http3Processor extends AbstractProcessor
 
         private final Http3Processor processor;
         private final ReentrantLock writeLock = new ReentrantLock();
-        private final Deque<ByteBuffer> pendingFrames = new ArrayDeque<>();
-        private long pendingBytes = 0;
         /**
-         * Length of the one oversized frame accepted into an otherwise empty
-         * queue. Its bytes do not count against the aggregate growth limit
-         * for the frames queued behind it; only one such frame may be
-         * pending at a time.
+         * Logical application-write batch. All frames produced by a single
+         * application write are attached to one batch so the write can be
+         * accepted as a unit when it exceeds {@link #WRITE_QUEUE_HARD_LIMIT}.
+         * Once finalized, an oversized batch's queued frames are exempt from
+         * the aggregate queue limit while frames from independent writes
+         * remain bounded by it.
          */
-        private int oversizedFrameLength = 0;
+        private static final class WriteBatch {
+            long bytes;
+            long queuedBytes;
+            int queuedFrames;
+            boolean active;
+            boolean oversized;
+        }
+
+
         /**
-         * Bytes of the oversized batch currently at the head of the queue.
-         * A single application write may be split into many DATA frames; when
-         * that write alone is larger than {@link #WRITE_QUEUE_HARD_LIMIT} it
-         * is accepted as one logical batch so the aggregate limit still only
-         * applies to data queued behind the batch. The batch is at the head
-         * of the FIFO queue, so these counters are consumed from the head
-         * before normal frames.
+         * A queued frame together with the logical write batch it belongs to,
+         * or {@code null} for an ordinary frame (control frames, frames from a
+         * write that could not open a batch).
          */
-        private long oversizedBatchBytes = 0;
-        private int oversizedBatchFrames = 0;
+        private static final class QueuedFrame {
+            final ByteBuffer frame;
+            final int length;
+            final WriteBatch batch;
+
+            QueuedFrame(ByteBuffer frame, int length, WriteBatch batch) {
+                this.frame = frame;
+                this.length = length;
+                this.batch = batch;
+            }
+        }
+
+
+        private final Deque<QueuedFrame> pendingFrames = new ArrayDeque<>();
         /**
-         * True only while {@code emitData()} is appending the frames of one
-         * large application write. It prevents a later, independent write from
-         * joining the earlier batch and bypassing the aggregate queue limit
-         * again.
+         * Bytes queued in finalized, non-oversized frames. This is the value
+         * checked against {@link #WRITE_QUEUE_HARD_LIMIT}; frames in an active
+         * batch are accounted when the batch is finalized and frames in an
+         * accepted oversized batch are exempt.
          */
-        private boolean oversizedBatchWriteActive = false;
+        private long ordinaryBytes = 0;
+        /**
+         * Number of queued frames belonging to accepted oversized batches or
+         * oversized single frames. A new batch is not opened while any such
+         * frame is still pending, so a second independent write cannot join
+         * the oversized exemption.
+         */
+        private int exemptFrames = 0;
+        /**
+         * Nesting depth of logical write scopes. The connector opens one per
+         * application write and each {@link #doWrite} opens one for a direct
+         * write, so the outermost boundary decides whether the write is one
+         * oversized batch.
+         */
+        private int batchDepth = 0;
+        private WriteBatch activeBatch = null;
         private boolean dataLeft = false;
         /*
          * A failed non-blocking flush records the failure here under the queue
@@ -8949,31 +9071,24 @@ class Http3Processor extends AbstractProcessor
         }
 
 
-        /*
-         * Starts an oversized write batch only when the queue is empty and no
-         * earlier batch is still pending, so a later independent write cannot
-         * join that batch and bypass the aggregate limit again.
+        /**
+         * Opens a logical application-write scope. The outermost scope opens a
+         * batch unless a previous oversized batch is still pending. Nested
+         * scopes (the per-{@code doWrite} scope inside a connector write) leave
+         * the outer batch in place.
          */
-        boolean startOversizedBatch() {
+        @Override
+        public void startWriteBatch() {
             writeLock.lock();
             try {
-                if (resetOrFailed || processor.isOutputSuppressed() ||
-                        !pendingFrames.isEmpty() || oversizedBatchFrames > 0 ||
-                        oversizedBatchWriteActive) {
-                    return false;
+                batchDepth++;
+                if (batchDepth == 1 && activeBatch == null &&
+                        !resetOrFailed && !processor.isOutputSuppressed() &&
+                        isNonBlockingMode() && exemptFrames == 0) {
+                    WriteBatch batch = new WriteBatch();
+                    batch.active = true;
+                    activeBatch = batch;
                 }
-                oversizedBatchWriteActive = true;
-                return true;
-            } finally {
-                writeLock.unlock();
-            }
-        }
-
-
-        void finishOversizedBatch() {
-            writeLock.lock();
-            try {
-                oversizedBatchWriteActive = false;
             } finally {
                 writeLock.unlock();
             }
@@ -8981,66 +9096,85 @@ class Http3Processor extends AbstractProcessor
 
 
         /**
-         * Queues a frame. When {@code oversizedBatch} is set and the current
-         * write batch was started, the frames of a single application write
-         * are allowed to collectively exceed {@link #WRITE_QUEUE_HARD_LIMIT}
-         * as one logical batch at the head of an empty queue. The aggregate
-         * limit remains in force for any frame queued behind the batch, so
-         * several independent writes cannot grow the queue without bound.
+         * Closes the innermost logical application-write scope. When the
+         * outermost scope closes, the batch is either accepted as oversized
+         * (its still-queued frames become exempt from the aggregate limit) or
+         * folded into the ordinary queue accounting, which may then overflow.
          */
-        private void appendFrame(ByteBuffer frame, boolean oversizedBatch)
-                throws IOException {
+        @Override
+        public void endWriteBatch() throws IOException {
             IOException queueOverflow = null;
             writeLock.lock();
             try {
+                if (batchDepth == 0) {
+                    return;
+                }
+                batchDepth--;
+                if (batchDepth > 0 || activeBatch == null) {
+                    return;
+                }
+                WriteBatch batch = activeBatch;
+                activeBatch = null;
+                batch.active = false;
                 if (resetOrFailed || processor.isOutputSuppressed()) {
-                    frame.position(frame.limit());
+                    clearPendingFramesLocked();
                     return;
                 }
-                int len = frame.remaining();
-                if (len == 0) {
-                    return;
-                }
-                boolean batchFrame = oversizedBatch && oversizedBatchWriteActive;
-                long boundedBytes = pendingBytes - oversizedFrameLength -
-                        oversizedBatchBytes;
-                if (!batchFrame && !pendingFrames.isEmpty() &&
-                        boundedBytes + len > WRITE_QUEUE_HARD_LIMIT) {
-                    resetOrFailed = true;
-                    pendingFrames.clear();
-                    pendingBytes = 0;
-                    oversizedFrameLength = 0;
-                    oversizedBatchBytes = 0;
-                    oversizedBatchFrames = 0;
-                    oversizedBatchWriteActive = false;
-                    dataLeft = false;
-                    // Do not reach into the processor while the output-queue
-                    // lock is held: terminating the stream takes the
-                    // stream-termination lock and would invert the lock order
-                    // used by concludeStream()/sendFinIfPossible(). The
-                    // terminal failure is recorded after the lock is
-                    // released below.
-                    queueOverflow = new IOException(sm.getString(
-                            "http3Processor.writeQueueFull",
-                            Long.valueOf(processor.streamId),
-                            Integer.valueOf(WRITE_QUEUE_HARD_LIMIT)));
+                if (batch.bytes > WRITE_QUEUE_HARD_LIMIT) {
+                    batch.oversized = true;
+                    exemptFrames += batch.queuedFrames;
                 } else {
-                    if (batchFrame) {
-                        oversizedBatchFrames++;
-                        oversizedBatchBytes += len;
-                    } else if (pendingFrames.isEmpty() &&
-                            len > WRITE_QUEUE_HARD_LIMIT) {
-                        oversizedFrameLength = len;
+                    ordinaryBytes += batch.queuedBytes;
+                    if (ordinaryBytes > WRITE_QUEUE_HARD_LIMIT) {
+                        queueOverflow = queueOverflowLocked();
                     }
-                    pendingFrames.addLast(frame);
-                    pendingBytes += len;
-                    dataLeft = true;
-                    queueUsed = true;
-                    return;
                 }
             } finally {
                 writeLock.unlock();
             }
+            if (queueOverflow != null) {
+                reportWriteQueueOverflow(queueOverflow);
+            }
+        }
+
+
+        /**
+         * Clears the pending frame queue and its accounting. The caller must
+         * hold {@code writeLock}.
+         */
+        private void clearPendingFramesLocked() {
+            pendingFrames.clear();
+            ordinaryBytes = 0;
+            exemptFrames = 0;
+            activeBatch = null;
+            dataLeft = false;
+        }
+
+
+        /**
+         * Marks the output as terminally failed and clears the queue. The
+         * caller must hold {@code writeLock}.
+         *
+         * @return The exception to report outside the lock
+         */
+        private IOException queueOverflowLocked() {
+            resetOrFailed = true;
+            clearPendingFramesLocked();
+            return new IOException(sm.getString(
+                    "http3Processor.writeQueueFull",
+                    Long.valueOf(processor.streamId),
+                    Integer.valueOf(WRITE_QUEUE_HARD_LIMIT)));
+        }
+
+
+        /**
+         * Reports a queue overflow after the output-queue lock has been
+         * released. This is kept outside the lock because terminating the
+         * stream takes the stream-termination lock and would invert the lock
+         * order used by concludeStream()/sendFinIfPossible().
+         */
+        private void reportWriteQueueOverflow(IOException queueOverflow)
+                throws IOException {
             // A dropped frame means the response is truncated. Mark the
             // processor as failed and reset the stream even if the
             // application catches the IOException: a clean FIN must never
@@ -9059,24 +9193,84 @@ class Http3Processor extends AbstractProcessor
         }
 
 
+        /**
+         * Queues a frame. When {@code attachToBatch} is {@code true} and an
+         * active logical batch exists, the frame is attached to that batch and
+         * becomes exempt when the batch is accepted as oversized. Otherwise
+         * the frame is ordinary and bounded by {@link #WRITE_QUEUE_HARD_LIMIT}
+         * unless it is a single oversized frame entering an empty queue.
+         */
+        private void appendFrame(ByteBuffer frame, boolean attachToBatch)
+                throws IOException {
+            IOException queueOverflow = null;
+            writeLock.lock();
+            try {
+                if (resetOrFailed || processor.isOutputSuppressed()) {
+                    frame.position(frame.limit());
+                    return;
+                }
+                int len = frame.remaining();
+                if (len == 0) {
+                    return;
+                }
+                WriteBatch batch = attachToBatch ? activeBatch : null;
+                if (batch == null && pendingFrames.isEmpty() &&
+                        len > WRITE_QUEUE_HARD_LIMIT && activeBatch == null) {
+                    // A single control frame larger than the queue limit is
+                    // accepted as its own oversized batch when the queue is
+                    // empty.
+                    WriteBatch single = new WriteBatch();
+                    single.bytes = len;
+                    single.queuedBytes = len;
+                    single.queuedFrames = 1;
+                    single.oversized = true;
+                    pendingFrames.addLast(
+                            new QueuedFrame(frame, len, single));
+                    exemptFrames++;
+                    dataLeft = true;
+                    queueUsed = true;
+                    return;
+                }
+                if (batch == null && ordinaryBytes + len >
+                        WRITE_QUEUE_HARD_LIMIT) {
+                    queueOverflow = queueOverflowLocked();
+                } else {
+                    if (batch != null) {
+                        batch.bytes += len;
+                        batch.queuedBytes += len;
+                        batch.queuedFrames++;
+                    } else {
+                        ordinaryBytes += len;
+                    }
+                    pendingFrames.addLast(new QueuedFrame(frame, len, batch));
+                    dataLeft = true;
+                    queueUsed = true;
+                    return;
+                }
+            } finally {
+                writeLock.unlock();
+            }
+            reportWriteQueueOverflow(queueOverflow);
+        }
+
+
         /*
          * Updates the queue accounting after a frame has been removed from the
-         * head of the FIFO queue. The head frames of an oversized batch are
-         * consumed first; once the batch is gone, normal frames are accounted
-         * without the batch exemption. The caller must pass the frame length
-         * captured before the write: the wrapper consumes the whole buffer on
-         * a successful write, so its remaining() is zero afterwards.
+         * head of the FIFO queue. The caller passes the queued frame holder so
+         * the batch it belongs to can be accounted for.
          */
-        private void removeQueuedFrame(int len) {
-            pendingBytes -= len;
-            if (oversizedBatchFrames > 0) {
-                oversizedBatchFrames--;
-                oversizedBatchBytes -= len;
-                if (oversizedBatchFrames == 0) {
-                    oversizedBatchBytes = 0;
-                }
-            } else if (len == oversizedFrameLength) {
-                oversizedFrameLength = 0;
+        private void removeQueuedFrame(QueuedFrame queued) {
+            int len = queued.length;
+            WriteBatch batch = queued.batch;
+            if (batch == null) {
+                ordinaryBytes -= len;
+            } else if (batch.active) {
+                batch.queuedBytes -= len;
+                batch.queuedFrames--;
+            } else if (batch.oversized) {
+                exemptFrames--;
+            } else {
+                ordinaryBytes -= len;
             }
         }
 
@@ -9110,13 +9304,7 @@ class Http3Processor extends AbstractProcessor
             SocketWrapperBase<?> wrapper = processor.getSocketWrapper();
             if (wrapper == null || resetOrFailed ||
                     processor.isOutputSuppressed()) {
-                pendingFrames.clear();
-                pendingBytes = 0;
-                oversizedFrameLength = 0;
-                oversizedBatchBytes = 0;
-                oversizedBatchFrames = 0;
-                oversizedBatchWriteActive = false;
-                dataLeft = false;
+                clearPendingFramesLocked();
                 return false;
             }
             try {
@@ -9132,10 +9320,9 @@ class Http3Processor extends AbstractProcessor
                         processor.registerWriteInterest();
                         return true;
                     }
-                    ByteBuffer frame = pendingFrames.removeFirst();
-                    int len = frame.remaining();
-                    wrapper.write(false, frame);
-                    removeQueuedFrame(len);
+                    QueuedFrame queued = pendingFrames.removeFirst();
+                    wrapper.write(false, queued.frame);
+                    removeQueuedFrame(queued);
                 }
                 dataLeft = wrapper.flush(false);
                 if (dataLeft) {
@@ -9149,13 +9336,7 @@ class Http3Processor extends AbstractProcessor
                 // releasing the lock, avoiding a lock inversion with the
                 // stream-termination lock.
                 resetOrFailed = true;
-                pendingFrames.clear();
-                pendingBytes = 0;
-                oversizedFrameLength = 0;
-                oversizedBatchBytes = 0;
-                oversizedBatchFrames = 0;
-                oversizedBatchWriteActive = false;
-                dataLeft = false;
+                clearPendingFramesLocked();
                 deferredFlushError = new IOException(sm.getString(
                         "http3Processor.writeQueueClosed",
                         Long.valueOf(processor.streamId)), ise);
@@ -9171,22 +9352,15 @@ class Http3Processor extends AbstractProcessor
                 SocketWrapperBase<?> wrapper = processor.getSocketWrapper();
                 if (wrapper == null || resetOrFailed ||
                         processor.isOutputSuppressed()) {
-                    pendingFrames.clear();
-                    pendingBytes = 0;
-                    oversizedFrameLength = 0;
-                    oversizedBatchBytes = 0;
-                    oversizedBatchFrames = 0;
-                    oversizedBatchWriteActive = false;
-                    dataLeft = false;
+                    clearPendingFramesLocked();
                     return;
                 }
                 try {
                     wrapper.flush(true);
                     while (!pendingFrames.isEmpty()) {
-                        ByteBuffer frame = pendingFrames.removeFirst();
-                        int len = frame.remaining();
-                        wrapper.write(true, frame);
-                        removeQueuedFrame(len);
+                        QueuedFrame queued = pendingFrames.removeFirst();
+                        wrapper.write(true, queued.frame);
+                        removeQueuedFrame(queued);
                     }
                     wrapper.flush(true);
                 } catch (IllegalStateException ise) {
@@ -9259,13 +9433,8 @@ class Http3Processor extends AbstractProcessor
         void discardPendingFrames() {
             writeLock.lock();
             try {
-                pendingFrames.clear();
-                pendingBytes = 0;
-                oversizedFrameLength = 0;
-                oversizedBatchBytes = 0;
-                oversizedBatchFrames = 0;
-                oversizedBatchWriteActive = false;
-                dataLeft = false;
+                clearPendingFramesLocked();
+                batchDepth = 0;
                 resetOrFailed = true;
                 queueUsed = false;
             } finally {
@@ -9287,13 +9456,8 @@ class Http3Processor extends AbstractProcessor
         void resetQueue() {
             writeLock.lock();
             try {
-                pendingFrames.clear();
-                pendingBytes = 0;
-                oversizedFrameLength = 0;
-                oversizedBatchBytes = 0;
-                oversizedBatchFrames = 0;
-                oversizedBatchWriteActive = false;
-                dataLeft = false;
+                clearPendingFramesLocked();
+                batchDepth = 0;
                 resetOrFailed = false;
                 listenerState = LISTENER_UNCHECKED;
                 queueUsed = false;
@@ -9407,13 +9571,44 @@ class Http3Processor extends AbstractProcessor
                 return 0;
             }
             boolean nonBlocking = isNonBlockingMode();
-            if (compressionEnabled) {
-                writeCompressed(chunk, pending);
-            } else {
-                emitData(chunk, pending);
-            }
             if (nonBlocking) {
-                flushNonBlocking();
+                // Open a per-call scope so a direct Response.doWrite() still
+                // groups all its frames (including compressed output) into one
+                // logical batch. Inside a connector write this nests inside the
+                // connector's scope and leaves that batch active.
+                startWriteBatch();
+            }
+            Throwable failure = null;
+            boolean batchOpen = nonBlocking;
+            try {
+                if (compressionEnabled) {
+                    writeCompressed(chunk, pending);
+                } else {
+                    emitData(chunk, pending);
+                }
+                if (nonBlocking) {
+                    // Finalize an implicit per-write batch before flushing so
+                    // an overflow is detected against the queue built by this
+                    // write, matching the direct-write queue limit semantics.
+                    batchOpen = false;
+                    endWriteBatch();
+                    flushNonBlocking();
+                }
+            } catch (Throwable t) {
+                failure = t;
+                throw t;
+            } finally {
+                if (batchOpen) {
+                    try {
+                        endWriteBatch();
+                    } catch (IOException endFailure) {
+                        if (failure != null) {
+                            failure.addSuppressed(endFailure);
+                        } else {
+                            throw endFailure;
+                        }
+                    }
+                }
             }
             return pending;
         }
@@ -9484,50 +9679,40 @@ class Http3Processor extends AbstractProcessor
                 // DATA frame directly, so the frame order stays valid.
                 flushBlocking();
             }
-            // One application write may be split into many DATA frames. If the
-            // encoded batch is larger than the queue limit, treat the whole
-            // write as one logical oversized batch so a legitimate large
-            // non-blocking write is not rejected by the aggregate limit.
-            long frameCount = ((long) dataLen + maxPayload - 1) / maxPayload;
-            boolean oversizedBatch = nonBlocking &&
-                    dataLen + 9L * frameCount > WRITE_QUEUE_HARD_LIMIT;
-            boolean batchStarted = oversizedBatch && startOversizedBatch();
-            try {
-                while (dataLen > 0) {
-                    int frameLen = Math.min(dataLen, maxPayload);
-                    dataFrameBuffer.clear();
-                    Qpack.encodeQuicInteger(dataFrameBuffer, Constants.H3_DATA);
-                    Qpack.encodeQuicInteger(dataFrameBuffer, frameLen);
+            // All DATA frames produced by one application write (including
+            // those emitted by the compression sink inside writeCompressed())
+            // attach to the active logical batch. endWriteBatch() decides
+            // whether that batch exceeds the aggregate limit and is exempt.
+            while (dataLen > 0) {
+                int frameLen = Math.min(dataLen, maxPayload);
+                dataFrameBuffer.clear();
+                Qpack.encodeQuicInteger(dataFrameBuffer, Constants.H3_DATA);
+                Qpack.encodeQuicInteger(dataFrameBuffer, frameLen);
 
-                    // Advance the source position through the frame; the limit
-                    // is restored after the put so subsequent frames see the
-                    // correct remaining count.
-                    chunk.limit(chunk.position() + frameLen);
-                    dataFrameBuffer.put(chunk);
-                    chunk.limit(originalLimit);
+                // Advance the source position through the frame; the limit
+                // is restored after the put so subsequent frames see the
+                // correct remaining count.
+                chunk.limit(chunk.position() + frameLen);
+                dataFrameBuffer.put(chunk);
+                chunk.limit(originalLimit);
 
-                    dataFrameBuffer.flip();
-                    if (nonBlocking) {
-                        ByteBuffer queued = ByteBuffer.allocate(dataFrameBuffer.remaining());
-                        queued.put(dataFrameBuffer);
-                        queued.flip();
-                        appendFrame(queued, batchStarted);
-                    } else {
-                        try {
-                            wrapper.write(true, dataFrameBuffer);
-                        } catch (IllegalStateException ise) {
-                            throw new IOException(sm.getString(
-                                    "http3Processor.response.writeError",
-                                    Long.valueOf(processor.streamId)), ise);
-                        }
+                dataFrameBuffer.flip();
+                if (nonBlocking) {
+                    ByteBuffer queued = ByteBuffer.allocate(dataFrameBuffer.remaining());
+                    queued.put(dataFrameBuffer);
+                    queued.flip();
+                    appendFrame(queued, true);
+                } else {
+                    try {
+                        wrapper.write(true, dataFrameBuffer);
+                    } catch (IllegalStateException ise) {
+                        throw new IOException(sm.getString(
+                                "http3Processor.response.writeError",
+                                Long.valueOf(processor.streamId)), ise);
                     }
-                    dataLen -= frameLen;
-                    written += frameLen;
                 }
-            } finally {
-                if (batchStarted) {
-                    finishOversizedBatch();
-                }
+                dataLen -= frameLen;
+                written += frameLen;
             }
             bytesWritten += written;
             return written;

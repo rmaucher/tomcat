@@ -134,14 +134,14 @@ public interface QuicConnectionManager {
     /**
      * Returns whether a client-initiated unidirectional stream has been
      * identified as an unknown type whose payload is being read and discarded
-     * (RFC 9114 Section 9). The OpenSSL and quiche endpoints use this to keep
-     * such a stream on a small read buffer: its data is not retained, so the
-     * full re-assembly window is not needed (quiche consults it before growing
-     * its initial buffer; OpenSSL additionally shrinks the buffer back after
-     * identification). The ngtcp2 endpoint ignores the hook and allocates its
-     * minimum client-uni read buffer (at least 16 KiB or the configured
-     * {@code readBufferSize}, whichever is larger); the default {@code false}
-     * keeps that path fully functional.
+     * (RFC 9114 Section 9). All three endpoints use this to keep such a stream
+     * on a small read buffer: its data is not retained, so the full re-assembly
+     * window is not needed. The transports start client-uni read buffers small
+     * and grow them to the effective read-buffer window when the protocol
+     * still needs the data; when this hook becomes true, growth is skipped
+     * (and OpenSSL/ngtcp2 shrink an already grown empty buffer back). The
+     * default {@code false} keeps the path fully functional for protocols
+     * that do not discard unknown streams.
      *
      * @param connection The QUIC connection
      * @param streamId   The client unidirectional stream identifier
@@ -293,6 +293,12 @@ public interface QuicConnectionManager {
      * connection remains open. Protocol-critical streams (for HTTP/3 the
      * control stream and the QPACK encoder/decoder streams) must be treated
      * as a connection error by the protocol.
+     * <p>
+     * Note that the implementation may fail the connection inline as a side
+     * effect (for HTTP/3, closing the control or a QPACK stream fails the
+     * connection), potentially tearing down native stream/connection state
+     * before this callback returns. Callers must re-check connection and stream
+     * liveness before further native or wrapper operations.
      *
      * @param connection The QUIC connection
      * @param index      The server unidirectional stream index as returned by
@@ -350,6 +356,12 @@ public interface QuicConnectionManager {
      * called periodically from the QUIC poll thread. The endpoint shutdown
      * drain may also invoke it on the stop thread after the poll loop has
      * stopped.
+     * <p>
+     * Note that the implementation may fail the connection inline as a side
+     * effect (for HTTP/3, when the pending decoder-instruction backlog reaches
+     * the per-connection cap it fails with {@code H3_EXCESSIVE_LOAD}); callers
+     * must re-check connection liveness afterwards and must not touch torn-down
+     * native state.
      *
      * @param connection The QUIC connection
      */
@@ -362,6 +374,12 @@ public interface QuicConnectionManager {
      * from "the flush succeeded and produced output". Implementations that
      * cannot track progress may keep the default, which reports progress for
      * every successful call.
+     * <p>
+     * As with {@link #flushPendingProtocolData(QuicConnection)}, the
+     * implementation may fail the connection inline as a side effect. The
+     * return value reports only protocol-data progress and does not imply that
+     * the connection remains open; callers must re-check connection liveness
+     * after the call.
      *
      * @param connection The QUIC connection
      *
@@ -521,8 +539,16 @@ public interface QuicConnectionManager {
          * identifier therefore means "may have been processed or might be
          * processed" (RFC 9114 Section 5.2), which is the most a
          * connector can promise at accept time.
+         * <p>
+         * Implementations MUST store the maximum of the current value and the
+         * supplied identifier (a monotonic high-water mark): stream data can
+         * arrive out of order, and a lower identifier would make the GOAWAY
+         * identifier move backwards above a stream that may already have been
+         * processed (RFC 9114 Section 5.2). The initial value before any stream
+         * is processed is {@code -1}; {@link #getStreamLimitFrame} relies on
+         * both properties.
          *
-         * @param streamId The identifier of the last processed stream
+         * @param streamId The identifier of the accepted/processed stream
          */
         void setLastProcessedStreamId(long streamId);
 
@@ -536,14 +562,15 @@ public interface QuicConnectionManager {
 
 
         /**
-         * Returns the identifier most recently generated/recorded for GOAWAY
-         * clamping ({@link #getStreamLimitFrame}), including a provisional
-         * identifier that has not yet reached the wire (or may have been
-         * rolled back), or -1 if none has been recorded. Subsequent
-         * notifications MUST NOT carry a greater identifier
-         * (RFC 9114 Section 5.2).
+         * Returns the identifier currently recorded for GOAWAY clamping
+         * ({@link #getStreamLimitFrame}), or -1 if none is recorded. This may
+         * be a provisional identifier returned by {@link #getStreamLimitFrame}
+         * that has not yet reached the wire and can later be rolled back; after
+         * a rollback it returns the previously recorded value. Subsequent
+         * notifications MUST NOT carry a greater identifier (RFC 9114 Section
+         * 5.2).
          *
-         * @return The last recorded/provisional GOAWAY identifier, or -1
+         * @return The currently recorded GOAWAY identifier, or -1
          */
         long getLastSentGoawayId();
 

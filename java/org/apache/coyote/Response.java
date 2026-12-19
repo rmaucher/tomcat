@@ -743,6 +743,28 @@ public final class Response {
 
 
     /**
+     * Marks the beginning of a logical application write. Delegates to the configured output buffer.
+     */
+    public void startWriteBatch() {
+        if (outputBuffer != null) {
+            outputBuffer.startWriteBatch();
+        }
+    }
+
+
+    /**
+     * Marks the end of a logical application write. Delegates to the configured output buffer.
+     *
+     * @throws IOException If finalizing the write reveals a terminal output failure
+     */
+    public void endWriteBatch() throws IOException {
+        if (outputBuffer != null) {
+            outputBuffer.endWriteBatch();
+        }
+    }
+
+
+    /**
      * Recycle this response.
      */
     public void recycle() {

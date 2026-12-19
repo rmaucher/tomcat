@@ -79,10 +79,9 @@ import org.apache.tomcat.util.res.StringManager;
 class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbox {
 
     private static final Log log = LogFactory.getLog(QuicNativeMailbox.class);
-    // quicEndpoint.* messages live in this package's string bundle; sharing
-    // the endpoint's StringManager keeps the wording identical to the
-    // transports that never had a separate bundle entry for these two
-    // stream-free errors.
+    // quicEndpoint.* mailbox messages live in this package's string bundle;
+    // sharing the endpoint's StringManager keeps their wording consistent with
+    // the rest of the OpenSSL QUIC transport.
     private static final StringManager sm =
             StringManager.getManager(QuicOpenSSLEndpoint.class);
 
@@ -104,7 +103,9 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      * distinct stalled connection. Beyond this bound the failure is deferred
      * to the next poll-loop iteration when the mailbox is open and the
      * submission succeeds; on a closed mailbox it is dropped and logged,
-     * leaving the connection to stop cleanup. See
+     * leaving the connection to stop cleanup. A task accepted during the
+     * stop window before the mailbox is closed is also logged when the close
+     * discards it. See
      * {@link #invokeStalledDrainHandler(QuicStreamWrapper)}.
      */
     private static final int MAX_STALL_DRAIN_CASCADE = 8;
@@ -276,7 +277,14 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
             }
             if (drainFailure != null) {
                 if (primary != null) {
-                    primary.addSuppressed(drainFailure);
+                    Throwable merged = mergeDrainFailures(primary, drainFailure);
+                    if (merged instanceof Error error) {
+                        throw error;
+                    }
+                    if (merged instanceof RuntimeException runtime) {
+                        throw runtime;
+                    }
+                    throw new RuntimeException(merged);
                 } else {
                     ExceptionUtils.handleThrowable(drainFailure);
                     Throwable fatal = QuicOpenSSLEndpoint.findFatalBindingFailure(
@@ -532,9 +540,13 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      * @param forceFreeConn If non-{@code null}, streams belonging to this
      *                      connection are freed regardless of their write
      *                      buffer state (the connection is being torn down).
-     *                      A stream still owned by a handler is always kept
-     *                      until that handler releases it, whatever the force
-     *                      flag.
+     *                      Streams whose owning connection is {@code null},
+     *                      closing, closed or freed are also force-freed
+     *                      independently of this parameter. A stream still owned
+     *                      by a handler is always kept until that handler
+     *                      releases it, whatever the force flag; a stream whose
+     *                      processing claim cannot be acquired is always parked
+     *                      regardless of either force flag.
      * @param forceAll      {@code true} to free every queued stream except
      *                      those still owned by a handler (endpoint stop)
      */
@@ -710,7 +722,10 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      * the failure is handed to the next poll-loop iteration instead of
      * recursing on the current thread when the mailbox is open and the
      * submission succeeds; when the mailbox is closed the handler is dropped
-     * and logged, and stop cleanup owns the connection.
+     * and logged, and stop cleanup owns the connection. A task accepted while
+     * the poll loop is being stopped (before the mailbox is closed) implements
+     * {@link org.apache.tomcat.util.net.quic.QuicNativeMailbox.DiscardListener}
+     * so its later discard by {@code mailbox.close()} logs the same warning.
      *
      * @param stream the stalled stream whose SSL was just freed
      */
@@ -726,13 +741,43 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
         }
         // Too deep: defer the handler to the next poll-loop iteration so the
         // remaining failures are processed iteratively rather than recursively.
-        if (!submitPollTask(() -> stalledDrainHandler.accept(stream))) {
+        if (!submitPollTask(new DeferredStalledDrainHandler(stream))) {
             // The mailbox is closed (stop/unbind path). submitPollTask()
             // cannot defer, and invoking the handler here would reintroduce
             // the unbounded cascade on the stop thread. The endpoint's stop
             // cleanup owns the connection and will free its SSL.
-            log.warn(sm.getString("quicEndpoint.streamDrainCascadeClosed",
-                    Long.toHexString(stream.getStreamId())));
+            logStalledDrainCascadeClosed(stream);
+        }
+    }
+
+
+    private void logStalledDrainCascadeClosed(QuicStreamWrapper stream) {
+        log.warn(sm.getString("quicEndpoint.streamDrainCascadeClosed",
+                Long.toHexString(stream.getStreamId())));
+    }
+
+
+    /*
+     * Deferred stalled-drain handler that reports a stop-window discard through
+     * the same warning as a rejected closed-mailbox submission.
+     */
+    private final class DeferredStalledDrainHandler implements Runnable,
+            org.apache.tomcat.util.net.quic.QuicNativeMailbox.DiscardListener {
+
+        private final QuicStreamWrapper stream;
+
+        private DeferredStalledDrainHandler(QuicStreamWrapper stream) {
+            this.stream = stream;
+        }
+
+        @Override
+        public void run() {
+            stalledDrainHandler.accept(stream);
+        }
+
+        @Override
+        public void onDiscard() {
+            logStalledDrainCascadeClosed(stream);
         }
     }
 
@@ -749,18 +794,35 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      */
     void drainCleanerStreamFrees() {
         confinementCheck.accept("drainCleanerStreamFrees");
+        Throwable failure = null;
         QuicStreamWrapper.DeferredStreamFree request;
         while ((request = cleanerStreamFrees.poll()) != null) {
             try {
                 request.run();
             } catch (Throwable t) {
                 Throwable fatal = reportFatalFailure(t);
-                ExceptionUtils.handleThrowable(t);
-                log.warn(sm.getString("quicEndpoint.streamFreeCleanerError"), t);
-                if (fatal != null) {
-                    throw (Error) fatal;
+                if (t instanceof VirtualMachineError &&
+                        !(t instanceof StackOverflowError)) {
+                    fatal = mergeDrainFailures(fatal, t);
+                } else if (fatal == null) {
+                    ExceptionUtils.handleThrowable(t);
                 }
+                if (fatal != null) {
+                    failure = mergeDrainFailures(failure, fatal);
+                }
+                log.warn(sm.getString("quicEndpoint.streamFreeCleanerError"), t);
             }
+        }
+        // Drain every queued stream free before propagating, so a fatal free
+        // cannot leave later stream SSLs queued while connection SSLs are freed.
+        if (failure != null) {
+            if (failure instanceof Error error) {
+                throw error;
+            }
+            if (failure instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            throw new RuntimeException(failure);
         }
     }
 

@@ -206,8 +206,9 @@ public class QpackDecoder {
     /**
      * Decodes a prefixed integer (iRP) per RFC 9204 Section 4.1.1 (the
      * RFC 7541 Section 5.1 format), narrowed to {@code int}. The low n bits
-     * of the given first byte hold the prefix; the remaining bits are flags or
-     * data belonging to the preceding field. If the prefix is all ones,
+     * of the given first byte hold the prefix; the remaining high bits encode
+     * the enclosing instruction/representation type or flags (for example the
+     * T/N/H bits of a field-line representation). If the prefix is all ones,
      * the excess is encoded as 7-bit groups, least significant group first
      * (RFC 7541 Section 5.1 Figure 3), with the high bit as continuation
      * flag.
@@ -636,11 +637,13 @@ public class QpackDecoder {
      * mutually exclusive. The transport thread that reads the client's
      * QPACK encoder stream acquires the same monitor (see
      * {@link #processInstruction(ByteBuffer)}), so a field section decode
-     * (bounded by the configured max field section size) head-of-line
-     * blocks instruction processing for its duration. This is a known,
-     * bounded trade-off of processing encoder stream data inline on the
-     * transport thread; enlarge the field section size limit only with
-     * that in mind.
+     * head-of-line blocks instruction processing for its duration. A decode is
+     * bounded by the applicable per-section count/size limits (the configured
+     * limits for this two-argument overload, the explicit per-call limits for
+     * the four-argument overload including trailer limits) and, where
+     * applicable, the buffered frame-length cap ({@code MAX_FRAME_LENGTH}).
+     * This is a known, bounded trade-off of processing encoder stream data
+     * inline on the transport thread.
      *
      * <p>
      * Error handling contract (RFC 9204 Section 6):
@@ -690,7 +693,10 @@ public class QpackDecoder {
      * consumed). If a field line is incomplete, the position is restored to
      * the start of that field line; field lines decoded before it remain
      * consumed. Callers detect a truncated section by checking
-     * {@code buffer.hasRemaining()} after the call.
+     * {@code buffer.hasRemaining()} after the call; a zero-length buffer
+     * (position == limit, no prefix bytes at all) is not reported as
+     * truncated by that check and must be rejected by the caller before
+     * invoking the decoder.
      * <p>
      * {@link QpackBlockedException} handling: when blocked at the field-section
      * prefix (the only reachable case), the buffer position is restored to the
@@ -728,7 +734,9 @@ public class QpackDecoder {
      * prefix leaves the whole block unconsumed, an incomplete field line
      * leaves that line unconsumed, a {@link QpackBlockedException} leaves the
      * buffer at the block start, and callers detect truncation with
-     * {@code buffer.hasRemaining()}.
+     * {@code buffer.hasRemaining()}. As for the two-argument overload, a
+     * zero-length buffer is not reported as truncated by that check and must
+     * be rejected by the caller before invoking the decoder.
      *
      * @param buffer          The buffer containing the header block
      * @param emitter         The callback invoked for each decoded header
@@ -815,12 +823,9 @@ public class QpackDecoder {
 
         // Per RFC 9204 Section 2.2.1, a field section whose Required Insert
         // Count exceeds the decoder's Insert Count is blocked, not an error.
-        // This check must precede the Base validation below: when the encoder
-        // stream lags by more than MaxEntries inserts, the reconstruction is
-        // ambiguous and reports the smallest candidate count (see
-        // reconstructReqInsertCount()), which may be smaller than the real
-        // count - validating the Base against it would turn a conforming,
-        // merely-blocked section into a connection error.
+        // This check must precede the Base validation below so a legitimately
+        // blocked section is not rejected merely because its Base is not yet
+        // usable.
         if (requiredInsertCount > totalInserts) {
             buffer.position(blockStart);
             throw new QpackBlockedException(requiredInsertCount);
@@ -1152,20 +1157,12 @@ public class QpackDecoder {
      *
      * @param encoded The encoded insert count (iRP m=8 value)
      * @return The Required Insert Count, or -1 if the value could not have
-     *         been produced by a conformant encoder. An encoding that is
-     *         ambiguous because the encoder stream lags by more than
-     *         MaxEntries inserts returns the smallest candidate count (which
-     *         is above TotalNumberOfInserts), so the caller blocks the stream
-     *         instead of failing the connection: this is a deliberate,
-     *         documented deviation from RFC 9204 Section 4.5.1.1, which
-     *         requires a {@code QPACK_DECOMPRESSION_FAILED} connection error
-     *         for such an encoding. Blocked streams exist precisely to
-     *         tolerate encoder-stream lag, and the deviation is bounded by
-     *         the blocked-stream wait. Pinned by
-     *         testLaggedEncoderStreamBlocksAmbiguousInsertCount.
-     *         Long because RFC 9204 Section 3.2.4's abstract absolute index
-     *         space is unbounded (the current connector instruction budget
-     *         bounds practical lifetime inserts to MAX_QPACK_INSTRUCTIONS).
+     *         been produced by a conformant encoder. In particular, the
+     *         ambiguous case in RFC 9204 Section 4.5.1.1 is rejected rather
+     *         than being treated as a blocked stream. Long because RFC 9204
+     *         Section 3.2.4's abstract absolute index space is unbounded (the
+     *         current connector instruction budget bounds practical lifetime
+     *         inserts to MAX_QPACK_INSTRUCTIONS).
      */
     private long reconstructReqInsertCount(long encoded) {
         if (encoded == 0) {
@@ -1196,20 +1193,11 @@ public class QpackDecoder {
         // wrapped one fewer time
         if (ric > maxValue) {
             if (ric <= fullRange) {
-                // The encoding is ambiguous: a lagging encoder stream can
-                // produce it. RFC 9204 Section 4.5.1.1 requires failing the
-                // connection with QPACK_DECOMPRESSION_FAILED, but Tomcat
-                // deliberately blocks the stream instead (blocked streams exist
-                // precisely to tolerate encoder-stream lag). MaxWrapped is zero
-                // in this branch, so `ric` (= encoded - 1) is the smallest
-                // candidate Required Insert Count and, being above MaxValue,
-                // it exceeds TotalNumberOfInserts: the caller blocks the
-                // stream and re-runs the reconstruction once further inserts
-                // have arrived. This deliberate deviation is pinned by
-                // testLaggedEncoderStreamBlocksAmbiguousInsertCount; the
-                // earlier "Section 2.2.1 allows such lag" rationale misstated
-                // the RFC.
-                return ric;
+                // RFC 9204 Section 4.5.1.1 requires a connection error for
+                // this ambiguous encoding. Returning a candidate here could
+                // block the stream and later accept the same invalid field
+                // section after more inserts arrive.
+                return -1;
             }
             ric -= fullRange;
         }

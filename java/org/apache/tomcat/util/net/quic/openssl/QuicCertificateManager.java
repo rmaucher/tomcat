@@ -628,10 +628,13 @@ public class QuicCertificateManager {
      * TLS 1.3 can use the (no DHE) key exchange mode for that, which OpenSSL
      * only lets the server select when {@code SSL_OP_ALLOW_NO_DHE_KEX} is set.
      * Without the option a resolved identity still produces a pre-shared key
-     * handshake, but in the forward-secret DHE mode. When the serving host also
-     * has a certificate, that certificate is an additional authenticator; a
-     * mixed endpoint whose serving host has no certificate gets a DHE PSK
-     * handshake without a certificate.
+     * handshake, but in the forward-secret DHE mode. When a host has a
+     * certificate, a client whose PSK identity is not resolved falls back to a
+     * full certificate-authenticated handshake, whereas a completed PSK
+     * handshake never presents the server certificate; therefore the no-DHE
+     * option is not enabled on endpoints that have any certificate-authenticated
+     * host, and a mixed endpoint whose serving host is PSK-only uses the
+     * forward-secret PSK-DHE exchange.
      * <p>
      * OpenSSL QUIC connections cannot use the no-DHE mode: when OpenSSL creates
      * the QUIC connection TLS object it masks the inherited options with
@@ -782,9 +785,9 @@ public class QuicCertificateManager {
      *
      * @throws IllegalArgumentException If the cipher policy cannot be parsed;
      *         the caller still owns {@code newConfig}
-     * @throws IllegalStateException If the manager has already been released;
-     *         {@code newConfig} is discarded and freed here, so the caller
-     *         must not release it again
+     * @throws IllegalStateException If the manager has not been initialized or
+     *         has already been released; {@code newConfig} is discarded and
+     *         freed here, so the caller must not release it again
      */
     public synchronized void swapConfig(QuicCertConfig newConfig, String reason,
             AtomicBoolean ownershipTransferred) {
@@ -1415,9 +1418,11 @@ public class QuicCertificateManager {
         // list (handled above), so this branch should be unreachable; it is
         // kept as fail-closed defense in depth. Presenting the default host's
         // certificate would silently serve a name-mismatched identity, so
-        // apply nothing: this callback returns OK, and the TLS layer rejects
-        // the handshake later when it cannot select a certificate, rather than
-        // failing the SNI callback immediately.
+        // apply nothing: for builder-produced snapshots the immediately
+        // following applyClientAuth() finds no client-auth entry for the same
+        // non-default host and rejects the handshake with a fatal alert; even
+        // if a hand-constructed inconsistent snapshot let the callback return
+        // OK, TLS would later fail because no certificate can be selected.
         long now = System.currentTimeMillis();
         if (now - lastSniMissingLogMs >= SNI_MISSING_LOG_INTERVAL_MS) {
             lastSniMissingLogMs = now;
@@ -1651,9 +1656,14 @@ public class QuicCertificateManager {
         } finally {
             if (!success) {
                 // Drop the previous list as well; the partially built copy is
-                // freed below because it was never handed to OpenSSL.
-                QuicBindings.SSL_set_client_CA_list(ssl, MemorySegment.NULL);
-                QuicClientAuthConfig.freeClientCaNames(copy);
+                // freed below because it was never handed to OpenSSL. Keep the
+                // free in its own finally so a failure clearing the old list
+                // cannot leak the staged copy.
+                try {
+                    QuicBindings.SSL_set_client_CA_list(ssl, MemorySegment.NULL);
+                } finally {
+                    QuicClientAuthConfig.freeClientCaNames(copy);
+                }
             }
         }
     }
@@ -1704,15 +1714,29 @@ public class QuicCertificateManager {
 
 
     /**
+     * Clears any per-connection state recorded for a native {@code SSL*}
+     * address before that address is assigned to a newly accepted connection
+     * SSL. This defends against stale host bindings, client-auth policies and
+     * Java-trust verdicts if a transport misses {@code forgetConnection()}
+     * when the previous connection at that address is freed.
+     *
+     * @param sslAddress The native {@code SSL*} address of the new connection
+     */
+    public void beginConnection(long sslAddress) {
+        forgetConnection(sslAddress);
+    }
+
+
+    /**
      * Returns a callback that performs the same removal as
      * {@link #forgetConnection(long)} but captures only the per-connection
      * maps, not this manager. Transports that hand the callback to a Cleaner
      * state need this form: capturing the manager (or an adapter that holds
      * endpoint method references) would keep the endpoint and its connection
-     * wrappers strongly reachable from the Cleaner. Both the captured
-     * client-auth policy and the memoized Java-trust verdict are removed, so
-     * the verdict cache cannot retain entries for freed connections and a
-     * reused native {@code SSL*} address cannot inherit a stale verdict.
+     * wrappers strongly reachable from the Cleaner. The captured client-auth
+     * policy, SNI host binding and memoized Java-trust verdict are all removed,
+     * so the caches cannot retain entries for freed connections and a reused
+     * native {@code SSL*} address cannot inherit stale state.
      *
      * @return The map-only forget callback
      */

@@ -232,10 +232,11 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
     private final LongConsumer connectionFreedHandler;
 
     /**
-     * Number of executor worker threads currently executing the HTTP
-     * handler for a stream on this connection. While greater than zero, the
-     * native connection must NOT be freed, because a worker may still be
-     * about to make a native call on the poll thread. The free is deferred
+     * Number of outstanding dispatch references on this connection: a running
+     * executor handler thread, an executor-queued dispatch task that may not
+     * have started yet, or a parked claim-retry scheduling reference. While
+     * greater than zero, the native connection must NOT be freed, because any
+     * of those references may still touch native state; the free is deferred
      * until this count reaches zero (see {@link #pendingFree}).
      */
     private final AtomicInteger activeHandlers = new AtomicInteger(0);
@@ -428,8 +429,8 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
     /**
      * Returns the cached peer certificate chain (defensive clone).
      *
-     * @return the cached chain (possibly empty), or {@code null} when the
-     *         chain was resolved as unavailable
+     * @return the cached chain (possibly empty), or {@code null} when it has
+     *         not been resolved or was unavailable
      */
     X509Certificate[] getCachedPeerCerts() {
         X509Certificate[] certs = cachedPeerCerts;
@@ -438,33 +439,39 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
 
 
     /**
-     * Caches the resolved peer certificate chain (defensive copy).
+     * Atomically publishes an authoritative resolved peer certificate chain.
+     * Only the first successful resolution wins; a concurrent resolver that
+     * later obtains a different or unavailable result does not overwrite it.
+     * Non-authoritative {@code null} results (parse/fetch failure) are not
+     * published and leave the cache unresolved for a later retry.
      *
-     * @param peerCerts the chain, or {@code null} when unavailable
+     * @param peerCerts the resolved chain, or {@code null} when unavailable
+     *
+     * @return {@code true} if this call published the cache
      */
-    void setCachedPeerCerts(X509Certificate[] peerCerts) {
-        this.cachedPeerCerts = peerCerts == null ? null : peerCerts.clone();
+    synchronized boolean cachePeerCertsIfUnresolved(
+            X509Certificate[] peerCerts) {
+        if (peerCertsResolved) {
+            return false;
+        }
+        if (peerCerts == null) {
+            // Unavailable/parse-failure results are not authoritative; leave
+            // the cache unresolved so a later request can retry.
+            return false;
+        }
+        cachedPeerCerts = peerCerts.clone();
+        peerCertsResolved = true;
+        return true;
     }
 
 
     /**
-     * Whether the peer certificate chain has been resolved (including a
-     * cached null result).
+     * Whether the peer certificate chain has been resolved.
      *
-     * @return {@code true} once a read has completed
+     * @return {@code true} once a read has published an authoritative chain
      */
     boolean isPeerCertsResolved() {
         return peerCertsResolved;
-    }
-
-
-    /**
-     * Marks the peer certificate chain resolved.
-     *
-     * @param resolved whether the cache is authoritative
-     */
-    void setPeerCertsResolved(boolean resolved) {
-        this.peerCertsResolved = resolved;
     }
 
 
@@ -623,7 +630,9 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
      * lazily when the accept-time read did not populate the cache.
      *
      * @return the SNI host name, in lower case, or an empty string if the
-     *         client sent no SNI; a native binding failure propagates (only
+     *         client sent no SNI or sent a malformed name (out-of-range length,
+     *         control characters, or non-ASCII characters, treated like a
+     *         missing SNI); a native binding failure propagates (only
      *         {@link #getSniHostName()} converts failures to an empty string)
      */
     public String readSniHostName() {
@@ -1499,11 +1508,13 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
         }
         data.get(bytes, 0, length);
         try {
-            if (isClosed() || isFreed() || s.isFreed() || s.isDeregistered()) {
+            if (isClosed() || isFreed() || isClosing() ||
+                    s.isFreed() || s.isDeregistered()) {
                 // Terminal state: consume the buffer so the caller drops its
-                // pending state instead of retrying a dead stream/connection
-                // (mirrors the quiche/OpenSSL wrappers; callers must not rely
-                // solely on the endpoint's caller-side guard).
+                // pending state instead of retrying a dead/closing
+                // stream/connection (mirrors the quiche/OpenSSL wrappers;
+                // callers must not rely solely on the endpoint's caller-side
+                // guard).
                 data.position(data.limit());
                 return length;
             }
@@ -1524,6 +1535,9 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
                 // its pending state instead of re-attempting the write on
                 // every poll iteration for the remaining lifetime of the
                 // connection.
+                s.setWriteBuffer(null);
+                s.setDeregistered();
+                s.setFreed();
                 notifyServerUniStreamClosed(s);
                 data.position(startPos + length);
                 return length;
@@ -1547,7 +1561,7 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
                 Ngtcp2Endpoint ep = endpoint;
                 Throwable fatal = ep == null ? null :
                         ep.recordFatalBindingFailure("stream write",
-                                new AssertionError(
+                                new Ngtcp2Endpoint.BindingFailureError(
                                         "ngtcp2_conn_stream_send binding failure"));
                 // Restore the contract-visible position: the bytes were copied
                 // out but none were accepted, and the interface promises the
@@ -1569,6 +1583,9 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
                 // terminal capacity path above, including closure notification
                 // so a critical server-uni stream fails the connection instead
                 // of silently losing its protocol instructions.
+                s.setWriteBuffer(null);
+                s.setDeregistered();
+                s.setFreed();
                 notifyServerUniStreamClosed(s);
                 data.position(startPos + length);
                 return length;
@@ -1785,6 +1802,17 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
     public void closeAllStreams() {
         int discardedWaiters = 0;
         for (Ngtcp2StreamWrapper stream : streams.values()) {
+            while (stream.pollClaimWaiter() != null) {
+                discardedWaiters++;
+            }
+            stream.setDeregistered();
+            stream.setFreed();
+        }
+        // A wrapper registered through the public registerServerUniStream()
+        // may exist only in this map (or an exception may have interrupted
+        // the two-map registration). Drain and mark those too; duplicate
+        // handling for wrappers present in both maps is idempotent.
+        for (Ngtcp2StreamWrapper stream : serverUniStreams.values()) {
             while (stream.pollClaimWaiter() != null) {
                 discardedWaiters++;
             }

@@ -98,14 +98,19 @@ abstract class QuicPlatformSupport {
 
     private static QuicPlatformSupport select() {
         String override = System.getProperty(PLATFORM_PROPERTY);
-        if (override != null && !override.trim().isEmpty() &&
-                !"auto".equalsIgnoreCase(override.trim())) {
-            return selectExplicit(override.trim());
+        if (override != null) {
+            String trimmed = override.trim();
+            if (!trimmed.isEmpty() && !"auto".equalsIgnoreCase(trimmed)) {
+                return selectExplicit(trimmed);
+            }
         }
 
         String className = System.getProperty(PLATFORM_CLASS_PROPERTY);
-        if (className != null && !className.trim().isEmpty()) {
-            return selectClass(className.trim());
+        if (className != null) {
+            String trimmed = className.trim();
+            if (!trimmed.isEmpty()) {
+                return selectClass(trimmed);
+            }
         }
 
         return selectAuto();
@@ -128,7 +133,8 @@ abstract class QuicPlatformSupport {
             // whose native calls could corrupt memory even if the symbol probe
             // happened to succeed.
             if (!isLinux()) {
-                String osName = System.getProperty("os.name", "");
+                String osName = System.getProperty("os.name", "")
+                        .toLowerCase(Locale.ENGLISH);
                 return new QuicPlatformUnavailable(osName,
                         System.getProperty("os.arch", ""),
                         sm.getString("quicPlatform.overrideUnsupportedOs",
@@ -140,7 +146,8 @@ abstract class QuicPlatformSupport {
         // recognized so tests and diagnostics can force the unavailable path.
         if ("macos".equalsIgnoreCase(value) || "bsd".equalsIgnoreCase(value) ||
                 "windows".equalsIgnoreCase(value)) {
-            String osName = System.getProperty("os.name", "");
+            String osName = System.getProperty("os.name", "")
+                    .toLowerCase(Locale.ENGLISH);
             return new QuicPlatformUnavailable(osName,
                     System.getProperty("os.arch", ""),
                     sm.getString("quicPlatform.overrideNotImplemented",
@@ -190,7 +197,8 @@ abstract class QuicPlatformSupport {
             if (!QuicPlatformSupport.class.isAssignableFrom(clazz)) {
                 return new QuicPlatformUnavailable("", "", sm.getString(
                         "quicPlatform.overrideClassInvalid", className,
-                        "class is not a QuicPlatformSupport subclass"));
+                        sm.getString("quicPlatform.overrideClassNotSubclass",
+                                className)));
             }
             QuicPlatformSupport candidate = (QuicPlatformSupport)
                     clazz.getDeclaredConstructor().newInstance();
@@ -473,8 +481,9 @@ abstract class QuicPlatformSupport {
 
         UdpSocketOptions {
             if (receiveBufferSize < 0 || sendBufferSize < 0) {
-                // Negative sizes would be silently ignored downstream by
-                // setsockopt(); reject them at construction instead.
+                // Negative sizes would be skipped by the platform
+                // implementation (which only applies positive sizes), hiding a
+                // configuration error; reject them at construction instead.
                 throw new IllegalArgumentException(
                         "socket buffer sizes must be >= 0");
             }
