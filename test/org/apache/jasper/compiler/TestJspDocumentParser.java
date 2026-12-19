@@ -109,6 +109,48 @@ public class TestJspDocumentParser extends TomcatBaseTest {
     }
 
     @Test
+    public void testDeferredSyntaxAllowedAsLiteral() throws Exception {
+        getTomcatInstanceTestWebapp(false, true);
+
+        ByteChunk bc = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/test/jsp/document/deferred-literal.jspx", bc, null);
+
+        Assert.assertEquals(bc.toString(), HttpServletResponse.SC_OK, rc);
+        String result = bc.toString();
+        Assert.assertTrue(result, result.contains("a=[#{literal}]"));
+        Assert.assertTrue(result, result.contains("b=[x#{literal}]"));
+    }
+
+    @Test
+    public void testDeferredSyntaxAllowedAsLiteralTagFile() throws Exception {
+        getTomcatInstanceTestWebapp(false, true);
+
+        ByteChunk bc = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/test/jsp/document/deferred-literal-tagx.jsp", bc, null);
+
+        Assert.assertEquals(bc.toString(), HttpServletResponse.SC_OK, rc);
+        Assert.assertTrue(bc.toString(), bc.toString().contains("t=[#{literal}]"));
+    }
+
+    @Test
+    public void testElBracesAndQuotesInTemplateText() throws Exception {
+        getTomcatInstanceTestWebapp(false, true);
+
+        ByteChunk bc = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/test/jsp/document/el-braces.jspx", bc, null);
+
+        Assert.assertEquals(bc.toString(), HttpServletResponse.SC_OK, rc);
+        String result = bc.toString();
+        Assert.assertTrue(result, result.contains("q=[a}b]"));
+        Assert.assertTrue(result, result.contains("d=[it's }]"));
+        Assert.assertTrue(result, result.contains("e=[a'}b]"));
+        Assert.assertTrue(result, result.contains("s=[true]"));
+        Assert.assertTrue(result, result.contains("k=[1]"));
+        Assert.assertTrue(result, result.contains("t=[ab]"));
+        Assert.assertTrue(result, result.contains("title=\"a}b\""));
+    }
+
+    @Test
     public void testSchemaValidation() throws Exception {
         getTomcatInstanceTestWebapp(false, true);
 
@@ -216,7 +258,12 @@ public class TestJspDocumentParser extends TomcatBaseTest {
 
     @Test
     public void testDocument_4_1() throws Exception {
-        doTestDocument(false, "4.1");
+        doTestDocument(true, "4.1");
+    }
+
+    @Test
+    public void testDocument_4_2() throws Exception {
+        doTestDocument(false, "4.2");
     }
 
     @Test

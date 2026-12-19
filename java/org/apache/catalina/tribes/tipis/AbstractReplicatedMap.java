@@ -1473,18 +1473,39 @@ public abstract class AbstractReplicatedMap<K, V>
         entry.setCopy(false);
         entry.setPrimary(channel.getLocalMember(false));
 
-        // Make sure that any old values get removed, even if ours was only a proxy
-        V old = remove(key, notify);
-        try {
-            if (notify) {
+        boolean sent = false;
+        if (notify) {
+            try {
                 Member[] backup = publishEntryInfo(key, value);
                 entry.setBackupNodes(backup);
+                sent = (backup != null && backup.length > 0) || isSendable(key, value);
+            } catch (ChannelException x) {
+                log.error(sm.getString("abstractReplicatedMap.unable.put"), x);
+                sent = true;
             }
-        } catch (ChannelException x) {
-            log.error(sm.getString("abstractReplicatedMap.unable.put"), x);
         }
+        // A removal could be applied after the new entry, so it is only sent if the new entry was not
+        V old = remove(key, notify && !sent);
         innerMap.put(key, entry);
         return old;
+    }
+
+
+    /*
+     * No backup is also the result of a send that failed, which may still have delivered the entry.
+     */
+    private boolean isSendable(Object key, Object value) {
+        if (!(key instanceof Serializable && value instanceof Serializable) || getMapMembers().length == 0) {
+            return false;
+        }
+        try {
+            new MapMessage(mapContextName, MapMessage.MSG_COPY, false, (Serializable) key, (Serializable) value, null,
+                    null, null);
+            return true;
+        } catch (RuntimeException x) {
+            // Already logged when the entry was published
+            return false;
+        }
     }
 
 

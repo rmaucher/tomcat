@@ -170,8 +170,8 @@
         <p>The amount of seconds, browser is allowed to cache the result of the
         pre-flight request. This will be included as part of
         <code>Access-Control-Max-Age</code> header in the pre-flight response.
-        A negative value will prevent CORS Filter from adding this response
-        header to pre-flight response. <strong>Defaults:</strong>
+        A negative or empty value will prevent CORS Filter from adding this
+        response header to pre-flight response. <strong>Defaults:</strong>
         <code>1800</code></p>
       </attribute>
       <attribute name="cors.support.credentials" required="false">
@@ -329,7 +329,9 @@
       <attribute name="noNonceURLPatterns" required="false">
         <p>A list of URL patterns that will <i>not</i> have CSRF nonces added
         to them. You may not want to add nonces to certain URLs to avoid
-        creating unique URLs which may defeat resource caching, etc.</p>
+        creating unique URLs which may defeat resource caching, etc. The
+        patterns are matched against the URL path without the query string or
+        fragment.</p>
 
         <p>There are several types of patterns supported:</p>
 
@@ -354,7 +356,7 @@
           but that pattern can of course have as many alternatives as desired
           by using the regular expression <code>|</code> (<code>OR</code>)
           operator. The regular expression will be matched against the entire
-          URL (i.e. <i>match</i> not <i>find</i> semantics), and the regex
+          URL path (i.e. <i>match</i> not <i>find</i> semantics), and the regex
           dialect is Java (<code>java.util.regex.Pattern</code>).
           </li>
         </ul>

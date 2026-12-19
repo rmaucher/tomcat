@@ -1061,6 +1061,89 @@ public class TestRewriteValve extends TomcatBaseTest {
 
 
     @Test
+    public void testCondEmptyStringEqualMatches() throws Exception {
+        doTestRewrite("RewriteCond %{QUERY_STRING} =\"\"\nRewriteRule ^/c/b$ /c/x", "/c/b", "/c/x");
+    }
+
+
+    @Test
+    public void testCondEmptyStringEqualDoesNotMatch() throws Exception {
+        doTestRewrite("RewriteCond %{QUERY_STRING} =\"\"\nRewriteRule ^/c/b$ /c/x", "/c/b?y=1", "/c/b", "y=1");
+    }
+
+
+    @Test
+    public void testCondEmptyStringNotEqualMatches() throws Exception {
+        doTestRewrite("RewriteCond %{QUERY_STRING} !=\"\"\nRewriteRule ^/c/b$ /c/x", "/c/b?y=1", "/c/x", "y=1");
+    }
+
+
+    @Test
+    public void testCondEmptyStringNotEqualDoesNotMatch() throws Exception {
+        doTestRewrite("RewriteCond %{QUERY_STRING} !=\"\"\nRewriteRule ^/c/b$ /c/x", "/c/b", "/c/b");
+    }
+
+
+    @Test
+    public void testCondLexicalNocaseEqualMatches() throws Exception {
+        doTestRewriteLexicalHeader("RewriteCond %{HTTP:X-Test} =VALUE [NC]", "value", "/c/x");
+    }
+
+
+    @Test
+    public void testCondLexicalEqualCaseSensitive() throws Exception {
+        doTestRewriteLexicalHeader("RewriteCond %{HTTP:X-Test} =VALUE", "value", "/c/b");
+    }
+
+
+    @Test
+    public void testCondLexicalNocaseLess() throws Exception {
+        doTestRewriteLexicalHeader("RewriteCond %{HTTP:X-Test} <b [NC]", "C", "/c/b");
+    }
+
+
+    @Test
+    public void testCondLexicalLessCaseSensitive() throws Exception {
+        // Upper case letters sort before lower case letters
+        doTestRewriteLexicalHeader("RewriteCond %{HTTP:X-Test} <b", "C", "/c/x");
+    }
+
+
+    @Test
+    public void testCondLexicalNocaseGreater() throws Exception {
+        doTestRewriteLexicalHeader("RewriteCond %{HTTP:X-Test} >B [NC]", "a", "/c/b");
+    }
+
+
+    @Test
+    public void testCondLexicalGreaterCaseSensitive() throws Exception {
+        // Lower case letters sort after upper case letters
+        doTestRewriteLexicalHeader("RewriteCond %{HTTP:X-Test} >B", "a", "/c/x");
+    }
+
+
+    private void doTestRewriteLexicalHeader(String cond, String header, String expectedURI) throws Exception {
+        Map<String, List<String>> reqHead = new HashMap<>();
+        reqHead.put("X-Test", Arrays.asList(header));
+        doTestRewriteEx(cond + "\nRewriteRule ^/c/b$ /c/x", "/c/b", expectedURI, null, null, false, null, reqHead);
+    }
+
+
+    @Test
+    public void testRedirectNoescapeKeepsOriginalQueryEncoded() throws Exception {
+        doTestRedirect("RewriteRule ^/from/(.*)$ /to/$1 [R,NE]", "/redirect/from/b?q=a%26b%3Dc",
+                "/redirect/to/b?q=a%26b%3Dc", 302);
+    }
+
+
+    @Test
+    public void testRedirectNoescapeQsaKeepsOriginalQueryEncoded() throws Exception {
+        doTestRedirect("RewriteRule ^/from/(.*)$ /to/$1?x=1 [R,NE,QSA]", "/redirect/from/b?q=a%26b%3Dc",
+                "/redirect/to/b?x=1&q=a%26b%3Dc", 302);
+    }
+
+
+    @Test
     public void testCondMatcherReflectsCurrentRequest() throws Exception {
         // The matcher returned for a condition must reflect the result of the most
         // recent evaluation, including that it is cleared when the pattern does not

@@ -222,23 +222,6 @@
       </fix>
       <!-- Entries for backport and removal before 12.0.0-M1 below this line -->
       <fix>
-        When a multi-range request contains at least one satisfiable range, skip
-        the unsatisfiable ranges and return a 206 response rather than a 416
-        response, as described in RFC 9110 section 14.2. (abernal)
-      </fix>
-      <fix>
-        A depth 0 WebDAV lock on a collection now protects its internal members.
-        Adding (including with a <code>LOCK</code> request), removing or
-        renaming members requires the lock token, in addition to the token of
-        the member if it is locked separately, as required by RFC 4918 section
-        7.4. (abernal)
-      </fix>
-      <fix>
-        When the static resource cache is full and none of the cached entries
-        has expired, do not scan the whole cache for entries to evict on every
-        cache miss until the first entry expires. (abernal)
-      </fix>
-      <fix>
         When processing an SSI <code>exec</code> directive with a
         <code>cmd</code> parameter, split the command into arguments before
         substituting variables rather than after so that the value of a
@@ -448,6 +431,13 @@
         a <code>MOVE</code> of a collection with <code>Depth</code> 0. (abernal)
       </fix>
       <fix>
+        A depth 0 WebDAV lock on a collection now protects its internal members.
+        Adding (including with a <code>LOCK</code> request), removing or
+        renaming members requires the lock token, in addition to the token of
+        the member if it is locked separately, as required by RFC 4918 section
+        7.4. (abernal)
+      </fix>
+      <fix>
         <bug>70315</bug>: <code>NetMaskSet</code>, used for the CIDR
         <code>internalProxies</code> and <code>trustedProxies</code> of the
         <code>RemoteIpValve</code> and <code>RemoteIpFilter</code>, no longer
@@ -457,6 +447,16 @@
         name lookup of the <code>RemoteIpValve</code> and
         <code>RemoteIpFilter</code> no longer resolves names either. Only IP
         address literals are matched. (abernal)
+      </fix>
+      <fix>
+        When a multi-range request contains at least one satisfiable range, skip
+        the unsatisfiable ranges and return a 206 response rather than a 416
+        response, as described in RFC 9110 section 14.2. (abernal)
+      </fix>
+      <fix>
+        When the static resource cache is full and none of the cached entries
+        has expired, do not scan the whole cache for entries to evict on every
+        cache miss until the first entry expires. (abernal)
       </fix>
       <fix>
         Improve robustness of the Catalina security and monitoring timers to
@@ -526,6 +526,61 @@
         is not available. Previously, when running on a version of Java earlier
         than Java 25, the request for FIPS mode was ignored. (markt)
       </fix>
+      <fix>
+        Fix a <code>NullPointerException</code> in the <code>SingleSignOn</code>
+        valve when the request carries an unknown SSO cookie and does not map to
+        a web application. The request now returns a 404. (abernal)
+      </fix>
+      <fix>
+        Do not match the <code>noNonceURLPatterns</code> of the
+        <code>CsrfPreventionFilter</code> against the query string or fragment
+        of a URL. A link such as <code>/download?name=report.png</code> was left
+        without a nonce because of the <code>.png</code> suffix. (abernal)
+      </fix>
+      <fix>
+        The <code>requestAttributesEnabled</code> initialisation parameter of
+        the <code>RemoteIpFilter</code> was documented but ignored. It is now
+        read when the filter is initialised. (abernal)
+      </fix>
+      <fix>
+        Treat a pair of double quotes as the empty string in the operand of the
+        <code>=</code> condition of the rewrite valve, as documented, so that
+        <code>RewriteCond %{QUERY_STRING} =""</code> matches a request without
+        a query string. (abernal)
+      </fix>
+      <fix>
+        Apply the <code>NC</code> flag of <code>RewriteCond</code> to the
+        <code>=</code>, <code>&lt;</code> and <code>&gt;</code> conditions of
+        the rewrite valve. Previously the flag was only honoured for regular
+        expression conditions. (abernal)
+      </fix>
+      <fix>
+        Make the <code>ExpiresFilter</code> use the <code>Last-Modified</code>
+        header for <code>modification plus</code> rules when the header is set
+        with <code>setHeader()</code> or <code>addHeader()</code>, as the
+        default servlet does, and not only with the date header methods.
+        (abernal)
+      </fix>
+      <fix>
+        Do not decode the original query string of a request when a rewrite rule
+        with the <code>NE</code> flag redirects it. Encoded characters such as
+        <code>%26</code> in a query value were turned into <code>&amp;</code>
+        and changed the parameters. (abernal)
+      </fix>
+      <fix>
+        Use the configured <code>encoding</code> of the
+        <code>MessageDigestCredentialHandler</code> to convert the password for
+        stored credentials with a <code>{MD5}</code>, <code>{SHA}</code> or
+        <code>{SSHA}</code> prefix instead of always using ISO-8859-1. Non-ASCII
+        passwords stored as ISO-8859-1 need <code>encoding="ISO-8859-1"</code>
+        to keep working. (abernal)
+      </fix>
+      <fix>
+        Send the <code>Access-Control-Max-Age</code> header from the
+        <code>CorsFilter</code> when <code>cors.preflight.maxage</code> is
+        <code>0</code>. Only negative values now suppress the header, as
+        documented. (abernal)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Coyote">
@@ -556,11 +611,6 @@
         Remove support for HTTP 0.9. (markt)
       </update>
       <!-- Entries for backport and removal before 12.0.0-M1 below this line -->
-      <fix>
-        When using HTTP/2, a blocking read of the request body now fails if the
-        stream has been reset because of a malformed request, rather than ending
-        as if the body was complete. (abernal)
-      </fix>
       <fix>
         When processing HTTP/2 <code>WINDOW_UPDATE</code> frames for a stream
         that is waiting for stream flow control window, include small
@@ -785,6 +835,11 @@
         response has been committed so the client can see that the response is
         incomplete. (abernal)
       </fix>
+      <fix>
+        When using HTTP/2, a blocking read of the request body now fails if the
+        stream has been reset because of a malformed request, rather than ending
+        as if the body was complete. (abernal)
+      </fix>
       <update>
         <bug>70400</bug>: When <code>honorCipherOrder</code> is
         <code>true</code> and TLSv1.3 is used, select the certificate in the
@@ -959,6 +1014,12 @@
         Add support for <code>java.util.Optional</code> to the empty operator.
         (markt)
       </add>
+      <update>
+        Align Jasper with Jakarta Pages 4.1. Accept <code>4.1</code> as the
+        <code>version</code> of <code>jsp:root</code> and report 4.1 as the
+        implemented specification version, including in the
+        <code>X-Powered-By</code> header. (abernal)
+      </update>
       <!-- Entries for backport and removal before 12.0.0-M1 below this line -->
       <fix>
         Escape the values of the <code>name</code>, <code>property</code> and
@@ -995,21 +1056,32 @@
         <code>tagPlugins.xml</code> so that <code>c:import</code> with a nested
         <code>c:param</code> works when the sample is used. (abernal)
       </fix>
+      <fix>
+        Accept the canonical name of an inner class when importing a static
+        member with <code>jakarta.el.ImportHandler.importStatic()</code>.
+        (abernal)
+      </fix>
+      <fix>
+        Make static imports declared with the <code>import</code> attribute of
+        the <code>tag</code> directive available to EL in tag files, as they
+        already are for the <code>page</code> directive. (abernal)
+      </fix>
+      <fix>
+        Treat <code>#{</code> in template text of JSP documents and tag files in
+        XML syntax as literal text when deferred syntax is allowed as a
+        literal, rather than failing with a <code>NullPointerException</code>.
+        (abernal)
+      </fix>
+      <fix>
+        Handle quoted and nested braces when finding the end of an EL expression
+        in template text of JSP documents (XML syntax), as is already done for
+        standard syntax. (abernal)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Cluster">
     <changelog>
       <!-- Entries for backport and removal before 12.0.0-M1 below this line -->
-      <fix>
-        <bug>70414</bug>: Revert the change that moved the context attributes
-        set during web application startup into the replicated map of a
-        <code>ReplicatedContext</code>, as it allowed a node that started or
-        stopped to replace or remove the attributes of the other nodes. A later
-        change of such an attribute now replaces the local value. Stopping a
-        node no longer removes the attributes of the other nodes, including
-        attributes that the application removes while the node is stopping.
-        (abernal)
-      </fix>
       <fix>
         When a stopped <code>SimpleTcpCluster</code> is started again, the
         cluster valves are added to the container pipeline again. Stopping the
@@ -1032,6 +1104,29 @@
         <code>System.nanoTime()</code> values, and the total request and send
         times that <code>ReplicationValve</code> accumulates are now in
         microseconds. (dsoumis)
+      </fix>
+      <fix>
+        <bug>70414</bug>: Revert the change that moved the context attributes
+        set during web application startup into the replicated map of a
+        <code>ReplicatedContext</code>, as it allowed a node that started or
+        stopped to replace or remove the attributes of the other nodes. A
+        runtime update replaces the startup value on the node that makes the
+        update. On other nodes, the replicated value takes precedence, and a
+        subsequent replicated removal reveals any startup value still stored
+        locally. Stopping a node no longer removes the attributes of the other
+        nodes, including attributes that the application removes while the node
+        is stopping. (abernal)
+      </fix>
+      <fix>
+        <code>DeltaManager</code> stops waiting for the session state when the
+        member it was requested from leaves the cluster. Pull request
+        <pr>1318</pr> provided by Rajendra Alahari. (abernal)
+      </fix>
+      <fix>
+        Throw a <code>NullPointerException</code> rather than an
+        <code>IllegalArgumentException</code> when a context attribute is set
+        with a <code>null</code> name on a <code>ReplicatedContext</code>, as
+        required by the Servlet API and as the standard context does. (markt)
       </fix>
     </changelog>
   </subsection>
@@ -1157,6 +1252,31 @@
         the session at that point rather than when the session close timeout
         expires. (markt)
       </fix>
+      <fix>
+        When the WebSocket client is waiting for the server to respond to a
+        close frame and the server closes the connection, or reading from the
+        connection fails, complete the close of the session at that point
+        rather than when the session close timeout expires. (markt)
+      </fix>
+      <fix>
+        Close the session when the WebSocket client receives a close frame
+        that is not valid, as it does for any other frame that is not valid,
+        rather than leaving the session as it was. (markt)
+      </fix>
+      <fix>
+        When a write to the <code>Writer</code> returned by
+        <code>getSendWriter()</code> fails before any of the WebSocket message
+        has been sent, do not send the text written before the failure as if
+        it was the complete message when the writer is closed. (markt)
+      </fix>
+      <fix>
+        Leave the <code>ByteBuffer</code> passed to a blocking WebSocket send of
+        a binary message, a partial binary message, a ping or a pong with its
+        limit unchanged and its position equal to its limit once the message
+        has been sent, as required by the Jakarta WebSocket API. Previously the
+        buffer was reset so that its position was zero and its limit was its
+        capacity. (markt)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Web applications">
@@ -1196,6 +1316,17 @@
         example's <code>CompressionResponseStream</code> so that it returns
         <code>true</code> for blocking IO rather than always returning
         <code>false</code>. Pull request <pr>1311</pr> provided by hammad-16.
+      </fix>
+      <fix>
+        Manager: Encode the context path and version in the query strings of
+        the links and forms of the HTML interface so that applications with a
+        <code>+</code> or <code>&amp;</code> in the name or version can be
+        managed again. (abernal)
+      </fix>
+      <fix>
+        Manager: Fix the deployment of a tagged web application after the
+        application has been undeployed. The absence of the WAR file in the
+        appBase was reported as a failure to delete it. (abernal)
       </fix>
     </changelog>
   </subsection>
@@ -1265,6 +1396,12 @@
         another namespace without <code>KUBERNETES_NAMESPACE</code> could not
         list its pods and its nodes never found each other. Pull request
         <pr>1305</pr> provided by Rajendra Alahari. (abernal)
+      </fix>
+      <fix>
+        Do not send a remove to the other nodes when an entry of a replicated
+        map is replaced by an entry that is replicated. The remove was not
+        ordered with the new entry, so a node that applied it last lost the
+        entry. (abernal)
       </fix>
     </changelog>
   </subsection>
