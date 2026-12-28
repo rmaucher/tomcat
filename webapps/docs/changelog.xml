@@ -122,6 +122,13 @@
   <subsection name="Catalina">
     <changelog>
       <fix>
+        <bug>70401</bug>: Make <code>NamingContext.close()</code> a no-op on
+        a read-only context instead of throwing
+        <code>OperationNotSupportedException</code>. The Jakarta EE TCK calls
+        <code>close()</code> on <code>java:comp/env</code> and expects it to
+        succeed. (remm)
+      </fix>
+      <fix>
         Treat a filter as not supporting asynchronous processing unless
         async supported is explicitly set to <code>"true"</code>.
         Previously, a filter registered via
@@ -581,6 +588,209 @@
         <code>0</code>. Only negative values now suppress the header, as
         documented. (abernal)
       </fix>
+      <fix>
+        Do not lose the characters written to the response after an unpaired
+        high surrogate when the output buffer is nearly full. The characters
+        were kept by the converter and, if nothing more was written, they were
+        never sent. (dsoumis)
+      </fix>
+      <fix>
+        Ensure the error report valves reset the writer/output stream state and
+        any content length set by the application before writing the error
+        report. Previously a custom error page could be lost or the report
+        truncated. (abernal)
+      </fix>
+      <fix>
+        Provide the old value to <code>attributeReplaced()</code> and the
+        unbound value to <code>valueUnbound()</code> when a session attribute is
+        replaced and the values implement
+        <code>HttpSessionBindingListener</code>. (abernal)
+      </fix>
+      <fix>
+        Merge <code>async-supported</code> from web fragments for a servlet when
+        both the main web.xml and the fragment define a
+        <code>multipart-config</code>. A conflicting
+        <code>async-supported</code> value in such fragments is now reported as
+        an error. (abernal)
+      </fix>
+      <fix>
+        Avoid a <code>NullPointerException</code> in the rewrite valve when it
+        is configured on a Host and the request is not mapped to a web
+        application. (abernal)
+      </fix>
+      <fix>
+        Include the configured session cookie domain when the
+        <code>LoadBalancerDrainingValve</code> removes the session cookie,
+        otherwise the client retains the cookie. (abernal)
+      </fix>
+      <fix>
+        Treat the attribute names of the session cookie configuration as case
+        insensitive when creating the session cookie. Previously an attribute
+        such as <code>secure=false</code> replaced the <code>Secure</code>
+        attribute set for a secure request. (abernal)
+      </fix>
+      <fix>
+        Resolve redirect locations that consist only of a query string and/or
+        fragment, or are empty, against the full request URI rather than its
+        parent path when generating an absolute URL. (abernal)
+      </fix>
+      <fix>
+        Report an unpaired high surrogate as an error when URL encoding, as is
+        already done for an unpaired low surrogate, rather than dropping it or
+        combining it with a low surrogate that follows later. (markt)
+      </fix>
+      <fix>
+        When splitting a comma separated list of values, treat a value that
+        consists only of whitespace as an empty value. A list that is blank is
+        now treated as an empty list, and whitespace after the final comma no
+        longer adds an empty value to the end of the list. (markt)
+      </fix>
+      <fix>
+        When reading a request body using a <code>Reader</code> that has been
+        marked, ensure that there is always enough space in the character buffer
+        to convert a character that requires a surrogate pair. Previously, the
+        read could fail to make any progress or the character could be lost.
+        (dsoumis)
+      </fix>
+      <fix>
+        When a <code>Reader</code> for a request body is marked with a very
+        large read ahead limit, such as <code>Integer.MAX_VALUE</code>, ensure
+        that the limit is respected. Previously, the mark was lost once the
+        character buffer was full. (dsoumis)
+      </fix>
+      <fix>
+        When obtaining a <code>RequestDispatcher</code> for a relative path
+        during an include, resolve the path using the path info of the included
+        resource rather than that of the including request. (abernal)
+      </fix>
+      <fix>
+        Match filters for the ERROR dispatcher type against the path of the
+        error page rather than the configured location which may include a query
+        string. (abernal)
+      </fix>
+      <fix>
+        Set <code>jakarta.servlet.async.mapping</code> from the original
+        request, consistent with the other async request attributes. (abernal)
+      </fix>
+      <fix>
+        Do not add a directory to the web application class loader cache of
+        resources that were not found when <code>getResourceAsStream()</code> is
+        called for it. Later calls to <code>getResource()</code> for that
+        directory returned <code>null</code>. (abernal)
+      </fix>
+      <fix>
+        Process the <code>@MultipartConfig</code> annotation for servlets
+        created with <code>ServletContext.createServlet()</code> and then added
+        as an instance. (abernal)
+      </fix>
+      <fix>
+        Return the class name of the referenced object rather than that of the
+        reference from <code>Context.list()</code>. (abernal)
+      </fix>
+      <fix>
+        Restore the context path in the <code>SCRIPT_NAME</code> provided by
+        the CGI servlet and correct the script look-up and the
+        <code>SCRIPT_NAME</code>, which was doubled with a
+        <code>cgiPathPrefix</code>, when the CGI servlet is mapped by
+        extension. (abernal)
+      </fix>
+      <fix>
+        Set the <code>HttpServletMapping</code> match type to
+        <code>DEFAULT</code> when a welcome file is mapped to the default
+        servlet. (abernal)
+      </fix>
+      <fix>
+        Send a 302 response when a CGI script provides a <code>Location</code>
+        header without a <code>Status</code> header, as required by RFC 3875.
+        (abernal)
+      </fix>
+      <fix>
+        Return the same <code>Content-Length</code> for a HEAD request as for a
+        GET request when the SSI filter processes the response. (abernal)
+      </fix>
+      <fix>
+        Use the path of the directory for the <code>directory</code> and
+        <code>hasParent</code> attributes of the XML directory listing used with
+        an XSLT, as the HTML directory listing does. (abernal)
+      </fix>
+      <fix>
+        Do not remove the <code>Negotiate</code> scheme from the
+        <code>Authorization</code> request header seen by the application when
+        the SPNEGO authenticator processes it. (abernal)
+      </fix>
+      <fix>
+        Allow white space around the names in the <code>algorithms</code>
+        attribute of the DIGEST authenticator. Previously, a value such as
+        <code>MD5, SHA-256</code> was rejected and the previous value was
+        kept. (abernal)
+      </fix>
+      <fix>
+        Include the name of the web application in the warning logged when a
+        resource returned by <code>WebResourceRoot.getResources()</code> could
+        not be added to the cache. (abernal)
+      </fix>
+      <fix>
+        Correct the MBean descriptor of the DIGEST authenticator so that the
+        <code>nonceCacheSize</code> and <code>validateUri</code> attributes
+        can be read over JMX. (abernal)
+      </fix>
+      <fix>
+        Correct the type of the <code>httpServerPort</code> and
+        <code>httpsServerPort</code> attributes in the MBean descriptor of the
+        <code>RemoteIpValve</code> so that they can be set over JMX, and remove
+        operations that no longer exist from the MBean descriptors of
+        <code>StandardContext</code> and <code>StandardWrapper</code>.
+        (abernal)
+      </fix>
+      <fix>
+        Add the <code>fullName</code> attribute, which is written when a
+        <code>MemoryUserDatabase</code> is saved, to
+        <code>tomcat-users.xsd</code> so that a saved file validates against
+        the schema. (abernal)
+      </fix>
+      <fix>
+        Mark the MBean attributes that have no setter as read-only, so that JMX
+        clients no longer offer to change them. (abernal)
+      </fix>
+      <fix>
+        Use a 303 redirect to the original request after a successful FORM
+        login for every protocol other than HTTP/1.0, including HTTP/2.
+        (abernal)
+      </fix>
+      <fix>
+        Pass the request body to the CGI script for every HTTP method, not only
+        for <code>POST</code>. A script that does not read the whole request
+        body no longer causes an error. (abernal)
+      </fix>
+      <fix>
+        Throw an <code>IllegalStateException</code> from <code>getPart()</code>
+        and <code>getParts()</code> when there is no multipart configuration,
+        also after <code>getParameter()</code>, and allow
+        <code>getParameter()</code> after such a failure. (abernal)
+      </fix>
+      <fix>
+        Return the mapped pattern and match value from
+        <code>HttpServletMapping</code> for a JSP that is mapped by a
+        <code>jsp-property-group</code> URL pattern ending in <code>/*</code>.
+        (abernal)
+      </fix>
+      <fix>
+        Allow EL expressions to read the properties of the
+        <code>HttpServletMapping</code> of a request. (abernal)
+      </fix>
+      <fix>
+        Keep the attributes that are not serializable in a session that stays in
+        memory after the <code>PersistentManager</code> has written a backup of
+        it. (abernal)
+      </fix>
+      <fix>
+        Use the content type of a static error page served by the default
+        servlet rather than the content type set before the error. (abernal)
+      </fix>
+      <fix>
+        Remove the double slash at the end of the links to sub-directories in a
+        directory listing when resource caching is disabled. (abernal)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Coyote">
@@ -609,6 +819,11 @@
       </update>
       <update>
         Remove support for HTTP 0.9. (markt)
+      </update>
+      <update>
+        Remove the deprecated <code>socket.performanceConnectionTime</code>,
+        <code>socket.performanceLatency</code> and
+        <code>socket.performanceBandwidth</code> connector attributes. (dsoumis)
       </update>
       <!-- Entries for backport and removal before 12.0.0-M1 below this line -->
       <fix>
@@ -941,8 +1156,7 @@
         When a TLS 1.3 client sends its request and then closes the connection
         or half-closes it, process the TLS records that were received before
         the end of the stream rather than discarding them and closing the
-        connection without a response. With OpenSSL the response still cannot be
-        sent. (abernal)
+        connection without a response. (abernal)
       </fix>
       <fix>
         When a servlet starts a blocking read of the request body some time
@@ -975,6 +1189,303 @@
         <code>-1</code> (no timeout).
         Previously the renegotiation needed to obtain a client certificate
         failed and the connection was closed. (abernal)
+      </fix>
+      <fix>
+        Train the byte cache of the <code>StringCache</code> with the same key
+        that is used to search it. Previously the uses of a string were counted
+        together whatever the bytes and the character set, so the cache could
+        hold an entry that was rarely used. Also search all the cached entries
+        for the same bytes rather than only one of them. (markt)
+      </fix>
+      <fix>
+        Avoid a <code>NullPointerException</code> when the
+        <code>StringCache</code> is reset, for example via JMX, while it is in
+        use. (markt)
+      </fix>
+      <fix>
+        Allow data to be appended, up to the limit, to a <code>ByteChunk</code>
+        or <code>CharChunk</code> without an output channel once all of its
+        content has been read. Previously the append failed with a buffer
+        overflow although the chunk was empty. Also allow a
+        <code>String</code> that fills such a <code>CharChunk</code> exactly to
+        its limit to be appended. (markt)
+      </fix>
+      <fix>
+        Ensure that the hash code of a <code>ByteChunk</code> or
+        <code>CharChunk</code> reflects the current content. Previously a hash
+        code that had been calculated was still returned after data was
+        appended to or read from the chunk, after the chunk was flushed and
+        after the start or the end of the chunk was moved. (markt)
+      </fix>
+      <fix>
+        Do not enable compression for HTTP/2 responses that cannot have a body
+        (204, 205 and 304). Previously this caused the connection to be closed.
+        (abernal)
+      </fix>
+      <fix>
+        Treat cookie attribute names as case insensitive in the
+        <code>Rfc6265CookieProcessor</code> when generating the
+        <code>Set-Cookie</code> header so that an attribute such as
+        <code>samesite</code> is not written twice. (abernal)
+      </fix>
+      <fix>
+        Correct the OpenSSL verify-mode flags used by the FFM OpenSSL
+        implementation for required and optional-without-CA client certificate
+        authentication. (remm)
+      </fix>
+      <fix>
+        Prevent exceptions from escaping FFM callbacks in the OpenSSL
+        implementation, which could terminate the JVM during a TLS handshake.
+        (remm)
+      </fix>
+      <fix>
+        Prevent the FFM OpenSSL context from being reused after destruction
+        or after a failed initialization, avoiding access to freed native
+        resources. (remm)
+      </fix>
+      <fix>
+        Initialize FFM engine certificate verification from the SSL context so
+        direct engine use cannot bypass the configured client-auth policy. (remm)
+      </fix>
+      <fix>
+        Break FFM PSK callback retention cycles by using detached key snapshots
+        and independent identity storage. (remm)
+      </fix>
+      <fix>
+        Apply the standard NULL, anonymous, and export cipher exclusions in
+        the FFM OpenSSL implementation by default, with an insecure-export-ciphers
+        system-property override, including OpenSSLConf CipherString. (remm)
+      </fix>
+      <fix>
+        Abort FFM OpenSSL initialization immediately when certificate loading
+        fails, preserving the cause and avoiding stale published state. (remm)
+      </fix>
+      <fix>
+        Reject empty FFM OpenSSL protocol selections and fail when protocol
+        bounds cannot be configured. (remm)
+      </fix>
+      <fix>
+        Correct client-mode ALPN setup and certificate trust direction in the
+        FFM and JNI OpenSSL implementations. (remm)
+      </fix>
+      <fix>
+        Honor the TLS 1.3 PSK handshake digest so incompatible sessions are
+        ignored without breaking fallback. (remm)
+      </fix>
+      <fix>
+        Honor configured DH parameters for certificates with undefined type in
+        the FFM OpenSSL implementation. (remm)
+      </fix>
+      <fix>
+        Enable the FFM OpenSSL session cache when a nonnegative cache size is
+        configured, matching Tomcat Native. (remm)
+      </fix>
+      <fix>
+        Guard FFM password callbacks and release native certificate and
+        initialization resources on all exception paths. (remm)
+      </fix>
+      <fix>
+        Read Java certificate chains from mixed PEM files using the native
+        parser so non-certificate blocks do not hide certificates. (remm)
+      </fix>
+      <fix>
+        Correct BoringSSL protocol-version bindings and avoid unsupported DH
+        callbacks in the FFM OpenSSL implementation. (remm)
+      </fix>
+      <fix>
+        Use pointer-sized writes for TLS 1.3 PSK identity lengths so 32-bit
+        platforms do not overwrite adjacent native memory. (remm)
+      </fix>
+      <fix>
+        Honor OpenSSLConf protocol bounds when reporting enabled protocols and
+        configuring cipher suites in the FFM OpenSSL implementation. (remm)
+      </fix>
+      <fix>
+        Release the references that a recycled <code>B2CConverter</code> held to
+        the buffers used for the previous conversion. If a <code>Reader</code>
+        for a request body was marked with a large read ahead limit, the
+        expanded character buffer was retained after the request completed.
+        (dsoumis)
+      </fix>
+      <fix>
+        Do not retain a reference in <code>C2BConverter</code> to the characters
+        written by an application, nor to a response buffer that has been
+        discarded because it was too large. Previously, these were retained
+        after the request completed. (dsoumis)
+      </fix>
+      <fix>
+        Do not read beyond the end of the TLS client hello, or of the TLS record
+        that contains it, when extracting the SNI host name and the other values
+        the client requested. A client hello that was split across more than one
+        TLS record could result in an incorrect host name or a closed connection
+        and a client hello without extensions could be rejected as malformed.
+        (dsoumis)
+      </fix>
+      <fix>
+        Include the version of a TLS client hello that has no extensions in the
+        protocols requested by the client. The
+        <code>org.apache.tomcat.util.net.secure_requested_protocol_versions</code>
+        request attribute was empty for these clients. (dsoumis)
+      </fix>
+      <fix>
+        Close the connection once the client has been informed that the TLS
+        handshake failed when using OpenSSL, via Tomcat Native or FFM.
+        Previously, the connection remained open until it timed out and, if the
+        client had sent further data, Tomcat repeatedly tried to process that
+        data even if the client had disconnected. (dsoumis)
+      </fix>
+      <fix>
+        Do not close a connection that uses OpenSSL, via Tomcat Native or FFM,
+        if more data than the largest TLS packet has been received but not yet
+        processed. Once the network input buffer had been expanded to read a
+        large client hello, large uploads could fail for all of the later
+        connections that used the same buffer. (dsoumis)
+      </fix>
+      <fix>
+        If the network input buffer of a TLS connection was expanded to read a
+        large client hello, do not retain the larger buffer for use by later
+        connections. (dsoumis)
+      </fix>
+      <fix>
+        Extract the SNI host name and the other values the client requested from
+        a TLS client hello that is split across more than one TLS record.
+        Previously, the default <code>SSLHostConfig</code> was always used for
+        these clients. (dsoumis)
+      </fix>
+      <add>
+        Add support for EC private keys in the traditional OpenSSL encrypted PEM
+        format (<code>DEK-Info</code>) when using JSSE. (abernal)
+      </add>
+      <fix>
+        When <code>continueResponseTiming</code> is set to <code>onRead</code>,
+        send the <code>100</code> response when the application registers a
+        <code>ReadListener</code>. Previously, no <code>100</code> response was
+        sent for non-blocking reads and the client had to time out before
+        sending the request body. HTTP/2 now sends at most one <code>100</code>
+        response per stream. (abernal)
+      </fix>
+      <update>
+        Deprecate the <code>socket.performanceConnectionTime</code>,
+        <code>socket.performanceLatency</code> and
+        <code>socket.performanceBandwidth</code> connector attributes. They are
+        now ignored. The Java socket performance preferences they were used to
+        configure have never had any effect and the Java methods that set them
+        are deprecated for removal as of Java 26. The attributes will be
+        removed in Tomcat 12. (dsoumis)
+      </update>
+      <fix>
+        <bug>70420</bug>: Fix a delay of up to two seconds when shutting down
+        an idle connector bound to a non-loopback address with the macOS
+        firewall enabled. Pull request <pr>1374</pr> provided by Carsten
+        Bartelt. (abernal)
+      </fix>
+      <fix>
+        Avoid a <code>NullPointerException</code> when the
+        <code>configType</code> attribute of an <code>SSLHostConfig</code> is
+        read via JMX before an attribute that is specific to JSSE or to OpenSSL
+        has been configured. (dsoumis)
+      </fix>
+      <fix>
+        Provide the intended error message when more than one
+        <code>OpenSSLConf</code> element is configured for an
+        <code>SSLHostConfig</code>. Previously the message was
+        <code>null</code>. (dsoumis)
+      </fix>
+      <fix>
+        Correct the handling of a TLS client that sends data followed by
+        close_notify. The data is now read, rather than discarded, when an
+        OpenSSL based TLS implementation is used. The end of the stream, rather
+        than an error, is reported once the data received before the
+        close_notify has been read. Previously, this was only reported once the
+        client had also closed the connection. (markt)
+      </fix>
+      <fix>
+        Correct the handling of a close_notify received from a TLS client when
+        an OpenSSL based TLS implementation is used. A response may now be
+        written after a TLS 1.3 client has sent close_notify. Previously, the
+        first write of the response data failed although the data from that
+        write may still have reached the client. The end of the stream is now
+        reported once the close_notify has been read. Previously, it was not
+        reported until the client had also closed the connection. (markt)
+      </fix>
+      <fix>
+        When a blocking write has to wait for the client some time after the
+        previous write, measure the write timeout from the start of the wait
+        rather than from the time of the previous write. Previously, the write
+        could fail with a timeout although the client read the data in time.
+        (markt)
+      </fix>
+      <fix>
+        Align tomcat-native TLS selection with the FFM and JSSE version. (remm)
+      </fix>
+      <fix>
+        Align FFM OpenSSL commands check with tomcat-native when check or
+        apply fails, to be a fatal error. (remm)
+      </fix>
+      <fix>
+        Apply the <code>restrictedUserAgents</code> connector setting after the
+        request has been validated so that it only changes how the response is
+        sent. HTTP/1.1 requests from a matching user agent that used chunked
+        encoding were rejected and HTTP/1.1 requests from such a user agent
+        without a <code>Host</code> header were accepted. (abernal)
+      </fix>
+      <fix>
+        When a chunked request body is read with a <code>ReadListener</code> on
+        a container thread, do not process the connection again from within
+        the read of the last chunk. If the client closed its side of the
+        connection after sending the request, the response was lost.
+        (abernal)
+      </fix>
+      <fix>
+        When a client resets the HTTP/2 stream created by an HTTP/1.1 upgrade,
+        or closes the connection, notify the application if asynchronous
+        processing is in progress. This is consistent with all other streams
+        created by the client. (dsoumis)
+      </fix>
+      <fix>
+        Stop a TLS renegotiation with the NIO connector if the thread that is
+        waiting for the client is interrupted. Previously the thread continued
+        to wait for the client, using CPU time as it did so, until the client
+        responded or closed the connection. (markt)
+      </fix>
+      <fix>
+        Include the connection ID in the error reported when an HTTP/2
+        <code>PRIORITY_UPDATE</code> frame tries to prioritize stream zero.
+        (abernal)
+      </fix>
+      <fix>
+        Remove a duplicate error message, which showed a literal placeholder,
+        when an <code>OpenSSLConf</code> command fails the check with the FFM
+        OpenSSL implementation. (abernal)
+      </fix>
+      <fix>
+        Do not lose part of the HTTP/2 connection flow control window when a
+        window update that clears the back log is processed before a stream has
+        used an allocation it was granted by an earlier window update. (markt)
+      </fix>
+      <fix>
+        Do not treat the notification for an allocation from the HTTP/2
+        connection flow control window as a write timeout, and close the
+        connection, if the notification is delivered after the stream has used
+        that allocation and has started to wait for the next one. (markt)
+      </fix>
+      <fix>
+        Correct the synchronization used when a stream uses its allocation from
+        the HTTP/2 connection flow control window so that an allocation made
+        concurrently is neither lost nor used twice. Ensure that a stream never
+        uses more of the connection flow control window than it requested and
+        that an HTTP/2 <code>DATA</code> frame header is never written without
+        the data it describes. (markt)
+      </fix>
+      <fix>
+        Send an HTTP/1.1 <code>103</code> Early Hints response to the client
+        when it is generated rather than together with the final response.
+        (abernal)
+      </fix>
+      <fix>
+        Do not use chunked encoding for an HTTP/1.1 response that is written
+        with sendfile when trailer fields are set, and do not use sendfile in
+        the default servlet when trailer fields are already set. (abernal)
       </fix>
     </changelog>
   </subsection>
@@ -1077,6 +1588,46 @@
         in template text of JSP documents (XML syntax), as is already done for
         standard syntax. (abernal)
       </fix>
+      <fix>
+        Removing an entry from the <code>pageScope</code> EL implicit object no
+        longer removes attributes with the same name from the request, session
+        and application scopes. (abernal)
+      </fix>
+      <fix>
+        Align <code>removeAttribute(String)</code> in tag files with JSP pages
+        and ignore a session that has been invalidated. (abernal)
+      </fix>
+      <fix>
+        <code>getAttributesScope()</code> in a tag file no longer reports
+        attributes from the page scope of the calling page. (abernal)
+      </fix>
+      <fix>
+        Process a <code>c:param</code> tag that provides its value in its body
+        with the standard tag handler when the <code>Param</code> tag plugin is
+        used. Previously, compilation of the JSP failed. (markt)
+      </fix>
+      <fix>
+        Align the <code>Url</code> and <code>Redirect</code> tag plugins with
+        the standard tag handlers so that the body of a <code>c:url</code> or
+        <code>c:redirect</code> tag, apart from the parameters it provides, is
+        discarded rather than written to the response. (markt)
+      </fix>
+      <fix>
+        Provide the intended text for a number of the errors reported when a
+        JSP is not valid. Previously, only the key of the message was reported.
+        (dsoumis)
+      </fix>
+      <fix>
+        Add the message for a custom tag with a body content type that is not
+        valid, including the body content type and the tag name. Previously,
+        only the key of the message was reported. (abernal)
+      </fix>
+      <fix>
+        When <code>jakarta.el.ImportHandler</code> searches for the nested class
+        that a canonical name refers to, only use a class that is nested as
+        the name describes. Previously, a top-level class with a name that
+        contained <code>$</code> could be used. (markt)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Cluster">
@@ -1127,6 +1678,18 @@
         <code>IllegalArgumentException</code> when a context attribute is set
         with a <code>null</code> name on a <code>ReplicatedContext</code>, as
         required by the Servlet API and as the standard context does. (markt)
+      </fix>
+      <fix>
+        Remove the <code>duplicates</code> attribute, which no longer exists,
+        from the MBean descriptors of <code>DeltaManager</code> and
+        <code>BackupManager</code>. (abernal)
+      </fix>
+      <fix>
+        <code>KubernetesMembershipProvider</code> recognises the pod of the
+        local node when pod addresses are IPv6. The Kubernetes API returns
+        them in compressed form, which did not match the local address, so
+        the node added itself to the membership as another member. Pull request
+        <pr>1380</pr> provided by Rajendra Alahari.
       </fix>
     </changelog>
   </subsection>
@@ -1277,6 +1840,51 @@
         buffer was reset so that its position was zero and its limit was its
         capacity. (markt)
       </fix>
+      <fix>
+        When the <code>onOpen()</code> method of a WebSocket client end point
+        fails, close the session and its connection at that point rather than
+        once the session close timeout has expired. The session is now also
+        closed if the <code>onError()</code> method of the end point then
+        fails. (markt)
+      </fix>
+      <fix>
+        Close a WebSocket server session that is still open when the connector
+        closes its idle connection, for example because the connector is
+        stopping. The session remained open without a connection, and the
+        <code>onClose()</code> method of the end point was not called, until
+        the web application was stopped, or not at all if the session was
+        opened while the web application was stopping. (dsoumis)
+      </fix>
+      <fix>
+        Process each challenge separately when a server or proxy sends more than
+        one in a single <code>WWW-Authenticate</code> or
+        <code>Proxy-Authenticate</code> header, as allowed by RFC 9110 section
+        11.6.1, so that the WebSocket client can use the first one it supports.
+        Ignore any such headers that are empty. (markt)
+      </fix>
+      <fix>
+        Report an unknown host, an invalid port or an invalid redirect location
+        in the WebSocket client with a <code>DeploymentException</code>. (abernal)
+      </fix>
+      <fix>
+        Send ping and pong messages, including the automatic pong, without
+        delay when batching is enabled. Any messages already batched are sent
+        first. (abernal)
+      </fix>
+      <fix>
+        Use the name of the endpoint class in the error message for an
+        <code>@OnOpen</code>, <code>@OnClose</code> or <code>@OnError</code>
+        parameter without <code>@PathParam</code>. (abernal)
+      </fix>
+      <fix>
+        Report a message that no configured decoder can decode with a
+        <code>DecodeException</code> and keep the connection open. (abernal)
+      </fix>
+      <fix>
+        Keep the percent-encoding of the path and query when the WebSocket
+        client follows a redirect to an <code>http</code> or <code>https</code>
+        location. (abernal)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Web applications">
@@ -1327,6 +1935,55 @@
         Manager: Fix the deployment of a tagged web application after the
         application has been undeployed. The absence of the WAR file in the
         appBase was reported as a failure to delete it. (abernal)
+      </fix>
+      <fix>
+        Documentation: Correct the description of the default values of the
+        <code>socket.bufferPool</code> and <code>socket.bufferPoolSize</code>
+        connector attributes. (dsoumis)
+      </fix>
+      <fix>
+        Documentation: Correct the name of the <code>ocspVerifyFlags</code>
+        attribute of the <code>SSLHostConfig</code> element, which was
+        documented as <code>ocspVerify</code>, and add the missing description
+        of the <code>ocspTimeout</code> attribute. (dsoumis)
+      </fix>
+      <fix>
+        Documentation: Correct the names of the user properties used to
+        configure the credentials for a WebSocket client connecting via an
+        authenticating proxy. (abernal)
+      </fix>
+      <fix>
+        Documentation: Correct the name of the
+        <code>sslSocketFactoryClassName</code> attribute of the
+        <code>JNDIRealm</code>. (abernal)
+      </fix>
+      <fix>
+        Documentation: Remove the note for the persistent manager that referred
+        to a system property that no longer exists. Session activity tracking
+        is enabled automatically when session swapping is enabled. (abernal)
+      </fix>
+      <fix>
+        Documentation: Correct the documented default values of the
+        <code>soLingerOn</code> attribute of the cluster sender and of the
+        <code>udpRxBufSize</code> and <code>udpTxBufSize</code> attributes of
+        the cluster receiver. (abernal)
+      </fix>
+      <fix>
+        Documentation: Correct the filter names in the class name sections of
+        several filters, the logger name of the Request Dumper Filter and the
+        description of <code>cs-uri-query</code> for the Extended Access Log
+        Valve, and remove the <code>applyJava8u40Fix</code> attribute of the
+        SPNEGO authenticator that no longer exists. (abernal)
+      </fix>
+      <fix>
+        Examples: Escape the values displayed by the composite expression
+        language example. Previously, a session attribute created with the
+        session example could be used to inject markup into the page. (markt)
+      </fix>
+      <fix>
+        Examples: Ensure that the panel tag file only uses the attributes
+        passed to the tag and escape control characters in the attribute names
+        and values logged by the session listener. (markt)
       </fix>
     </changelog>
   </subsection>
@@ -1391,10 +2048,10 @@
       <fix>
         When no namespace is set in the environment, the Kubernetes membership
         provider now reads the namespace of the pod from the service account
-        namespace file that Kubernetes mounts in every pod, rather than using
-        the <code>tomcat</code> namespace. Previously, a cluster deployed in
-        another namespace without <code>KUBERNETES_NAMESPACE</code> could not
-        list its pods and its nodes never found each other. Pull request
+        namespace file, if Kubernetes has mounted it in the pod, rather than
+        using the <code>tomcat</code> namespace. Previously, a cluster deployed
+        in another namespace without <code>KUBERNETES_NAMESPACE</code> could
+        not list its pods and its nodes never found each other. Pull request
         <pr>1305</pr> provided by Rajendra Alahari. (abernal)
       </fix>
       <fix>
@@ -1402,6 +2059,13 @@
         map is replaced by an entry that is replicated. The remove was not
         ordered with the new entry, so a node that applied it last lost the
         entry. (abernal)
+      </fix>
+      <fix>
+        Treat a namespace environment variable that is set to an empty value
+        as not set when the cloud membership providers determine the Kubernetes
+        namespace. Previously, an empty
+        <code>OPENSHIFT_KUBE_PING_NAMESPACE</code> caused
+        <code>KUBERNETES_NAMESPACE</code> to be ignored. (markt)
       </fix>
     </changelog>
   </subsection>
@@ -1487,6 +2151,14 @@
         untouched, and handle non-fatal errors during statement decoration or
         binding without escaping proxy creation. (remm)
       </fix>
+      <fix>
+        When the thread waiting for an asynchronous borrow is interrupted after a
+        pooled connection has been handed to it, reclaim that connection without
+        waiting for it again. Previously, a second interrupt left the connection
+        and its pool slot unreachable and, on platforms other than Linux, the
+        interrupted thread could wait for the thread that returned the
+        connection. (markt)
+      </fix>
     </changelog>
   </subsection>
   <subsection name="Other">
@@ -1535,6 +2207,20 @@
         classes, the generic JavaCC parser classes and the OpenSSL bindings
         generated by jextract. (dsoumis)
       </update>
+      <fix>
+        Provide the intended text for a number of log and error messages.
+        Previously, only the key of the message or no message at all was
+        reported. (dsoumis)
+      </fix>
+      <fix>
+        Pass the missing argument to several log and exception messages that
+        showed a literal placeholder such as <code>[{0}]</code> rather than the
+        value. (abernal)
+      </fix>
+      <fix>
+        Correct the single quotes in several messages so that the quoted text
+        and the arguments are shown. (abernal)
+      </fix>
     </changelog>
   </subsection>
 </section>

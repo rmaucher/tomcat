@@ -20,7 +20,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.Reader;
+import java.net.InetAddress;
 import java.net.URLEncoder;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
@@ -57,17 +59,16 @@ public class KubernetesMembershipProvider extends CloudMembershipProvider {
 
     private static final Log log = LogFactory.getLog(KubernetesMembershipProvider.class);
 
-    private static final String SERVICE_ACCOUNT_NAMESPACE_FILE =
-            "/var/run/secrets/kubernetes.io/serviceaccount/namespace";
+    private static final String SERVICE_ACCOUNT_DIR = "/var/run/secrets/kubernetes.io/serviceaccount/";
 
     private Path saTokenPath;
     private FileTime saTokenLastModifiedTime;
 
     /*
-     * The file Kubernetes mounts with the service account credentials of every pod, holding the namespace of the pod.
-     * Package private so that tests can point it at another file.
+     * The file that holds the namespace of the pod. Kubernetes mounts it with the service account credentials, unless
+     * the pod has opted out of that mount. Package private so that tests can point it at another file.
      */
-    Path serviceAccountNamespacePath = FileSystems.getDefault().getPath(SERVICE_ACCOUNT_NAMESPACE_FILE);
+    Path serviceAccountNamespacePath = FileSystems.getDefault().getPath(SERVICE_ACCOUNT_DIR + "namespace");
 
 
     @Override
@@ -94,13 +95,13 @@ public class KubernetesMembershipProvider extends CloudMembershipProvider {
                 getEnv(CUSTOM_ENV_PREFIX + "CLIENT_CERT_FILE", "KUBERNETES_CLIENT_CERTIFICATE_FILE");
         String caCertFile = getEnv(CUSTOM_ENV_PREFIX + "CA_CERT_FILE", "KUBERNETES_CA_CERTIFICATE_FILE");
         if (caCertFile == null) {
-            caCertFile = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+            caCertFile = SERVICE_ACCOUNT_DIR + "ca.crt";
         }
 
         if (clientCertificateFile == null) {
             String saTokenFile = getEnv(CUSTOM_ENV_PREFIX + "SA_TOKEN_FILE", "SA_TOKEN_FILE");
             if (saTokenFile == null) {
-                saTokenFile = "/var/run/secrets/kubernetes.io/serviceaccount/token";
+                saTokenFile = SERVICE_ACCOUNT_DIR + "token";
             }
             try {
                 saTokenPath = FileSystems.getDefault().getPath(saTokenFile);
@@ -163,23 +164,11 @@ public class KubernetesMembershipProvider extends CloudMembershipProvider {
     /**
      * {@inheritDoc}
      * <p>
-     * When no namespace is set in the environment, the namespace of the pod is read from the service account namespace
-     * file that Kubernetes mounts in every pod, before falling back to the default namespace.
+     * The namespace of the pod is read from the service account namespace file, if Kubernetes has mounted it in the
+     * pod. A pod can opt out of that mount.
      */
     @Override
-    protected String getNamespace() {
-        String namespace = getEnv(CUSTOM_ENV_PREFIX + "NAMESPACE", "KUBERNETES_NAMESPACE");
-        if (namespace == null || namespace.isEmpty()) {
-            namespace = readServiceAccountNamespace();
-        }
-        if (namespace == null || namespace.isEmpty()) {
-            return super.getNamespace();
-        }
-        return namespace;
-    }
-
-
-    private String readServiceAccountNamespace() {
+    protected String getDefaultNamespace() {
         if (!Files.isReadable(serviceAccountNamespacePath)) {
             return null;
         }
@@ -257,6 +246,27 @@ public class KubernetesMembershipProvider extends CloudMembershipProvider {
     }
 
 
+    /*
+     * The Kubernetes API returns IPv6 addresses in their compressed form (fd00:10:244:1::5) while the local IP comes
+     * from InetAddress.getHostAddress(), which does not compress them (fd00:10:244:1:0:0:0:5). Compare IPv6
+     * addresses rather than their text, so that the pod of this node is recognised. Parsing an address literal does
+     * not use DNS. Package private for tests.
+     */
+    boolean isLocalAddress(String ip) {
+        if (ip.equals(localIp)) {
+            return true;
+        }
+        if (localIp == null || ip.indexOf(':') == -1 || localIp.indexOf(':') == -1) {
+            return false;
+        }
+        try {
+            return InetAddress.getByName(ip).equals(InetAddress.getByName(localIp));
+        } catch (UnknownHostException e) {
+            return false;
+        }
+    }
+
+
     /**
      * Parses the pod data from the given reader and populates the members list.
      *
@@ -323,10 +333,10 @@ public class KubernetesMembershipProvider extends CloudMembershipProvider {
                 String uid = (objectUid == null) ? podIP : objectUid.toString();
 
                 // We found ourselves, ignore
-                if (podIP.equals(localIp)) {
+                if (isLocalAddress(podIP)) {
                     // Update the UID on initial lookup
                     Member localMember = service.getLocalMember(false);
-                    if (localMember.getUniqueId() == CloudMembershipService.INITIAL_ID &&
+                    if (localMember != null && localMember.getUniqueId() == CloudMembershipService.INITIAL_ID &&
                             localMember instanceof MemberImpl) {
                         byte[] id = digest(uid.getBytes(StandardCharsets.US_ASCII));
                         ((MemberImpl) localMember).setUniqueId(id);

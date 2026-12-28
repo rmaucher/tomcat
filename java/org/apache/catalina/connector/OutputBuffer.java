@@ -184,8 +184,9 @@ public class OutputBuffer extends Writer {
         charsWritten = 0;
 
         if (bb.capacity() > 16 * defaultBufferSize) {
-            // Discard buffers which are too large
+            // Discard buffers which are too large along with the converters since they may reference them
             bb = ByteBuffer.allocate(defaultBufferSize);
+            encoders.clear();
         }
         clear(bb);
         clear(cb);
@@ -522,6 +523,10 @@ public class OutputBuffer extends Writer {
                 // surrogate pair yet to be written from being lost.
                 // See TestOutputBuffer#testUtf8SurrogateBody()
                 flushByteBuffer();
+                // The leftover chars may instead be complete chars that did
+                // not fit in the byte buffer. There is room for them now.
+                // See TestOutputBuffer#testUtf8UnpairedSurrogateBody()
+                conv.convert(from, bb);
             }
         }
 

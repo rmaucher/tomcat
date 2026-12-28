@@ -21,12 +21,16 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.logging.Level;
+import java.util.logging.LogManager;
 
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Test;
 
 import org.apache.catalina.tribes.group.GroupChannel;
+import org.apache.tomcat.unittest.TesterLogValidationFilter;
+import org.apache.tomcat.util.res.StringManager;
 
 public class TestKubernetesMembershipProvider {
 
@@ -118,11 +122,11 @@ public class TestKubernetesMembershipProvider {
      */
     @Test
     public void testNamespaceReadFromServiceAccount() throws Exception {
-        assumeNoNamespaceInEnvironment();
-        Path file = Files.createTempFile("namespace", null);
+        // Uses the environment of the test, which must not set a namespace
+        Assume.assumeTrue(isEmpty(System.getenv(CloudMembershipProvider.CUSTOM_ENV_PREFIX + "NAMESPACE")));
+        Assume.assumeTrue(isEmpty(System.getenv("KUBERNETES_NAMESPACE")));
+        Path file = createNamespaceFile();
         try {
-            // Kubernetes writes the namespace without a line ending, but tolerate one
-            Files.write(file, "shop\n".getBytes(StandardCharsets.US_ASCII));
             KubernetesMembershipProvider provider = new KubernetesMembershipProvider();
             provider.serviceAccountNamespacePath = file;
             Assert.assertEquals("shop", provider.getNamespace());
@@ -132,30 +136,103 @@ public class TestKubernetesMembershipProvider {
     }
 
     @Test
-    public void testDefaultNamespaceWithoutServiceAccountNamespace() throws Exception {
-        assumeNoNamespaceInEnvironment();
-        KubernetesMembershipProvider provider = new KubernetesMembershipProvider();
-        provider.serviceAccountNamespacePath =
-                FileSystems.getDefault().getPath("does-not-exist-" + System.nanoTime(), "namespace");
-        Assert.assertEquals("tomcat", provider.getNamespace());
+    public void testNamespaceFromFirstVariable() throws Exception {
+        Assert.assertEquals("first", resolveNamespaceWithFile("first", "second"));
     }
 
     @Test
-    public void testDefaultNamespaceWithEmptyServiceAccountNamespace() throws Exception {
-        assumeNoNamespaceInEnvironment();
-        Path file = Files.createTempFile("namespace", null);
+    public void testNamespaceFromSecondVariableWhenFirstNotSet() throws Exception {
+        Assert.assertEquals("second", resolveNamespaceWithFile(null, "second"));
+    }
+
+    /*
+     * A variable that is set to an empty value is treated as not set. It must not hide the variable that follows it.
+     */
+    @Test
+    public void testNamespaceFromSecondVariableWhenFirstEmpty() throws Exception {
+        Assert.assertEquals("second", resolveNamespaceWithFile("", "second"));
+    }
+
+    @Test
+    public void testNamespaceFromServiceAccountWhenVariablesNotSet() throws Exception {
+        Assert.assertEquals("shop", resolveNamespaceWithFile(null, null));
+    }
+
+    @Test
+    public void testNamespaceFromServiceAccountWhenVariablesEmpty() throws Exception {
+        Assert.assertEquals("shop", resolveNamespaceWithFile("", ""));
+    }
+
+    /*
+     * Resolves the namespace for the given values of the environment variables, in a pod with the namespace "shop".
+     */
+    private static String resolveNamespaceWithFile(String... configuredNamespaces) throws IOException {
+        Path file = createNamespaceFile();
         try {
             KubernetesMembershipProvider provider = new KubernetesMembershipProvider();
             provider.serviceAccountNamespacePath = file;
-            Assert.assertEquals("tomcat", provider.getNamespace());
+            return provider.resolveNamespace(configuredNamespaces);
         } finally {
             Files.delete(file);
         }
     }
 
-    private static void assumeNoNamespaceInEnvironment() {
-        Assume.assumeTrue(System.getenv(CloudMembershipProvider.CUSTOM_ENV_PREFIX + "NAMESPACE") == null);
-        Assume.assumeTrue(System.getenv("KUBERNETES_NAMESPACE") == null);
+    private static Path createNamespaceFile() throws IOException {
+        Path file = Files.createTempFile("namespace", null);
+        // Kubernetes writes the namespace without a line ending, but tolerate one
+        Files.write(file, "shop\n".getBytes(StandardCharsets.US_ASCII));
+        return file;
+    }
+
+    private static boolean isEmpty(String value) {
+        return value == null || value.isEmpty();
+    }
+
+    /*
+     * Outside Kubernetes there is no namespace file. That is not a failure to read it, so it must not be logged as one.
+     */
+    @Test
+    public void testDefaultNamespaceWithoutServiceAccountNamespace() throws Exception {
+        doTestDefaultNamespace(FileSystems.getDefault().getPath("does-not-exist-" + System.nanoTime(), "namespace"), 0);
+    }
+
+    @Test
+    public void testDefaultNamespaceWithEmptyServiceAccountNamespace() throws Exception {
+        Path file = Files.createTempFile("namespace", null);
+        try {
+            doTestDefaultNamespace(file, 0);
+        } finally {
+            Files.delete(file);
+        }
+    }
+
+    /*
+     * A directory is readable but it cannot be read as a file, so the read fails.
+     */
+    @Test
+    public void testDefaultNamespaceWithUnreadableServiceAccountNamespace() throws Exception {
+        Path directory = Files.createTempDirectory("namespace");
+        try {
+            doTestDefaultNamespace(directory, 1);
+        } finally {
+            Files.delete(directory);
+        }
+    }
+
+    private void doTestDefaultNamespace(Path namespacePath, int expectedReadFailures) {
+        KubernetesMembershipProvider provider = new KubernetesMembershipProvider();
+        provider.serviceAccountNamespacePath = namespacePath;
+
+        String loggerName = KubernetesMembershipProvider.class.getName();
+        String readFailed = StringManager.getManager(KubernetesMembershipProvider.class)
+                .getString("kubernetesMembershipProvider.serviceAccountNamespaceReadFailed", namespacePath);
+        TesterLogValidationFilter filter = TesterLogValidationFilter.add(Level.WARNING, readFailed, null, loggerName);
+        try {
+            Assert.assertEquals("tomcat", provider.resolveNamespace("", ""));
+            Assert.assertEquals(expectedReadFailures, filter.getMessageCount());
+        } finally {
+            LogManager.getLogManager().getLogger(loggerName).setFilter(null);
+        }
     }
 
     private static class ListenerCountingChannel extends GroupChannel {

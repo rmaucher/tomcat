@@ -70,6 +70,7 @@ import org.apache.tomcat.util.ExceptionUtils;
 import org.apache.tomcat.util.buf.StringUtils;
 import org.apache.tomcat.util.collections.CaseInsensitiveKeyMap;
 import org.apache.tomcat.util.http.Method;
+import org.apache.tomcat.util.http.parser.HttpParser;
 import org.apache.tomcat.util.res.StringManager;
 import org.apache.tomcat.util.security.ConcurrentMessageDigest;
 
@@ -224,6 +225,10 @@ public class WsWebSocketContainer implements WebSocketContainer, BackgroundProce
             throw new DeploymentException(sm.getString("wsWebSocketContainer.pathNoHost"));
         }
         int serverEndpointPort = serverEndpointUri.getPort();
+        if (serverEndpointPort > 65535) {
+            throw new DeploymentException(
+                    sm.getString("wsWebSocketContainer.pathInvalidPort", Integer.toString(serverEndpointPort)));
+        }
 
         SocketAddress sa = null;
 
@@ -309,6 +314,12 @@ public class WsWebSocketContainer implements WebSocketContainer, BackgroundProce
 
         HandshakeResponse handshakeResponse = EMPTY_HANDSHAKE_RESPONSE;
         try {
+            // An unresolved address is rejected with an unchecked exception that has no message
+            if (sa instanceof InetSocketAddress inet && inet.isUnresolved()) {
+                throw new DeploymentException(sm.getString("wsWebSocketContainer.unresolvedAddress",
+                        inet.getHostString(), Integer.toString(inet.getPort())));
+            }
+
             // Open the connection
             Future<Void> fConnect = socketChannel.connect(sa);
 
@@ -383,7 +394,7 @@ public class WsWebSocketContainer implements WebSocketContainer, BackgroundProce
                                 Integer.toString(httpResponse.status)));
                     }
 
-                    URI redirectLocation = URI.create(locationHeader.getFirst()).normalize();
+                    URI redirectLocation = new URI(locationHeader.getFirst()).normalize();
 
                     if (!redirectLocation.isAbsolute()) {
                         redirectLocation = serverEndpointUri.resolve(redirectLocation);
@@ -391,10 +402,10 @@ public class WsWebSocketContainer implements WebSocketContainer, BackgroundProce
 
                     String redirectScheme = redirectLocation.getScheme().toLowerCase(Locale.ENGLISH);
 
-                    if (redirectScheme.startsWith("http")) {
-                        redirectLocation = new URI(redirectScheme.replace("http", "ws"), redirectLocation.getUserInfo(),
-                                redirectLocation.getHost(), redirectLocation.getPort(), redirectLocation.getPath(),
-                                redirectLocation.getQuery(), redirectLocation.getFragment());
+                    if ("http".equals(redirectScheme) || "https".equals(redirectScheme)) {
+                        // Only the scheme changes. Building the URI from its components would decode them.
+                        redirectLocation = new URI(redirectScheme.replace("http", "ws") +
+                                redirectLocation.toString().substring(redirectScheme.length()));
                     }
 
                     // Do not allow a redirect to silently downgrade from TLS to cleartext
@@ -528,19 +539,28 @@ public class WsWebSocketContainer implements WebSocketContainer, BackgroundProce
         wsRemoteEndpointClient.setTransformation(wsFrameClient.getTransformation());
 
         // Register before onOpen so that Session.getOpenSessions() includes this session
+        wsSession.onOpenStart();
         registerSession(wsSession.getLocal(), wsSession);
         try {
             wsSession.getLocal().onOpen(wsSession, clientEndpointConfiguration);
         } catch (Throwable t) {
             ExceptionUtils.handleThrowable(t);
-            wsSession.getLocal().onError(wsSession, t);
             try {
-                CloseReason cr = new CloseReason(CloseCodes.CLOSED_ABNORMALLY, t.getMessage());
-                wsSession.close(cr);
-            } catch (IOException ioe) {
-                log.warn(sm.getString("wsWebSocketContainer.closeSessionFail"), ioe);
+                wsSession.getLocal().onError(wsSession, t);
+            } catch (Throwable t2) {
+                ExceptionUtils.handleThrowable(t2);
+                log.warn(sm.getString("wsWebSocketContainer.errorHandlerFail"), t2);
             }
+            /*
+             * Reading from the connection is not started when onOpen fails, so the response of the server to the close
+             * message would never be seen. Close the session without waiting for the closing handshake to complete
+             * rather than leaving the session and its connection for the session close timeout processing.
+             */
+            closeSessionAfterError(wsSession, new CloseReason(CloseCodes.CLOSED_ABNORMALLY, t.getMessage()));
             throw new IllegalArgumentException(t);
+        } finally {
+            // The session may expire, and onClose may be called by another thread, from this point
+            wsSession.onOpenComplete();
         }
 
         /*
@@ -585,8 +605,9 @@ public class WsWebSocketContainer implements WebSocketContainer, BackgroundProce
         List<String> authenticateHeaders =
                 httpResponse.handshakeResponse().getHeaders().get(authenticationType.getAuthenticateHeaderName());
 
-        if (authenticateHeaders == null || authenticateHeaders.isEmpty() || authenticateHeaders.getFirst() == null ||
-                authenticateHeaders.getFirst().isEmpty()) {
+        List<String> challenges = parseChallenges(authenticateHeaders);
+
+        if (challenges.isEmpty()) {
             throw new DeploymentException(sm.getString("wsWebSocketContainer.missingAuthenticateHeader",
                     Integer.toString(httpResponse.status), authenticationType.getAuthenticateHeaderName()));
         }
@@ -595,11 +616,8 @@ public class WsWebSocketContainer implements WebSocketContainer, BackgroundProce
         String authorization = null;
         AuthenticationException failure = null;
         String unsupportedScheme = null;
-        for (String authenticateHeader : authenticateHeaders) {
-            if (authenticateHeader == null || authenticateHeader.isEmpty()) {
-                continue;
-            }
-            String authScheme = authenticateHeader.split("\\s+", 2)[0];
+        for (String challenge : challenges) {
+            String authScheme = challenge.split("\\s+", 2)[0];
             Authenticator auth = AuthenticatorFactory.getAuthenticator(authScheme);
             if (auth == null) {
                 if (unsupportedScheme == null) {
@@ -608,7 +626,7 @@ public class WsWebSocketContainer implements WebSocketContainer, BackgroundProce
                 continue;
             }
             try {
-                authorization = auth.getAuthorization(authenticationMethod, authenticationUri, authenticateHeader,
+                authorization = auth.getAuthorization(authenticationMethod, authenticationUri, challenge,
                         (String) userProperties.get(authenticationType.getUserNameProperty()),
                         (String) userProperties.get(authenticationType.getUserPasswordProperty()),
                         (String) userProperties.get(authenticationType.getUserRealmProperty()));
@@ -632,6 +650,99 @@ public class WsWebSocketContainer implements WebSocketContainer, BackgroundProce
 
         return connectToServerRecursive(clientEndpointHolder, clientEndpointConfiguration, serverEndpointUri,
                 redirectSet);
+    }
+
+
+    /*
+     * Splits the values of the WWW-Authenticate or Proxy-Authenticate header fields into challenges. RFC 9110, section
+     * 11.6.1, allows a field value to hold more than one challenge. Both the challenges and the parameters of a
+     * challenge are separated by commas. An element that is a token on its own, or a token followed by white space and
+     * then something other than "=", starts a new challenge. Any other element is a parameter of the current challenge.
+     * Empty elements and empty field values are ignored.
+     *
+     * Package private so it can be tested.
+     */
+    static List<String> parseChallenges(List<String> fieldValues) {
+        List<String> challenges = new ArrayList<>();
+        if (fieldValues == null) {
+            return challenges;
+        }
+        for (String fieldValue : fieldValues) {
+            if (fieldValue == null) {
+                continue;
+            }
+            StringBuilder current = null;
+            for (String element : splitListElements(fieldValue)) {
+                if (startsChallenge(element)) {
+                    if (current != null) {
+                        challenges.add(current.toString());
+                    }
+                    current = new StringBuilder(element);
+                } else if (current != null) {
+                    current.append(", ").append(element);
+                }
+            }
+            if (current != null) {
+                challenges.add(current.toString());
+            }
+        }
+        return challenges;
+    }
+
+
+    private static List<String> splitListElements(String fieldValue) {
+        List<String> elements = new ArrayList<>();
+        boolean quoted = false;
+        int start = 0;
+        for (int i = 0; i < fieldValue.length(); i++) {
+            char c = fieldValue.charAt(i);
+            if (quoted) {
+                if (c == '\\') {
+                    i++;
+                } else if (c == '"') {
+                    quoted = false;
+                }
+            } else if (c == '"') {
+                quoted = true;
+            } else if (c == ',') {
+                addListElement(elements, fieldValue.substring(start, i));
+                start = i + 1;
+            }
+        }
+        addListElement(elements, fieldValue.substring(start));
+        return elements;
+    }
+
+
+    private static void addListElement(List<String> elements, String element) {
+        String stripped = element.strip();
+        if (!stripped.isEmpty()) {
+            elements.add(stripped);
+        }
+    }
+
+
+    private static boolean startsChallenge(String element) {
+        int i = 0;
+        while (i < element.length() && HttpParser.isToken(element.charAt(i))) {
+            i++;
+        }
+        if (i == 0) {
+            return false;
+        }
+        if (i == element.length()) {
+            // A scheme with no parameters
+            return true;
+        }
+        if (!Character.isWhitespace(element.charAt(i))) {
+            // name=value
+            return false;
+        }
+        while (i < element.length() && Character.isWhitespace(element.charAt(i))) {
+            i++;
+        }
+        // "name = value" is a parameter, anything else follows a scheme
+        return i < element.length() && element.charAt(i) != '=';
     }
 
 

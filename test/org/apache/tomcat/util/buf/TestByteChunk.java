@@ -240,6 +240,120 @@ public class TestByteChunk {
     }
 
 
+    /*
+     * Appending to a chunk that has been partly read writes the unread data and then has the whole buffer available.
+     */
+    @Test(timeout = 10000)
+    public void testAppendByteAfterReadingPart() throws IOException {
+        Sink sink = new Sink();
+        ByteChunk bc = createReadChunk(sink, 3);
+
+        bc.append((byte) 'e');
+
+        Assert.assertEquals("d", sink.toString());
+        Assert.assertEquals("e", bc.toString());
+        Assert.assertEquals(0, bc.getStart());
+        bc.flushBuffer();
+        Assert.assertEquals("de", sink.toString());
+    }
+
+
+    @Test(timeout = 10000)
+    public void testAppendArrayAfterReadingPart() throws IOException {
+        // The data fits in the buffer once the unread data has been written
+        Sink sink = new Sink();
+        ByteChunk bc = createReadChunk(sink, 3);
+
+        bc.append(bytes("efg"), 0, 3);
+
+        Assert.assertEquals("d", sink.toString());
+        Assert.assertEquals("efg", bc.toString());
+        Assert.assertEquals(0, bc.getStart());
+
+        // The data is larger than the buffer
+        sink = new Sink();
+        bc = createReadChunk(sink, 3);
+
+        bc.append(bytes("efghij"), 0, 6);
+
+        Assert.assertEquals("defgh", sink.toString());
+        Assert.assertEquals("ij", bc.toString());
+        bc.flushBuffer();
+        Assert.assertEquals("defghij", sink.toString());
+    }
+
+
+    @Test(timeout = 10000)
+    public void testAppendByteBufferAfterReadingPart() throws IOException {
+        // The data fits in the buffer once the unread data has been written
+        Sink sink = new Sink();
+        ByteChunk bc = createReadChunk(sink, 3);
+
+        bc.append(ByteBuffer.wrap(bytes("efg")));
+
+        Assert.assertEquals("d", sink.toString());
+        Assert.assertEquals("efg", bc.toString());
+        Assert.assertEquals(0, bc.getStart());
+
+        // The data is larger than the buffer
+        sink = new Sink();
+        bc = createReadChunk(sink, 3);
+
+        bc.append(ByteBuffer.wrap(bytes("efghij")));
+
+        Assert.assertEquals("defgh", sink.toString());
+        Assert.assertEquals("ij", bc.toString());
+        bc.flushBuffer();
+        Assert.assertEquals("defghij", sink.toString());
+    }
+
+
+    /*
+     * A chunk without an output channel that has been read to the end is empty, so it has room for data up to its
+     * limit wherever reading left the start of the chunk.
+     */
+    @Test
+    public void testAppendAfterReadingEverythingWithoutOutputChannel() throws IOException {
+        ByteChunk bc = createReadChunk(null, 4);
+        bc.append((byte) 'e');
+        Assert.assertEquals("e", bc.toString());
+        Assert.assertEquals(0, bc.getStart());
+
+        bc = createReadChunk(null, 4);
+        bc.append(bytes("efgh"), 0, 4);
+        Assert.assertEquals("efgh", bc.toString());
+        Assert.assertEquals(0, bc.getStart());
+
+        bc = createReadChunk(null, 4);
+        bc.append(ByteBuffer.wrap(bytes("efgh")));
+        Assert.assertEquals("efgh", bc.toString());
+        Assert.assertEquals(0, bc.getStart());
+
+        // More data than the limit allows is still an overflow
+        ByteChunk full = createReadChunk(null, 4);
+        Assert.assertThrows(ByteChunk.BufferOverflowException.class, () -> full.append(bytes("efghi"), 0, 5));
+    }
+
+
+    /*
+     * The start of an empty chunk is only moved when the data would not otherwise fit.
+     */
+    @Test
+    public void testAppendToEmptyChunkWithSpaceKeepsStart() throws IOException {
+        ByteChunk bc = new ByteChunk();
+        bc.allocate(8, 8);
+        bc.append(bytes("ab"), 0, 2);
+        Assert.assertEquals(2, bc.subtract(new byte[2], 0, 2));
+        Assert.assertEquals(2, bc.getStart());
+        Assert.assertEquals(0, bc.getLength());
+
+        bc.append(bytes("cd"), 0, 2);
+
+        Assert.assertEquals("cd", bc.toString());
+        Assert.assertEquals(2, bc.getStart());
+    }
+
+
     @Test
     public void testCreate() {
         ByteChunk bc = new ByteChunk(16);
@@ -251,7 +365,7 @@ public class TestByteChunk {
 
 
     @Test
-    public void testAllocate() {
+    public void testAllocate() throws IOException {
         ByteChunk bc = new ByteChunk();
         bc.allocate(8, 16);
         byte[] buffer = bc.getBuffer();
@@ -265,6 +379,15 @@ public class TestByteChunk {
         // A buffer that is too small is replaced
         bc.allocate(32, -1);
         Assert.assertEquals(32, bc.getBuffer().length);
+
+        // The content is discarded along with the cached hash code
+        bc.append(bytes("abc"), 0, 3);
+        Assert.assertEquals('a', bc.subtract());
+        Assert.assertNotEquals(0, bc.hashCode());
+        bc.allocate(4, -1);
+        Assert.assertEquals(0, bc.getStart());
+        Assert.assertEquals(0, bc.getEnd());
+        Assert.assertEquals(0, bc.hashCode());
     }
 
 
@@ -275,6 +398,7 @@ public class TestByteChunk {
         ByteChunk bc = new ByteChunk();
         bc.allocate(4, 4);
         bc.setByteOutputChannel(new Sink());
+        bc.setByteInputChannel(new Source(bc, "def"));
         bc.append(bytes("abc"), 0, 3);
 
         ByteChunk clone = bc.clone();
@@ -283,6 +407,8 @@ public class TestByteChunk {
 
         // The clone does not share the channels
         Assert.assertThrows(ByteChunk.BufferOverflowException.class, () -> clone.flushBuffer());
+        Assert.assertEquals(3, clone.subtract(new byte[3], 0, 3));
+        Assert.assertEquals(-1, clone.subtract());
     }
 
 
@@ -559,11 +685,164 @@ public class TestByteChunk {
 
 
     @Test
+    public void testHashCode() {
+        Assert.assertEquals(0, new ByteChunk().hashCode());
+        ByteChunk bc = chunk("xabc", 1);
+        int hashCode = bc.hashCode();
+        Assert.assertEquals(('a' * 37 + 'b') * 37 + 'c', hashCode);
+        // The second call uses the cached value
+        Assert.assertEquals(hashCode, bc.hashCode());
+        Assert.assertEquals(hashCode, chunk("abc").hashCode());
+        // Replacing the content clears the cached value
+        bc.setBytes(bytes("abd"), 0, 3);
+        assertContentAndHashCode("abd", bc);
+    }
+
+
+    @Test
+    public void testHashCodeAfterAppend() throws IOException {
+        ByteChunk bc = new ByteChunk();
+        bc.allocate(16, 16);
+        assertContentAndHashCode("", bc);
+
+        bc.append((byte) 'a');
+        assertContentAndHashCode("a", bc);
+
+        bc.append(bytes("bc"), 0, 2);
+        assertContentAndHashCode("abc", bc);
+
+        bc.append(ByteBuffer.wrap(bytes("de")));
+        assertContentAndHashCode("abcde", bc);
+
+        bc.append(chunk("fg"));
+        assertContentAndHashCode("abcdefg", bc);
+    }
+
+
+    @Test
+    public void testHashCodeAfterSubtract() throws IOException {
+        ByteChunk bc = chunk("abcdefg");
+        assertContentAndHashCode("abcdefg", bc);
+
+        Assert.assertEquals('a', bc.subtract());
+        assertContentAndHashCode("bcdefg", bc);
+
+        Assert.assertEquals(2, bc.subtract(new byte[2], 0, 2));
+        assertContentAndHashCode("defg", bc);
+
+        Assert.assertEquals(2, bc.subtract(ByteBuffer.allocate(2)));
+        assertContentAndHashCode("fg", bc);
+    }
+
+
+    @Test
+    public void testHashCodeAfterSetStartAndEnd() {
+        ByteChunk bc = chunk("abcdef");
+        assertContentAndHashCode("abcdef", bc);
+
+        bc.setEnd(4);
+        assertContentAndHashCode("abcd", bc);
+
+        bc.setStart(1);
+        assertContentAndHashCode("bcd", bc);
+    }
+
+
+    @Test
+    public void testHashCodeAfterFlush() throws IOException {
+        Sink sink = new Sink();
+        ByteChunk bc = new ByteChunk();
+        bc.allocate(4, 4);
+        bc.setByteOutputChannel(sink);
+        bc.append(bytes("abc"), 0, 3);
+        assertContentAndHashCode("abc", bc);
+
+        bc.flushBuffer();
+        Assert.assertEquals("abc", sink.toString());
+        assertContentAndHashCode("", bc);
+
+        // The buffer is flushed part of the way through the append
+        bc.append(bytes("de"), 0, 2);
+        assertContentAndHashCode("de", bc);
+        bc.append(bytes("fgh"), 0, 3);
+        Assert.assertEquals("abcdefg", sink.toString());
+        assertContentAndHashCode("h", bc);
+    }
+
+
+    @Test
+    public void testHashCodeWhenOutputChannelUsesHashCode() throws IOException {
+        // The output channel calculates the hash code, and so caches it, each time it is called
+        HashingSink sink = new HashingSink();
+        ByteChunk bc = new ByteChunk();
+        bc.allocate(4, 4);
+        bc.setByteOutputChannel(sink);
+        sink.bc = bc;
+
+        bc.append(bytes("abc"), 0, 3);
+        bc.flushBuffer();
+        assertContentAndHashCode("", bc);
+
+        // The buffer is full so it is flushed before the byte is added
+        bc.append(bytes("ab"), 0, 2);
+        bc.append(bytes("cd"), 0, 2);
+        bc.append((byte) 'e');
+        assertContentAndHashCode("e", bc);
+
+        // The buffer is filled, flushed and then the remaining data is added
+        bc.append(bytes("fghij"), 0, 5);
+        assertContentAndHashCode("ij", bc);
+
+        // As above but part of the data is written directly while the buffer is empty
+        bc.append(bytes("klmnopqrst"), 0, 10);
+        assertContentAndHashCode("qrst", bc);
+
+        bc.append(ByteBuffer.wrap(bytes("uv")));
+        assertContentAndHashCode("uv", bc);
+
+        bc.append(ByteBuffer.wrap(bytes("wxyzABCDE")));
+        assertContentAndHashCode("CDE", bc);
+
+        Assert.assertEquals("abcabcdefghijklmnopqrstuvwxyzAB", sink.toString());
+    }
+
+
+    @Test
+    public void testHashCodeWhenInputChannelUsesHashCode() throws IOException {
+        // The input channel calculates the hash code, and so caches it, each time it adds data
+        ByteChunk bc = new ByteChunk();
+        bc.setByteInputChannel(new HashingSource(bc, "ab", "cde", "fgh"));
+
+        Assert.assertEquals('a', bc.subtract());
+        assertContentAndHashCode("b", bc);
+        Assert.assertEquals('b', bc.subtract());
+
+        Assert.assertEquals(2, bc.subtract(new byte[2], 0, 2));
+        assertContentAndHashCode("e", bc);
+        Assert.assertEquals('e', bc.subtract());
+
+        Assert.assertEquals(2, bc.subtract(ByteBuffer.allocate(2)));
+        assertContentAndHashCode("h", bc);
+    }
+
+
+    @Test
+    public void testHashCodeAfterRecycle() {
+        ByteChunk bc = chunk("abc");
+        assertContentAndHashCode("abc", bc);
+
+        bc.recycle();
+        Assert.assertEquals(0, bc.hashCode());
+    }
+
+
+    @Test
     public void testEqualsString() {
         ByteChunk bc = chunk("xxabc", 2);
         Assert.assertTrue(bc.equals("abc"));
         Assert.assertFalse(bc.equals("abd"));
         Assert.assertFalse(bc.equals("ab"));
+        Assert.assertFalse(bc.equals("abcd"));
         Assert.assertFalse(new ByteChunk().equals("abc"));
         // Only works for characters in the range 0-127
         Assert.assertFalse(chunk("\u00e9").equals("\u00e9"));
@@ -670,17 +949,41 @@ public class TestByteChunk {
      * end of the chunk are both at the limit.
      */
     private static ByteChunk createReadChunk(Sink sink) throws IOException {
+        return createReadChunk(sink, 4);
+    }
+
+
+    /*
+     * Creates a chunk with a limit of 4 bytes that has been filled with "abcd" and has then had the given number of
+     * bytes read from it. The chunk has no output channel if the sink is null.
+     */
+    private static ByteChunk createReadChunk(Sink sink, int read) throws IOException {
         ByteChunk bc = new ByteChunk();
         bc.allocate(4, 4);
-        bc.setByteOutputChannel(sink);
+        if (sink != null) {
+            bc.setByteOutputChannel(sink);
+        }
         bc.append(bytes("ab"), 0, 2);
         bc.append(bytes("cd"), 0, 2);
-        byte[] dest = new byte[4];
-        Assert.assertEquals(4, bc.subtract(dest, 0, 4));
-        Assert.assertEquals("abcd", new String(dest, StandardCharsets.ISO_8859_1));
-        Assert.assertEquals(4, bc.getStart());
+        byte[] dest = new byte[read];
+        Assert.assertEquals(read, bc.subtract(dest, 0, read));
+        Assert.assertEquals("abcd".substring(0, read), new String(dest, StandardCharsets.ISO_8859_1));
+        Assert.assertEquals(read, bc.getStart());
         Assert.assertEquals(4, bc.getEnd());
         return bc;
+    }
+
+
+    /*
+     * Checks the content of the chunk and that the hash code is the one for that content rather than a value cached
+     * before the content changed. The call leaves the hash code cached.
+     */
+    private static void assertContentAndHashCode(String expected, ByteChunk bc) {
+        Assert.assertEquals(expected, bc.toString());
+        Assert.assertEquals(bc.hash(), bc.hashCode());
+        ByteChunk other = chunk(expected);
+        Assert.assertTrue(bc.equals(other));
+        Assert.assertEquals(other.hashCode(), bc.hashCode());
     }
 
 
@@ -720,6 +1023,27 @@ public class TestByteChunk {
     }
 
 
+    /*
+     * Calculates the hash code of the chunk, which caches it, after adding data.
+     */
+    private static class HashingSource extends Source {
+
+        private final ByteChunk bc;
+
+        HashingSource(ByteChunk bc, String... values) {
+            super(bc, values);
+            this.bc = bc;
+        }
+
+        @Override
+        public int realReadBytes() {
+            int result = super.realReadBytes();
+            Assert.assertEquals(bc.hash(), bc.hashCode());
+            return result;
+        }
+    }
+
+
     private static class Sink implements ByteChunk.ByteOutputChannel {
 
         private final ByteArrayOutputStream data = new ByteArrayOutputStream();
@@ -739,6 +1063,28 @@ public class TestByteChunk {
         @Override
         public String toString() {
             return data.toString(StandardCharsets.ISO_8859_1);
+        }
+    }
+
+
+    /*
+     * Calculates the hash code of the chunk, which caches it, before writing the data. The hash code has to be the
+     * one for the content of the chunk at the time of the call.
+     */
+    private static class HashingSink extends Sink {
+
+        private ByteChunk bc;
+
+        @Override
+        public void realWriteBytes(byte[] buf, int off, int len) {
+            Assert.assertEquals(bc.hash(), bc.hashCode());
+            super.realWriteBytes(buf, off, len);
+        }
+
+        @Override
+        public void realWriteBytes(ByteBuffer from) {
+            Assert.assertEquals(bc.hash(), bc.hashCode());
+            super.realWriteBytes(from);
         }
     }
 }

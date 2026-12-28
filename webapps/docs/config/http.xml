@@ -532,7 +532,7 @@
     <attribute name="connectionTimeout" required="false">
       <p>The number of milliseconds this <strong>Connector</strong> will wait,
       after accepting a connection, for the request URI line to be
-      presented. Use a value of -1 to indicate no (i.e. infinite) timeout.
+      presented. Use a value of 0 or -1 to indicate no (i.e. infinite) timeout.
       The default value is 60000 (i.e. 60 seconds) but note that the standard
       server.xml that ships with Tomcat sets this to 20000 (i.e. 20 seconds).
       Unless <strong>disableUploadTimeout</strong> is set to <code>false</code>,
@@ -555,9 +555,10 @@
       <li><code>immediately</code> - an intermediate 100 status response
       will be returned as soon as practical</li>
       <li><code>onRead</code> - an intermediate 100 status
-      response will be returned only when the Servlet reads the request body,
-      allowing the servlet to inspect the headers and possibly respond
-      before the user agent sends a possibly large request body.</li>
+      response will be returned only when the Servlet reads the request body or
+      registers a <code>ReadListener</code>, allowing the servlet to inspect the
+      headers and possibly respond before the user agent sends a possibly large
+      request body.</li>
       </ul>
       </p>
     </attribute>
@@ -930,29 +931,11 @@
         <p>This is equivalent to standard attribute
         <strong>connectionTimeout</strong>.</p>
       </attribute>
-      <attribute name="socket.performanceConnectionTime" required="false">
-        <p>(int)The first value for the performance settings. See
-        <a href="https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/net/Socket.html#setPerformancePreferences(int,int,int)">Socket Performance Options</a>.
-        All three performance attributes must be set else the JVM defaults will
-        be used for all three.</p>
-      </attribute>
-      <attribute name="socket.performanceLatency" required="false">
-        <p>(int)The second value for the performance settings. See
-        <a href="https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/net/Socket.html#setPerformancePreferences(int,int,int)">Socket Performance Options</a>.
-        All three performance attributes must be set else the JVM defaults will
-        be used for all three.</p>
-      </attribute>
-      <attribute name="socket.performanceBandwidth" required="false">
-        <p>(int)The third value for the performance settings. See
-        <a href="https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/net/Socket.html#setPerformancePreferences(int,int,int)">Socket Performance Options</a>.
-        All three performance attributes must be set else the JVM defaults will
-        be used for all three.</p>
-      </attribute>
       <attribute name="socket.unlockTimeout" required="false">
         <p>(int) The timeout for a socket unlock. When a connector is stopped,
         it will try to release the acceptor thread by opening a connector to
         itself. The default value is <code>250</code> and the value is in
-        milliseconds. This vaoue must be positive. Negative or zero values will
+        milliseconds. This value must be positive. Negative or zero values will
         be ignored.</p>
       </attribute>
     </attributes>
@@ -1052,9 +1035,9 @@
         <code>buffer size = read buffer size + write buffer size</code><br/>
         SecureNioXChannel <code>buffer size = application read buffer size +
         application write buffer size + twice the max SNI parse size</code>.
-        If the maximum memory as reported by the runtime is greater than
-        1GB, then the pool size value is the memory divided by the buffer
-        size. Otherwise, it will be 0.
+        If the maximum memory as reported by the runtime is 2GB or more, then
+        the pool size value is one thirty-second of that memory divided by the
+        buffer size. Otherwise, it will be 0.
         </p>
       </attribute>
 
@@ -1534,7 +1517,14 @@
       used.</p>
     </attribute>
 
-    <attribute name="ocspVerify" required="false">
+    <attribute name="ocspTimeout" required="false">
+      <p>The timeout, in milliseconds, used for OCSP requests when certificate
+      verification is performed by OpenSSL.</p>
+      <p>If not specified, the default value of <code>15000</code> (15 seconds)
+      will be used.</p>
+    </attribute>
+
+    <attribute name="ocspVerifyFlags" required="false">
       <p>Configures the verification flags passed to
       <code>OCSP_basic_verify</code> when using OCSP checks with an OpenSSL
       based TLS implementation. This attribute has no effect if a JSSE based TLS
@@ -1861,7 +1851,7 @@
       <p>The type of keystore file to be used for the server certificate.
       If not specified, the value of the system property
       <code>javax.net.ssl.keyStoreType</code> is used. If neither this attribute
-      nor the system property are set, a default value of "<code>JKS</code>". is
+      nor the system property are set, a default value of "<code>JKS</code>" is
       used. See the notes on <a href="#Key_store_types">key store types</a>
       below.</p>
     </attribute>

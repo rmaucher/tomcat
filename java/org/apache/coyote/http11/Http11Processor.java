@@ -709,22 +709,6 @@ public class Http11Processor extends AbstractProcessor {
             prepareExpectation(headers);
         }
 
-        // Check user-agent header
-        Pattern restrictedUserAgents = protocol.getRestrictedUserAgentsPattern();
-        if (restrictedUserAgents != null && (http11 || keepAlive)) {
-            MessageBytes userAgentValueMB = headers.getValue("user-agent");
-            // Check in the restricted list, and adjust the http11
-            // and keepAlive flags accordingly
-            if (userAgentValueMB != null && !userAgentValueMB.isNull()) {
-                String userAgentValue = userAgentValueMB.toString();
-                if (restrictedUserAgents.matcher(userAgentValue).matches()) {
-                    http11 = false;
-                    keepAlive = false;
-                }
-            }
-        }
-
-
         // Check host header
         MessageBytes hostValueMB = null;
         try {
@@ -839,6 +823,21 @@ public class Http11Processor extends AbstractProcessor {
         // Match host name with SNI if required
         if (!protocol.checkSni(socketWrapper.getSniHostName(), request.serverName().toString())) {
             badRequest("http11processor.request.sni");
+        }
+
+        // Check user-agent header after the request checks as it only changes how the response is sent
+        Pattern restrictedUserAgents = protocol.getRestrictedUserAgentsPattern();
+        if (restrictedUserAgents != null && (http11 || keepAlive)) {
+            MessageBytes userAgentValueMB = headers.getValue("user-agent");
+            // Check in the restricted list, and adjust the http11
+            // and keepAlive flags accordingly
+            if (userAgentValueMB != null && !userAgentValueMB.isNull()) {
+                String userAgentValue = userAgentValueMB.toString();
+                if (restrictedUserAgents.matcher(userAgentValue).matches()) {
+                    http11 = false;
+                    keepAlive = false;
+                }
+            }
         }
 
         if (!getErrorState().isIoAllowed()) {
@@ -988,8 +987,8 @@ public class Http11Processor extends AbstractProcessor {
 
         long contentLength = response.getContentLengthLong();
         boolean connectionClosePresent = isConnectionToken(headers, Constants.CLOSE);
-        if (http11 && entityBody && response.getTrailerFields() != null) {
-            // If trailer fields are set, always use chunking
+        if (http11 && entityBody && sendfileData == null && response.getTrailerFields() != null) {
+            // If trailer fields are set, always use chunking. Sendfile writes the body without chunk framing.
             outputBuffer.addActiveFilter(outputFilters[Constants.CHUNKED_FILTER]);
             contentDelimitation = true;
             headers.addValue(Constants.TRANSFERENCODING).setString(Constants.CHUNKED);
@@ -1379,6 +1378,10 @@ public class Http11Processor extends AbstractProcessor {
         writeHeaders(HttpServletResponse.SC_EARLY_HINTS, response.getMimeHeaders());
         outputBuffer.writeHeaders();
         outputBuffer.resetHeaderBuffer();
+        // Send the hints now rather than with the final response
+        if (outputBuffer.flushBuffer(true)) {
+            throw new IOException(sm.getString("iob.failedwrite"));
+        }
     }
 
 

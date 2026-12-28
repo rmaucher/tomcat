@@ -357,7 +357,7 @@ public class Util {
                 } catch (ReflectiveOperationException | IllegalArgumentException | SecurityException |
                         NamingException e) {
                     throw new DeploymentException(
-                            sm.getString("pojoMethodMapping.invalidDecoder", decoderClazz.getName()), e);
+                            sm.getString("util.invalidDecoder", decoderClazz.getName()), e);
                 }
                 DecoderEntry entry = new DecoderEntry(getDecoderType(decoderClazz), decoderClazz);
                 result.add(entry);
@@ -420,17 +420,20 @@ public class Util {
             DecoderMatch decoderMatch =
                     matchDecoders(target, endpointConfig, ((WsSession) session).getInstanceManager());
             Method m = getOnMessageMethod(listener);
+            // A decoder is required unless the handler accepts the message as received
             if (!decoderMatch.getBinaryDecoders().isEmpty()) {
                 MessageHandlerResult result = new MessageHandlerResult(
                         new PojoMessageHandlerWholeBinary(listener, m, session, endpointConfig,
-                                decoderMatch.getBinaryDecoders(), new Object[1], 0, false, -1, false, -1),
+                                decoderMatch.getBinaryDecoders(), new Object[1], 0, false, -1, false, -1,
+                                !target.isAssignableFrom(ByteBuffer.class)),
                         MessageHandlerResultType.BINARY);
                 results.add(result);
             }
             if (!decoderMatch.getTextDecoders().isEmpty()) {
                 MessageHandlerResult result = new MessageHandlerResult(
                         new PojoMessageHandlerWholeText(listener, m, session, endpointConfig,
-                                decoderMatch.getTextDecoders(), new Object[1], 0, false, -1, -1),
+                                decoderMatch.getTextDecoders(), new Object[1], 0, false, -1, -1,
+                                !target.isAssignableFrom(String.class)),
                         MessageHandlerResultType.TEXT);
                 results.add(result);
             }
@@ -616,7 +619,8 @@ public class Util {
                         // more decoders can be matched
                         break;
                     } else {
-                        throw new IllegalArgumentException(sm.getString("util.unknownDecoderType"));
+                        throw new IllegalArgumentException(
+                                sm.getString("util.unknownDecoderType", decoderEntry.decoderClazz().getName()));
                     }
                 }
             }

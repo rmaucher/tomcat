@@ -18,6 +18,7 @@ package org.apache.tomcat.util.net;
 
 import java.io.EOFException;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.channels.SelectionKey;
@@ -110,6 +111,19 @@ public class SecureNioChannel extends NioChannel {
     public void reset(SocketChannel channel, NioSocketWrapper socketWrapper) throws IOException {
         super.reset(channel, socketWrapper);
         sslEngine = null;
+        if (netInBuffer.capacity() > netOutBuffer.capacity()) {
+            /*
+             * The network buffers are the same size unless the input buffer was expanded to read the client hello. Few
+             * connections require that so don't retain the larger buffer.
+             */
+            ByteBuffer expandedBuffer = netInBuffer;
+            if (expandedBuffer.isDirect()) {
+                netInBuffer = ByteBuffer.allocateDirect(netOutBuffer.capacity());
+                ByteBufferUtils.cleanDirectBuffer(expandedBuffer);
+            } else {
+                netInBuffer = ByteBuffer.allocate(netOutBuffer.capacity());
+            }
+        }
         if (channel != null) {
             sniComplete = false;
             handshakeComplete = false;
@@ -259,6 +273,21 @@ public class SecureNioChannel extends NioChannel {
     }
 
 
+    /*
+     * Returns a view of the data received so far that is limited to the amount of data that may be used to read the
+     * client hello. The network input buffer may be larger than that if an earlier connection used this channel. The
+     * limit must not depend on that else the SSLHostConfig selected would depend on the channel used.
+     *
+     * The initial size of the buffer is always available, even if sniParseLimit is smaller.
+     */
+    private ByteBuffer getClientHelloBuffer() {
+        int size = Math.min(netInBuffer.capacity(), Math.max(DEFAULT_NET_BUFFER_SIZE, endpoint.getSniParseLimit()));
+        ByteBuffer clientHelloBuffer = netInBuffer.slice(0, size);
+        clientHelloBuffer.position(Math.min(netInBuffer.position(), size));
+        return clientHelloBuffer;
+    }
+
+
     /**
      * Peeks at the initial network bytes to determine if the SNI extension is present and, if it is, what host name has
      * been requested. Based on the provided host name, configure the SSLEngine for this connection.
@@ -275,7 +304,7 @@ public class SecureNioChannel extends NioChannel {
             // Reached end of stream before SNI could be processed.
             return -1;
         }
-        TLSClientHelloExtractor extractor = new TLSClientHelloExtractor(netInBuffer);
+        TLSClientHelloExtractor extractor = new TLSClientHelloExtractor(getClientHelloBuffer());
 
         while (extractor.getResult() == ExtractorResult.UNDERFLOW &&
                 netInBuffer.capacity() < endpoint.getSniParseLimit()) {
@@ -288,7 +317,7 @@ public class SecureNioChannel extends NioChannel {
             if (sc.read(netInBuffer) < 0) {
                 return -1;
             }
-            extractor = new TLSClientHelloExtractor(netInBuffer);
+            extractor = new TLSClientHelloExtractor(getClientHelloBuffer());
         }
 
         String hostName = null;
@@ -376,6 +405,7 @@ public class SecureNioChannel extends NioChannel {
      * @param timeout - timeout in milliseconds for each socket operation, zero or less means no timeout
      *
      * @throws IOException            - if an IO exception occurs or if application or network buffers contain data
+     * @throws InterruptedIOException - if the thread is interrupted while waiting for a socket operation
      * @throws SocketTimeoutException - if a socket operation timed out
      */
     @SuppressWarnings("null") // key cannot be null
@@ -419,6 +449,14 @@ public class SecureNioChannel extends NioChannel {
                             key.interestOps(hsStatus); // null warning suppressed
                         }
                         int keyCount = timeout > 0 ? selector.select(timeout) : selector.select();
+                        if (Thread.currentThread().isInterrupted()) {
+                            /*
+                             * Once the thread has been interrupted, every call to select() returns at once. If the
+                             * handshake were to continue, this loop would spin until the client responded.
+                             */
+                            throw new InterruptedIOException(
+                                    sm.getString("channel.nio.ssl.interruptedDuringHandshake"));
+                        }
                         if (keyCount == 0 && timeout > 0 &&
                                 ((System.nanoTime() - now) >= TimeUnit.MILLISECONDS.toNanos(timeout))) {
                             throw new SocketTimeoutException(sm.getString("channel.nio.ssl.timeoutDuringHandshake"));
@@ -653,15 +691,18 @@ public class SecureNioChannel extends NioChannel {
 
         // read from the network
         int netread = sc.read(netInBuffer);
-        // Records received before the EOF must still be unwrapped, a client may send its request and then half-close.
-        if (netread == -1 && netInBuffer.position() == 0) {
-            return -1;
-        }
 
         // the data read
         int read = 0;
+        // set once the client has closed the TLS connection for input
+        boolean inboundClosed = false;
         // the SSL engine result
         SSLEngineResult unwrap;
+        /*
+         * Always unwrap, even at EOF with nothing in netInBuffer. A client may send its request and then half-close so
+         * records received before the EOF must still be unwrapped. An OpenSSL based engine consumes all the input it
+         * is given so it may also hold records, including some received with the end of the handshake.
+         */
         do {
             // prepare the buffer
             netInBuffer.flip();
@@ -720,21 +761,23 @@ public class SecureNioChannel extends NioChannel {
                         throw new IOException(sm.getString("channel.nio.ssl.unwrapFailNoRoom", unwrap.getStatus()));
                     }
                 }
-            } else if (unwrap.getStatus() == Status.CLOSED && netInBuffer.position() == 0 &&
-                    (read > 0 || netread == -1)) {
+            } else if (unwrap.getStatus() == Status.CLOSED && netInBuffer.position() == 0) {
                 // Clean TLS close on input side. Any application data read is
                 // returned. Can't tell if the client closed the connection
                 // mid-request or if the client is performing a half-close after
                 // a complete request. Assume it is a half-close and allow
                 // processing to continue. If the connection has been closed
                 // mid-request then the next attempt to read will trigger an
-                // EOF.
+                // EOF, whether or not the client has also closed the socket.
+                // An OpenSSL based engine may return data along with the close.
+                read += unwrap.bytesProduced();
+                inboundClosed = true;
             } else {
                 // Something else went wrong
                 throw new IOException(sm.getString("channel.nio.ssl.unwrapFail", unwrap.getStatus()));
             }
         } while (netInBuffer.position() != 0); // continue unwrapping as long as the input buffer has stuff
-        return (read == 0 && netread == -1) ? -1 : read;
+        return (read == 0 && (netread == -1 || inboundClosed)) ? -1 : read;
     }
 
     private static long remaining(ByteBuffer[] dsts, int offset, int length) {
@@ -759,16 +802,15 @@ public class SecureNioChannel extends NioChannel {
 
         // read from the network
         int netread = sc.read(netInBuffer);
-        // Records received before the EOF must still be unwrapped, a client may send its request and then half-close.
-        if (netread == -1 && netInBuffer.position() == 0) {
-            return -1;
-        }
 
         // the data read
         int read = 0;
+        // set once the client has closed the TLS connection for input
+        boolean inboundClosed = false;
         // the SSL engine result
         SSLEngineResult unwrap;
         OverflowState overflowState = OverflowState.NONE;
+        // Always unwrap, even at EOF with nothing in netInBuffer. See read(ByteBuffer).
         do {
             if (overflowState == OverflowState.PROCESSING) {
                 overflowState = OverflowState.DONE;
@@ -854,17 +896,33 @@ public class SecureNioChannel extends NioChannel {
                         overflowState = OverflowState.PROCESSING;
                     }
                 }
-            } else if (unwrap.getStatus() == Status.CLOSED && netInBuffer.position() == 0 &&
-                    (read > 0 || netread == -1)) {
+            } else if (unwrap.getStatus() == Status.CLOSED && netInBuffer.position() == 0) {
                 // Clean TLS close. Return any data read; the EOF is reported once there is none.
+                // An OpenSSL based engine may return data along with the close.
+                read += unwrap.bytesProduced();
+                if (overflowState == OverflowState.DONE) {
+                    // Remove the data read into the overflow buffer
+                    read -= getBufHandler().getReadBuffer().position();
+                }
+                inboundClosed = true;
             } else {
                 // Something else went wrong
                 throw new IOException(sm.getString("channel.nio.ssl.unwrapFail", unwrap.getStatus()));
             }
         } while ((netInBuffer.position() != 0 || overflowState == OverflowState.PROCESSING) &&
                 overflowState != OverflowState.DONE);
-        // Data may have been spilled into the socket read buffer
-        return (read == 0 && netread == -1 && overflowState == OverflowState.NONE) ? -1 : read;
+        if (read == 0) {
+            if (inboundClosed) {
+                // Clean TLS close. Report the EOF unless this read spilled data into the socket read buffer.
+                if (overflowState == OverflowState.NONE || getBufHandler().getReadBuffer().position() == 0) {
+                    return -1;
+                }
+            } else if (netread == -1 && overflowState == OverflowState.NONE) {
+                // After an overflow, data may have been spilled and there may be more records to unwrap
+                return -1;
+            }
+        }
+        return read;
     }
 
     /**

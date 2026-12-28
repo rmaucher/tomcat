@@ -1177,8 +1177,8 @@ public class DefaultServlet extends HttpServlet {
                 if (debug > 0) {
                     log("DefaultServlet.serveFile:  contentType='" + contentType + "'");
                 }
-                // Don't override a previously set content type
-                if (response.getContentType() == null) {
+                // Don't override a previously set content type unless this is an error page
+                if (isError || response.getContentType() == null) {
                     response.setContentType(contentType);
                 }
             }
@@ -1850,24 +1850,25 @@ public class DefaultServlet extends HttpServlet {
 
         StringBuilder sb = new StringBuilder();
 
+        String directoryWebappPath = resource.getWebappPath();
+
         sb.append("<?xml version=\"1.0\"?>");
         sb.append("<listing ");
         sb.append(" contextPath='");
         sb.append(Escape.xml(contextPath));
         sb.append('\'');
         sb.append(" directory='");
-        sb.append(Escape.xml(resource.getName()));
+        sb.append(Escape.xml(directoryWebappPath));
         sb.append("' ");
-        sb.append(" hasParent='").append(!resource.getName().equals("/"));
+        sb.append(" hasParent='").append(!directoryWebappPath.equals("/"));
         sb.append("'>");
 
         sb.append("<entries>");
 
-        String[] entries = resources.list(resource.getWebappPath());
+        String[] entries = resources.list(directoryWebappPath);
 
         // rewriteUrl(contextPath) is expensive. cache result for later reuse
         String rewrittenContextPath = rewriteUrl(contextPath);
-        String directoryWebappPath = resource.getWebappPath();
 
         for (String entry : entries) {
 
@@ -2086,8 +2087,10 @@ public class DefaultServlet extends HttpServlet {
             sb.append("<td align=\"left\">&nbsp;&nbsp;\r\n");
             sb.append("<a href=\"");
             sb.append(rewrittenContextPath);
-            sb.append(rewriteUrl(childResource.getWebappPath()));
-            if (childResource.isDirectory()) {
+            String childWebappPath = childResource.getWebappPath();
+            sb.append(rewriteUrl(childWebappPath));
+            // Only cached resources lack the trailing '/' for a directory
+            if (childResource.isDirectory() && !childWebappPath.endsWith("/")) {
                 sb.append('/');
             }
             sb.append("\"><tt>");
@@ -2349,7 +2352,8 @@ public class DefaultServlet extends HttpServlet {
                 (Boolean.TRUE.equals(request.getAttribute(Globals.SENDFILE_SUPPORTED_ATTR))) &&
                 (request.getClass().getName().equals("org.apache.catalina.connector.RequestFacade")) &&
                 (response.getClass().getName().equals("org.apache.catalina.connector.ResponseFacade")) &&
-                resource.isFile() && ((canonicalPath = resource.getCanonicalPath()) != null)) {
+                response.getTrailerFields() == null && resource.isFile() &&
+                ((canonicalPath = resource.getCanonicalPath()) != null)) {
             request.setAttribute(Globals.SENDFILE_FILENAME_ATTR, canonicalPath);
             if (range == null) {
                 request.setAttribute(Globals.SENDFILE_FILE_START_ATTR, Long.valueOf(0L));

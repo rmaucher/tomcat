@@ -174,6 +174,7 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
     private boolean isOutboundDone;
     private boolean engineClosed;
     private boolean sendHandshakeError = false;
+    private String handshakeError = null;
 
     private final boolean clientMode;
     private final String fallbackApplicationProtocol;
@@ -297,7 +298,9 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
     private int writeEncryptedData(final long networkBIO, final ByteBuffer src) throws SSLException {
         clearLastError();
         final int pos = src.position();
-        final int len = src.remaining();
+        final int limit = src.limit();
+        // There may be more than one packet. Any data that is not written remains in the source buffer.
+        final int len = Math.min(limit - pos, MAX_ENCRYPTED_PACKET_LENGTH);
         if (src.isDirect()) {
             final long addr = Buffer.address(src) + pos;
             final int netWrote = SSL.writeToBIO(networkBIO, addr, len);
@@ -312,7 +315,10 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
             try {
                 final long addr = Buffer.address(buf);
 
+                src.limit(pos + len);
+
                 buf.put(src);
+                src.limit(limit);
 
                 final int netWrote = SSL.writeToBIO(networkBIO, addr, len);
                 if (netWrote <= 0) {
@@ -483,7 +489,7 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
                 continueHandshake();
             }
 
-            return new SSLEngineResult(getEngineStatus(), getHandshakeStatus(), 0, bytesProduced);
+            return new SSLEngineResult(getWrapStatus(), getHandshakeStatus(), 0, bytesProduced);
         }
 
         // There was no pending data in the network BIO -- encrypt any application data
@@ -520,11 +526,11 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
                         throw new SSLException(e);
                     }
 
-                    return new SSLEngineResult(getEngineStatus(), getHandshakeStatus(), bytesConsumed, bytesProduced);
+                    return new SSLEngineResult(getWrapStatus(), getHandshakeStatus(), bytesConsumed, bytesProduced);
                 }
             }
         }
-        return new SSLEngineResult(getEngineStatus(), getHandshakeStatus(), bytesConsumed, bytesProduced);
+        return new SSLEngineResult(getWrapStatus(), getHandshakeStatus(), bytesConsumed, bytesProduced);
     }
 
     @Override
@@ -569,12 +575,10 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
             return new SSLEngineResult(getEngineStatus(), SSLEngineResult.HandshakeStatus.NEED_WRAP, 0, 0);
         }
 
-        int len = src.remaining();
-
-        // protect against protocol overflow attack vector
-        if (len > MAX_ENCRYPTED_PACKET_LENGTH) {
+        // The handshake failed and the peer has been informed. OpenSSL will not process any further data.
+        if (!handshakeFinished && handshakeError != null) {
             shutdown();
-            throw new SSLException(sm.getString("engine.oversizedPacket"));
+            throw new SSLException(handshakeError);
         }
 
         // Write encrypted data to network BIO
@@ -651,7 +655,9 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
             receivedShutdown = true;
             closeInbound();
         }
-        if (bytesProduced == 0 && (written == 0 || (written > 0 && !src.hasRemaining() && handshakeFinished))) {
+        // Once the close_notify from the peer has been processed there is no more data to wait for
+        if (bytesProduced == 0 && !isInboundDone &&
+                (written == 0 || (written > 0 && !src.hasRemaining() && handshakeFinished))) {
             return new SSLEngineResult(SSLEngineResult.Status.BUFFER_UNDERFLOW, getHandshakeStatus(), written, 0);
         } else {
             return new SSLEngineResult(getEngineStatus(), getHandshakeStatus(), written, bytesProduced);
@@ -958,6 +964,7 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
     }
 
     private synchronized void renegotiate() throws SSLException {
+        handshakeError = null;
         clearLastError();
         int code;
         if (SSL.getVersion(state.ssl).equals(Constants.SSL_PROTO_TLSv1_3)) {
@@ -988,6 +995,10 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
             // Many errors can occur during handshake and need to be reported
             if (!handshakeFinished) {
                 sendHandshakeError = true;
+                // Later errors are likely to be a consequence of the first
+                if (handshakeError == null) {
+                    handshakeError = sslError;
+                }
             } else {
                 throw new SSLException(sslError);
             }
@@ -1028,6 +1039,18 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
 
     private SSLEngineResult.Status getEngineStatus() {
         return engineClosed ? SSLEngineResult.Status.CLOSED : SSLEngineResult.Status.OK;
+    }
+
+    /*
+     * Receiving a close_notify from the peer only closes this engine for input. TLS 1.3 allows this side to continue to
+     * send data, RFC 8446 section 6.1. Earlier versions require that any pending writes are discarded, RFC 5246 section
+     * 7.2.1, so for those the engine is closed for output as well.
+     */
+    private SSLEngineResult.Status getWrapStatus() {
+        if (handshakeFinished && !isOutboundDone && Constants.SSL_PROTO_TLSv1_3.equals(version)) {
+            return SSLEngineResult.Status.OK;
+        }
+        return getEngineStatus();
     }
 
     @Override

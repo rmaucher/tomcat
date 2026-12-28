@@ -1359,12 +1359,15 @@ public class Request implements HttpServletRequest {
 
         // Convert a request-relative path to a context-relative one
         String servletPath = (String) getAttribute(RequestDispatcher.INCLUDE_SERVLET_PATH);
+        String pathInfo;
         if (servletPath == null) {
             servletPath = getServletPath();
+            pathInfo = getPathInfo();
+        } else {
+            pathInfo = (String) getAttribute(RequestDispatcher.INCLUDE_PATH_INFO);
         }
 
         // Add the path info, if there is any
-        String pathInfo = getPathInfo();
         String requestPath;
 
         if (pathInfo == null) {
@@ -2566,10 +2569,9 @@ public class Request implements HttpServletRequest {
                 mce = new MultipartConfigElement(null, connector.getMaxPostSize(), connector.getMaxPostSize(),
                         connector.getMaxPostSize());
             } else {
+                // Not cached so the result does not depend on the order of the getPart() and getParameter() calls
                 if (explicit) {
-                    partsParseException = new IllegalStateException(sm.getString("coyoteRequest.noMultipartConfig"));
-                } else {
-                    parts = Collections.emptyList();
+                    throw new IllegalStateException(sm.getString("coyoteRequest.noMultipartConfig"));
                 }
                 return;
             }

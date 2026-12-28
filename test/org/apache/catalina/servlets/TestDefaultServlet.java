@@ -26,6 +26,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.text.SimpleDateFormat;
 import java.util.Arrays;
@@ -38,6 +39,8 @@ import java.util.TimeZone;
 
 import jakarta.servlet.ServletOutputStream;
 import jakarta.servlet.WriteListener;
+import jakarta.servlet.http.HttpServlet;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
 import org.junit.Assert;
@@ -49,6 +52,7 @@ import org.apache.catalina.Wrapper;
 import org.apache.catalina.startup.SimpleHttpClient;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
+import org.apache.catalina.webresources.StandardRoot;
 import org.apache.coyote.http11.AbstractHttp11Protocol;
 import org.apache.tomcat.util.buf.ByteChunk;
 import org.apache.tomcat.util.descriptor.web.ErrorPage;
@@ -911,6 +915,45 @@ public class TestDefaultServlet extends TomcatBaseTest {
         Assert.assertEquals("It is 404.html", client.getResponseBody());
     }
 
+    @Test
+    public void testCustomErrorPageContentType() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        File appDir = new File("test/webapp");
+        Context ctxt = tomcat.addContext("", appDir.getAbsolutePath());
+        Tomcat.addServlet(ctxt, "default", DefaultServlet.class.getName());
+        ctxt.addServletMapping("/", "default");
+        Tomcat.addServlet(ctxt, "json", new JsonErrorServlet());
+        ctxt.addServletMapping("/json", "json");
+        ctxt.addMimeMapping("html", "text/html");
+        ErrorPage ep = new ErrorPage();
+        ep.setErrorCode(404);
+        ep.setLocation("/404.html");
+        ctxt.addErrorPage(ep);
+
+        tomcat.start();
+
+        ByteChunk out = new ByteChunk();
+        Map<String,List<String>> resHeaders = new HashMap<>();
+        int rc = getUrl("http://localhost:" + getPort() + "/json", out, resHeaders);
+        Assert.assertEquals(HttpServletResponse.SC_NOT_FOUND, rc);
+        Assert.assertEquals("It is 404.html", out.toString());
+        // The type of the error page, not the type set for the response that failed
+        Assert.assertTrue(getSingleHeader("Content-Type", resHeaders), getSingleHeader("Content-Type", resHeaders)
+                .startsWith("text/html"));
+    }
+
+    private static class JsonErrorServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws IOException {
+            resp.setContentType("application/json");
+            resp.sendError(HttpServletResponse.SC_NOT_FOUND);
+        }
+    }
+
     /*
      * Test what happens if a custom 404 page is configured,
      * but its file is actually missing.
@@ -1053,6 +1096,45 @@ public class TestDefaultServlet extends TomcatBaseTest {
     }
 
     @Test
+    public void testXmlDirectoryListingDirectory() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        File appDir = new File(getTemporaryDirectory(), "xml-listing");
+        File subDir = new File(appDir, "sub");
+        Assert.assertTrue(subDir.mkdirs());
+        File webInfDir = new File(appDir, "WEB-INF");
+        Assert.assertTrue(webInfDir.mkdirs());
+        addDeleteOnTearDown(appDir);
+        try (Writer w = new OutputStreamWriter(new FileOutputStream(new File(webInfDir, "listing.xsl")),
+                StandardCharsets.UTF_8)) {
+            w.write("<?xml version=\"1.0\"?>" +
+                    "<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">" +
+                    "<xsl:output method=\"text\"/>" +
+                    "<xsl:template match=\"listing\">" +
+                    "[<xsl:value-of select=\"@directory\"/>][<xsl:value-of select=\"@hasParent\"/>]" +
+                    "</xsl:template>" +
+                    "</xsl:stylesheet>");
+        }
+
+        Context ctxt = tomcat.addContext("", appDir.getAbsolutePath());
+
+        Wrapper defaultServlet = Tomcat.addServlet(ctxt, "default", new DefaultServlet());
+        defaultServlet.addInitParameter("listings", "true");
+        defaultServlet.addInitParameter("contextXsltFile", "/WEB-INF/listing.xsl");
+
+        ctxt.addServletMapping("/", "default");
+
+        tomcat.start();
+
+        // Same directory and parent as the HTML listing
+        ByteChunk out = getUrl("http://localhost:" + getPort() + "/");
+        Assert.assertEquals("[/][false]", out.toString());
+
+        out = getUrl("http://localhost:" + getPort() + "/sub/");
+        Assert.assertEquals("[/sub/][true]", out.toString());
+    }
+
+    @Test
     public void testDirectoryListing() throws Exception {
         Tomcat tomcat = getTomcatInstance();
 
@@ -1097,6 +1179,40 @@ public class TestDefaultServlet extends TomcatBaseTest {
         client.connect();
         client.processRequest(true);
         Assert.assertEquals(HttpServletResponse.SC_OK, client.getStatusCode());
+    }
+
+    @Test
+    public void testDirectoryListingSubDirectoryLinkCacheEnabled() throws Exception {
+        doTestDirectoryListingSubDirectoryLink(true);
+    }
+
+    @Test
+    public void testDirectoryListingSubDirectoryLinkCacheDisabled() throws Exception {
+        doTestDirectoryListingSubDirectoryLink(false);
+    }
+
+    private void doTestDirectoryListingSubDirectoryLink(boolean cachingAllowed) throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        File appDir = new File("test/webapp");
+        Context ctxt = tomcat.addContext("", appDir.getAbsolutePath());
+        StandardRoot resources = new StandardRoot(ctxt);
+        resources.setCachingAllowed(cachingAllowed);
+        ctxt.setResources(resources);
+
+        Wrapper defaultServlet = Tomcat.addServlet(ctxt, "default", new DefaultServlet());
+        defaultServlet.addInitParameter("listings", "true");
+
+        ctxt.addServletMapping("/", "default");
+
+        tomcat.start();
+
+        ByteChunk out = getUrl("http://localhost:" + getPort() + "/");
+        String body = out.toString();
+        Assert.assertTrue(body, body.contains("<a href=\"/bug43nnn/\">"));
+        Assert.assertFalse(body, body.contains("<a href=\"/bug43nnn//\">"));
+        // Files must not gain a trailing slash
+        Assert.assertTrue(body, body.contains("<a href=\"/index.html\">"));
     }
 
     @Test

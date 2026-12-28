@@ -1894,29 +1894,13 @@ public class TestHttp11Processor extends TomcatBaseTest {
      */
     @Test
     public void testBlockingReadTimeoutStartsAtRead() throws Exception {
-        Tomcat tomcat = getTomcatInstance();
-        tomcat.getConnector().setProperty("connectionTimeout", "3000");
-
-        Context ctx = getProgrammaticRootContext();
         CountDownLatch reading = new CountDownLatch(1);
-        Tomcat.addServlet(ctx, "SlowReader", new SlowReaderServlet(3500, reading));
-        ctx.addServletMapping("/foo", "SlowReader");
-
-        tomcat.start();
+        startBlockingTimeoutTest(new SlowReaderServlet(3500, reading));
 
         try (Socket socket = new Socket("localhost", getPort())) {
             socket.setSoTimeout(10000);
-            // @formatter:off
-            String request =
-                    "POST /foo HTTP/1.1" + CRLF +
-                    "Host: localhost:" + getPort() + CRLF +
-                    "Content-Length: 5" + CRLF +
-                    "Connection: close" + CRLF +
-                    CRLF;
-            // @formatter:on
             OutputStream os = socket.getOutputStream();
-            os.write(request.getBytes(StandardCharsets.ISO_8859_1));
-            os.flush();
+            sendSlowReaderRequestHeaders(os);
 
             Assert.assertTrue(reading.await(10, TimeUnit.SECONDS));
             Thread.sleep(1500);
@@ -1936,34 +1920,93 @@ public class TestHttp11Processor extends TomcatBaseTest {
      */
     @Test
     public void testBlockingReadTimeoutSilentClient() throws Exception {
-        Tomcat tomcat = getTomcatInstance();
-        tomcat.getConnector().setProperty("connectionTimeout", "3000");
-
-        Context ctx = getProgrammaticRootContext();
         SlowReaderServlet servlet = new SlowReaderServlet(0, new CountDownLatch(1));
-        Tomcat.addServlet(ctx, "SlowReader", servlet);
-        ctx.addServletMapping("/foo", "SlowReader");
-
-        tomcat.start();
+        startBlockingTimeoutTest(servlet);
 
         try (Socket socket = new Socket("localhost", getPort())) {
             socket.setSoTimeout(15000);
-            // @formatter:off
-            String request =
-                    "POST /foo HTTP/1.1" + CRLF +
-                    "Host: localhost:" + getPort() + CRLF +
-                    "Content-Length: 5" + CRLF +
-                    "Connection: close" + CRLF +
-                    CRLF;
-            // @formatter:on
-            socket.getOutputStream().write(request.getBytes(StandardCharsets.ISO_8859_1));
-            socket.getOutputStream().flush();
+            sendSlowReaderRequestHeaders(socket.getOutputStream());
 
             readToEnd(socket.getInputStream());
         }
 
         long elapsed = servlet.getReadMillis();
         Assert.assertTrue("Read timed out after [" + elapsed + "] ms", elapsed >= 2500 && elapsed < 5500);
+    }
+
+
+    /*
+     * The time a blocking write waits for the client is measured from the start of the wait, not from the time of the
+     * previous write. The servlet starts writing after connectionTimeout has passed and the client starts reading half
+     * way through the next timeout. The network buffers are small and the response is passed to the network with a
+     * single write, so that write has to wait for the client.
+     */
+    @Test
+    public void testBlockingWriteTimeoutStartsAtWrite() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        Assert.assertTrue(tomcat.getConnector().setProperty("socket.appWriteBufSize",
+                Integer.toString(SlowWriterServlet.BODY_SIZE)));
+        Assert.assertTrue(tomcat.getConnector().setProperty("socket.txBufSize", "16384"));
+        CountDownLatch writing = new CountDownLatch(1);
+        startBlockingTimeoutTest(new SlowWriterServlet(3500, writing));
+
+        try (Socket socket = new Socket()) {
+            // Set before the connection is made so it is used from the start
+            socket.setReceiveBufferSize(8192);
+            socket.connect(new InetSocketAddress("localhost", getPort()));
+            socket.setSoTimeout(10000);
+            // @formatter:off
+            String request =
+                    "GET /foo HTTP/1.1" + CRLF +
+                    "Host: localhost:" + getPort() + CRLF +
+                    "Connection: close" + CRLF +
+                    CRLF;
+            // @formatter:on
+            OutputStream os = socket.getOutputStream();
+            os.write(request.getBytes(StandardCharsets.ISO_8859_1));
+            os.flush();
+
+            Assert.assertTrue(writing.await(10, TimeUnit.SECONDS));
+            Thread.sleep(1500);
+
+            String response = new String(readToEnd(socket.getInputStream()), StandardCharsets.ISO_8859_1);
+            int bodyStart = response.indexOf(CRLF + CRLF) + 4;
+            Assert.assertTrue(response.substring(0, bodyStart), response.startsWith("HTTP/1.1 200"));
+            Assert.assertEquals(SlowWriterServlet.BODY_SIZE, response.length() - bodyStart);
+        }
+    }
+
+
+    /*
+     * Starts Tomcat with the servlet mapped to /foo and a connectionTimeout of 3 seconds, which is also the timeout for
+     * blocking reads and writes.
+     */
+    private void startBlockingTimeoutTest(HttpServlet servlet) throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        tomcat.getConnector().setProperty("connectionTimeout", "3000");
+
+        Context ctx = getProgrammaticRootContext();
+        Tomcat.addServlet(ctx, "servlet", servlet);
+        ctx.addServletMapping("/foo", "servlet");
+
+        tomcat.start();
+    }
+
+
+    /*
+     * Sends the headers of a request with a body of 5 bytes, but not the body.
+     */
+    private void sendSlowReaderRequestHeaders(OutputStream os) throws IOException {
+        // @formatter:off
+        String request =
+                "POST /foo HTTP/1.1" + CRLF +
+                "Host: localhost:" + getPort() + CRLF +
+                "Content-Length: 5" + CRLF +
+                "Connection: close" + CRLF +
+                CRLF;
+        // @formatter:on
+        os.write(request.getBytes(StandardCharsets.ISO_8859_1));
+        os.flush();
     }
 
 
@@ -2020,6 +2063,38 @@ public class TestHttp11Processor extends TomcatBaseTest {
             done.countDown();
             resp.setContentType("text/plain");
             resp.getWriter().print("count=" + count);
+        }
+    }
+
+
+    private static class SlowWriterServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        static final int BODY_SIZE = 1024 * 1024;
+
+        private final long delay;
+        private final transient CountDownLatch writing;
+
+        SlowWriterServlet(long delay, CountDownLatch writing) {
+            this.delay = delay;
+            this.writing = writing;
+        }
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws ServletException, IOException {
+            try {
+                Thread.sleep(delay);
+            } catch (InterruptedException e) {
+                throw new ServletException(e);
+            }
+            writing.countDown();
+            resp.setContentType("text/plain");
+            // Set the content-length to avoid having to parse chunked
+            resp.setContentLength(BODY_SIZE);
+            byte[] body = new byte[BODY_SIZE];
+            Arrays.fill(body, (byte) 'x');
+            resp.getOutputStream().write(body);
         }
     }
 
@@ -2201,6 +2276,109 @@ public class TestHttp11Processor extends TomcatBaseTest {
 
 
     @Test
+    public void testRestrictedUserAgentChunked() throws Exception {
+        doTestRestrictedUserAgentChunked("OldAgent/1.0", true);
+    }
+
+
+    @Test
+    public void testRestrictedUserAgentChunkedOtherAgent() throws Exception {
+        doTestRestrictedUserAgentChunked("NewAgent/1.0", false);
+    }
+
+
+    private void doTestRestrictedUserAgentChunked(String userAgent, boolean restricted) throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        Assert.assertTrue(tomcat.getConnector().setProperty("restrictedUserAgents", ".*OldAgent.*"));
+
+        // No file system docBase required
+        Context ctx = getProgrammaticRootContext();
+
+        Tomcat.addServlet(ctx, "echo", new EchoBodyServlet());
+        ctx.addServletMapping("/echo", "echo");
+
+        tomcat.start();
+
+        // @formatter:off
+        String request =
+                "POST /echo HTTP/1.1" + CRLF +
+                "Host: localhost:" + getPort() + CRLF +
+                "User-Agent: " + userAgent + CRLF +
+                "Transfer-Encoding: chunked" + CRLF +
+                "Connection: close" + CRLF +
+                CRLF +
+                "5" + CRLF +
+                "hello" + CRLF +
+                "0" + CRLF +
+                CRLF;
+        // @formatter:on
+
+        Client client = new Client(tomcat.getConnector().getLocalPort());
+        client.setRequest(new String[] { request });
+
+        client.connect();
+        client.processRequest();
+
+        Assert.assertTrue(client.getResponseLine(), client.isResponse200());
+        List<String> headers = client.getResponseHeaders();
+        Assert.assertTrue(headers.toString(), headers.contains("Connection: close"));
+        if (restricted) {
+            // No HTTP/1.1 response features for a restricted user agent
+            Assert.assertFalse(headers.toString(), headers.contains("Transfer-Encoding: chunked"));
+            Assert.assertEquals("hello", client.getResponseBody());
+        } else {
+            Assert.assertTrue(client.getResponseBody(), client.getResponseBody().contains("hello"));
+        }
+    }
+
+
+    @Test
+    public void testRestrictedUserAgentNoHostHttp11() throws Exception {
+        doTestRestrictedUserAgentNoHost("HTTP/1.1", true);
+    }
+
+
+    @Test
+    public void testRestrictedUserAgentNoHostHttp10() throws Exception {
+        doTestRestrictedUserAgentNoHost("HTTP/1.0", false);
+    }
+
+
+    private void doTestRestrictedUserAgentNoHost(String protocol, boolean expect400) throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        Assert.assertTrue(tomcat.getConnector().setProperty("restrictedUserAgents", ".*OldAgent.*"));
+
+        // No file system docBase required
+        Context ctx = getProgrammaticRootContext();
+
+        Tomcat.addServlet(ctx, "TesterServlet", new TesterServlet());
+        ctx.addServletMapping("/foo", "TesterServlet");
+
+        tomcat.start();
+
+        // @formatter:off
+        String request =
+                "GET /foo " + protocol + CRLF +
+                "User-Agent: OldAgent/1.0" + CRLF +
+                "Connection: close" + CRLF +
+                CRLF;
+        // @formatter:on
+
+        Client client = new Client(tomcat.getConnector().getLocalPort());
+        client.setRequest(new String[] { request });
+
+        client.connect();
+        client.processRequest();
+
+        if (expect400) {
+            Assert.assertTrue(client.getResponseLine(), client.isResponse400());
+        } else {
+            Assert.assertTrue(client.getResponseLine(), client.isResponse200());
+        }
+    }
+
+
+    @Test
     public void test100ContinueWithNoAck() throws Exception {
         Tomcat tomcat = getTomcatInstance();
 
@@ -2241,6 +2419,104 @@ public class TestHttp11Processor extends TomcatBaseTest {
         client.processRequest(false);
 
         Assert.assertTrue(client.isResponse200());
+    }
+
+
+    @Test
+    public void test100ContinueWithAsyncRead() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        Assert.assertTrue(tomcat.getConnector().setProperty("continueResponseTiming", "onRead"));
+
+        Context ctx = getProgrammaticRootContext();
+        Wrapper w = Tomcat.addServlet(ctx, "AsyncReadServlet", new AsyncReadServlet());
+        w.setAsyncSupported(true);
+        ctx.addServletMapping("/foo", "AsyncReadServlet");
+
+        tomcat.start();
+
+        // @formatter:off
+        String headers =
+                "POST /foo HTTP/1.1" + CRLF +
+                "Host: localhost:" + getPort() + CRLF +
+                "Expect: 100-continue" + CRLF +
+                "Content-Length: 10" + CRLF +
+                "Connection: close" + CRLF +
+                CRLF;
+        // @formatter:on
+
+        try (Socket socket = new Socket("localhost", getPort())) {
+            socket.setSoTimeout(5000);
+            OutputStream os = socket.getOutputStream();
+            InputStream is = socket.getInputStream();
+
+            os.write(headers.getBytes(StandardCharsets.ISO_8859_1));
+            os.flush();
+
+            // The client must not have to wait for the 100 response to time out
+            String interim = readUntil(is, CRLF + CRLF);
+            Assert.assertEquals("HTTP/1.1 100 " + CRLF + CRLF, interim);
+
+            os.write("0123456789".getBytes(StandardCharsets.ISO_8859_1));
+            os.flush();
+
+            String response = readUntil(is, null);
+            Assert.assertTrue(response, response.startsWith("HTTP/1.1 200 "));
+            Assert.assertTrue(response, response.endsWith("read=10"));
+            Assert.assertFalse(response, response.contains(" 100 "));
+        }
+    }
+
+
+    private static String readUntil(InputStream is, String end) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        int b;
+        while ((b = is.read()) != -1) {
+            baos.write(b);
+            if (end != null && new String(baos.toByteArray(), StandardCharsets.ISO_8859_1).endsWith(end)) {
+                break;
+            }
+        }
+        return new String(baos.toByteArray(), StandardCharsets.ISO_8859_1);
+    }
+
+
+    private static class AsyncReadServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doPost(HttpServletRequest req, HttpServletResponse resp) throws IOException {
+            AsyncContext async = req.startAsync();
+            ServletInputStream is = req.getInputStream();
+            is.setReadListener(new ReadListener() {
+
+                private long count;
+
+                @Override
+                public void onDataAvailable() throws IOException {
+                    byte[] buffer = new byte[1024];
+                    while (is.isReady() && !is.isFinished()) {
+                        int read = is.read(buffer);
+                        if (read > 0) {
+                            count += read;
+                        }
+                    }
+                }
+
+                @Override
+                public void onAllDataRead() throws IOException {
+                    async.getResponse().setContentType("text/plain");
+                    async.getResponse().getWriter().print("read=" + count);
+                    async.complete();
+                }
+
+                @Override
+                public void onError(Throwable t) {
+                    async.complete();
+                }
+            });
+        }
     }
 
 
@@ -2302,6 +2578,41 @@ public class TestHttp11Processor extends TomcatBaseTest {
         client.processRequest(false);
 
         Assert.assertEquals(103, client.getStatusCode());
+
+        client.readResponse(false);
+        Assert.assertEquals(HttpServletResponse.SC_OK, client.getStatusCode());
+    }
+
+    @Test
+    public void testEarlyHintsSentBeforeFinalResponse() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = getProgrammaticRootContext();
+
+        // Add servlet
+        CountDownLatch hintsRead = new CountDownLatch(1);
+        Tomcat.addServlet(ctx, "EarlyHintsServlet", new EarlyHintsServlet(false, null, hintsRead));
+        ctx.addServletMapping("/ehs", "EarlyHintsServlet");
+
+        tomcat.start();
+
+        // @formatter:off
+        String request =
+                "GET /ehs HTTP/1.1" + CRLF +
+                "Host: localhost:" + getPort() + CRLF +
+                CRLF;
+        // @formatter:on
+
+        Client client = new Client(tomcat.getConnector().getLocalPort());
+        client.setRequest(new String[] { request });
+
+        // The servlet waits for the client to read the hints before it sends the final response
+        client.connect(5000, 5000);
+        client.processRequest(false);
+
+        Assert.assertEquals(103, client.getStatusCode());
+        hintsRead.countDown();
 
         client.readResponse(false);
         Assert.assertEquals(HttpServletResponse.SC_OK, client.getStatusCode());
@@ -2413,14 +2724,20 @@ public class TestHttp11Processor extends TomcatBaseTest {
 
         private final boolean useSendError;
         private final String errorString;
+        private final transient CountDownLatch hintsRead;
 
         EarlyHintsServlet() {
             this(false, null);
         }
 
         EarlyHintsServlet(boolean useSendError, String errorString) {
+            this(useSendError, errorString, null);
+        }
+
+        EarlyHintsServlet(boolean useSendError, String errorString, CountDownLatch hintsRead) {
             this.useSendError = useSendError;
             this.errorString = errorString;
+            this.hintsRead = hintsRead;
         }
 
         @Override
@@ -2435,6 +2752,14 @@ public class TestHttp11Processor extends TomcatBaseTest {
                 }
             } else {
                 ((ResponseFacade) resp).sendEarlyHints();
+            }
+
+            if (hintsRead != null) {
+                try {
+                    hintsRead.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    throw new ServletException(e);
+                }
             }
 
             resp.setCharacterEncoding(StandardCharsets.UTF_8);

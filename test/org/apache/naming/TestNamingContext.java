@@ -16,9 +16,13 @@
  */
 package org.apache.naming;
 
+import java.util.HashMap;
 import java.util.Hashtable;
+import java.util.Map;
 
 import javax.naming.Context;
+import javax.naming.NameClassPair;
+import javax.naming.NamingEnumeration;
 import javax.naming.NamingException;
 
 import org.junit.After;
@@ -98,6 +102,27 @@ public class TestNamingContext extends TomcatBaseTest {
     }
 
 
+    @Test
+    public void testListReportsReferencedClassName() throws Exception {
+        Context context = new NamingContext(new Hashtable<>(), "test");
+        context.bind("resource", new ResourceRef("javax.sql.DataSource", null, null, null, false));
+        context.bind("text", "value");
+        context.bind("untyped", new ResourceRef(null, null, null, null, false));
+
+        Map<String,String> classNames = new HashMap<>();
+        NamingEnumeration<NameClassPair> names = context.list("");
+        while (names.hasMore()) {
+            NameClassPair pair = names.next();
+            classNames.put(pair.getName(), pair.getClassName());
+        }
+
+        Assert.assertEquals("javax.sql.DataSource", classNames.get("resource"));
+        Assert.assertEquals("java.lang.String", classNames.get("text"));
+        // No type, so the class of the reference is the best that can be reported
+        Assert.assertEquals(ResourceRef.class.getName(), classNames.get("untyped"));
+    }
+
+
     @After
     public void resetResourceLinkGlobalContext() {
         // The test below installs a private global context in a static field
@@ -150,6 +175,27 @@ public class TestNamingContext extends TomcatBaseTest {
         } catch (IllegalArgumentException iae) {
             // Expected
         }
+    }
+
+
+    @Test
+    public void testCloseOnReadOnlyContextDoesNotThrow() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        tomcat.enableNaming();
+
+        org.apache.catalina.Context ctx = getProgrammaticRootContext();
+        tomcat.start();
+
+        // After startup, the webapp's naming context is read-only
+        Context webappInitial = ContextBindings.getContext(ctx);
+
+        // close() on a read-only context should be a no-op, not throw
+        // This is what the Jakarta EE TCK expects (com.sun.ts.tests.ejb30.lite.naming.context Client#close)
+        webappInitial.close();
+
+        // Verify the context is still usable after close()
+        Object obj = doLookup(webappInitial, COMP_ENV + "/" + LOCAL_NAME);
+        Assert.assertNull(obj);
     }
 
 

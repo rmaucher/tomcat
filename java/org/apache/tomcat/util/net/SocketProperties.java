@@ -16,13 +16,9 @@
  */
 package org.apache.tomcat.util.net;
 
-import java.io.IOException;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
-import java.net.StandardSocketOptions;
-import java.nio.channels.AsynchronousServerSocketChannel;
-import java.nio.channels.AsynchronousSocketChannel;
 
 import javax.management.ObjectName;
 
@@ -147,27 +143,6 @@ public class SocketProperties {
     protected Integer soTimeout = Integer.valueOf(20000);
 
     /**
-     * Performance preferences according to <a href=
-     * "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/net/Socket.html#setPerformancePreferences(int,int,int)">setPerformancePreferences</a>
-     * All three performance attributes must be set or the JVM defaults will be used.
-     */
-    protected Integer performanceConnectionTime = null;
-
-    /**
-     * Performance preferences according to <a href=
-     * "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/net/Socket.html#setPerformancePreferences(int,int,int)">setPerformancePreferences</a>
-     * All three performance attributes must be set or the JVM defaults will be used.
-     */
-    protected Integer performanceLatency = null;
-
-    /**
-     * Performance preferences according to <a href=
-     * "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/net/Socket.html#setPerformancePreferences(int,int,int)">setPerformancePreferences</a>
-     * All three performance attributes must be set or the JVM defaults will be used.
-     */
-    protected Integer performanceBandwidth = null;
-
-    /**
      * The minimum frequency of the timeout interval to avoid excess load from the poller during high traffic
      */
     protected long timeoutInterval = 1000;
@@ -204,10 +179,6 @@ public class SocketProperties {
         if (soKeepAlive != null) {
             socket.setKeepAlive(soKeepAlive.booleanValue());
         }
-        if (performanceConnectionTime != null && performanceLatency != null && performanceBandwidth != null) {
-            socket.setPerformancePreferences(performanceConnectionTime.intValue(), performanceLatency.intValue(),
-                    performanceBandwidth.intValue());
-        }
         if (soReuseAddress != null) {
             socket.setReuseAddress(soReuseAddress.booleanValue());
         }
@@ -235,55 +206,11 @@ public class SocketProperties {
         if (rxBufSize != null) {
             socket.setReceiveBufferSize(rxBufSize.intValue());
         }
-        if (performanceConnectionTime != null && performanceLatency != null && performanceBandwidth != null) {
-            socket.setPerformancePreferences(performanceConnectionTime.intValue(), performanceLatency.intValue(),
-                    performanceBandwidth.intValue());
-        }
         if (soReuseAddress != null) {
             socket.setReuseAddress(soReuseAddress.booleanValue());
         }
         if (soTimeout != null && soTimeout.intValue() >= 0) {
             socket.setSoTimeout(soTimeout.intValue());
-        }
-    }
-
-    /**
-     * Applies socket properties to the given {@link AsynchronousSocketChannel}.
-     * @param socket the asynchronous socket channel to configure
-     * @throws IOException if an I/O error occurs
-     */
-    public void setProperties(AsynchronousSocketChannel socket) throws IOException {
-        if (rxBufSize != null) {
-            socket.setOption(StandardSocketOptions.SO_RCVBUF, rxBufSize);
-        }
-        if (txBufSize != null) {
-            socket.setOption(StandardSocketOptions.SO_SNDBUF, txBufSize);
-        }
-        if (soKeepAlive != null) {
-            socket.setOption(StandardSocketOptions.SO_KEEPALIVE, soKeepAlive);
-        }
-        if (soReuseAddress != null) {
-            socket.setOption(StandardSocketOptions.SO_REUSEADDR, soReuseAddress);
-        }
-        if (soLingerOn != null && soLingerOn.booleanValue() && soLingerTime != null) {
-            socket.setOption(StandardSocketOptions.SO_LINGER, soLingerTime);
-        }
-        if (tcpNoDelay != null) {
-            socket.setOption(StandardSocketOptions.TCP_NODELAY, tcpNoDelay);
-        }
-    }
-
-    /**
-     * Applies socket properties to the given {@link AsynchronousServerSocketChannel}.
-     * @param socket the asynchronous server socket channel to configure
-     * @throws IOException if an I/O error occurs
-     */
-    public void setProperties(AsynchronousServerSocketChannel socket) throws IOException {
-        if (rxBufSize != null) {
-            socket.setOption(StandardSocketOptions.SO_RCVBUF, rxBufSize);
-        }
-        if (soReuseAddress != null) {
-            socket.setOption(StandardSocketOptions.SO_REUSEADDR, soReuseAddress);
         }
     }
 
@@ -309,30 +236,6 @@ public class SocketProperties {
      */
     public boolean getOoBInline() {
         return ooBInline == null ? false : ooBInline.booleanValue();
-    }
-
-    /**
-     * Returns the performance preference for bandwidth.
-     * @return the bandwidth preference value
-     */
-    public int getPerformanceBandwidth() {
-        return performanceBandwidth == null ? 0 : performanceBandwidth.intValue();
-    }
-
-    /**
-     * Returns the performance preference for connection time.
-     * @return the connection time preference value
-     */
-    public int getPerformanceConnectionTime() {
-        return performanceConnectionTime == null ? 0 : performanceConnectionTime.intValue();
-    }
-
-    /**
-     * Returns the performance preference for latency.
-     * @return the latency preference value
-     */
-    public int getPerformanceLatency() {
-        return performanceLatency == null ? 0 : performanceLatency.intValue();
     }
 
     /**
@@ -464,14 +367,6 @@ public class SocketProperties {
     }
 
     /**
-     * Sets the performance preference for connection time.
-     * @param performanceConnectionTime the connection time preference value
-     */
-    public void setPerformanceConnectionTime(int performanceConnectionTime) {
-        this.performanceConnectionTime = Integer.valueOf(performanceConnectionTime);
-    }
-
-    /**
      * Sets the socket send buffer size in bytes.
      * @param txBufSize the send buffer size
      */
@@ -525,22 +420,6 @@ public class SocketProperties {
      */
     public void setRxBufSize(int rxBufSize) {
         this.rxBufSize = Integer.valueOf(rxBufSize);
-    }
-
-    /**
-     * Sets the performance preference for latency.
-     * @param performanceLatency the latency preference value
-     */
-    public void setPerformanceLatency(int performanceLatency) {
-        this.performanceLatency = Integer.valueOf(performanceLatency);
-    }
-
-    /**
-     * Sets the performance preference for bandwidth.
-     * @param performanceBandwidth the bandwidth preference value
-     */
-    public void setPerformanceBandwidth(int performanceBandwidth) {
-        this.performanceBandwidth = Integer.valueOf(performanceBandwidth);
     }
 
     /**

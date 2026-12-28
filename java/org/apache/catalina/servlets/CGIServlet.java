@@ -55,7 +55,6 @@ import org.apache.catalina.Globals;
 import org.apache.catalina.WebResource;
 import org.apache.catalina.WebResourceRoot;
 import org.apache.catalina.connector.RequestFacade;
-import org.apache.catalina.util.IOTools;
 import org.apache.catalina.util.RequestUtil;
 import org.apache.juli.logging.Log;
 import org.apache.juli.logging.LogFactory;
@@ -187,7 +186,7 @@ import org.apache.tomcat.util.res.StringManager;
  * </p>
  * <h3>TODO:</h3>
  * <ul>
- * <li>Support for setting headers (for example, Location headers don't work)
+ * <li>Support for local redirect responses (RFC 3875, section 6.2.2)
  * <li>Support for collapsing multiple header lines (per RFC 2616)
  * <li>Ensure handling of POST method does not interfere with 2.3 Filters
  * <li>Refactor some debug code out of core
@@ -560,9 +559,7 @@ public final class CGIServlet extends HttpServlet {
             CGIRunner cgi = new CGIRunner(cgiEnv.getCommand(), cgiEnv.getEnvironment(), cgiEnv.getWorkingDirectory(),
                     cgiEnv.getParameters());
 
-            if (Method.POST.equals(req.getMethod())) {
-                cgi.setInput(req.getInputStream());
-            }
+            cgi.setInput(req.getInputStream());
             cgi.setResponse(res);
             cgi.run();
         } else {
@@ -731,9 +728,10 @@ public final class CGIServlet extends HttpServlet {
                 this.pathInfo = req.getPathInfo();
             }
             // If getPathInfo() returns null, must be using extension mapping
-            // In this case, pathInfo should be same as servletPath
+            // In this case, the servletPath is the path of the script to search for
             if (this.pathInfo == null) {
                 this.pathInfo = this.servletPath;
+                this.servletPath = "";
             }
 
             // If the request method is GET, POST or HEAD and the query string
@@ -790,7 +788,7 @@ public final class CGIServlet extends HttpServlet {
          * </PRE>
          * <ul>
          * <LI><b>path</b> = $CATALINA_HOME/mywebapp/dir1/realCGIscript
-         * <LI><b>scriptName</b> = /servlet/cgigateway/dir1/realCGIscript
+         * <LI><b>scriptName</b> = &lt;contextPath&gt;/servlet/cgigateway/dir1/realCGIscript
          * <LI><b>cgiName</b> = /dir1/realCGIscript
          * <LI><b>name</b> = realCGIscript
          * </ul>
@@ -911,9 +909,10 @@ public final class CGIServlet extends HttpServlet {
                 path = tmpCgiFile.getAbsolutePath();
             }
 
-            scriptName = urlPath.toString();
-            cgiName = scriptName.substring(servletPath.length());
-            name = scriptName.substring(scriptName.lastIndexOf('/') + 1);
+            String url = urlPath.toString();
+            scriptName = contextPath + url;
+            cgiName = url.substring(servletPath.length());
+            name = url.substring(url.lastIndexOf('/') + 1);
 
             if (log.isTraceEnabled()) {
                 log.trace(sm.getString("cgiServlet.find.found", name, path, scriptName, cgiName));
@@ -1070,10 +1069,16 @@ public final class CGIServlet extends HttpServlet {
                     envp.put("HTTP_" + header.replace('-', '_'), req.getHeader(header));
                 }
             }
-            // HTTP/2 uses :authority rather than a host header
-            if (req.getHeader("host") == null && "HTTP/2.0".equals(req.getProtocol()) &&
-                    envHttpHeadersPattern.matcher("HOST").matches()) {
-                envp.put("HTTP_HOST", RequestUtil.getHost(req));
+            /*
+             * HTTP/2 uses :authority rather than a host header, so the loop above may not have seen a host. The value
+             * used for such a request is built from the effective server name and port, which normally come from
+             * :authority but reflect any proxy configuration.
+             */
+            if (envHttpHeadersPattern.matcher("HOST").matches()) {
+                String host = RequestUtil.getHostHeader(req);
+                if (host != null) {
+                    envp.put("HTTP_HOST", host);
+                }
             }
 
             File fCGIFullPath = new File(sCGIFullPath);
@@ -1439,9 +1444,15 @@ public final class CGIServlet extends HttpServlet {
 
                 commandsStdIn = new BufferedOutputStream(proc.getOutputStream());
                 if (stdin != null) {
-                    IOTools.flow(stdin, commandsStdIn);
+                    sendInput(commandsStdIn);
                 }
-                commandsStdIn.close();
+                try {
+                    commandsStdIn.close();
+                } catch (IOException ioe) {
+                    if (log.isDebugEnabled()) {
+                        log.debug(sm.getString("cgiServlet.runInputIncomplete"), ioe);
+                    }
+                }
                 commandsStdIn = null;
 
                 /*
@@ -1464,6 +1475,8 @@ public final class CGIServlet extends HttpServlet {
                 // process. But, if the output of the CGI process isn't read
                 // then that process can hang.
                 boolean skipBody = false;
+                boolean statusSet = false;
+                boolean locationSet = false;
 
                 while (isRunning) {
                     try {
@@ -1475,17 +1488,27 @@ public final class CGIServlet extends HttpServlet {
                             }
                             if (line.startsWith("HTTP")) {
                                 skipBody = setStatus(response, getSCFromHttpStatusLine(line));
+                                statusSet = true;
                             } else if (line.indexOf(':') >= 0) {
                                 String header = line.substring(0, line.indexOf(':')).trim();
                                 String value = line.substring(line.indexOf(':') + 1).trim();
                                 if (header.equalsIgnoreCase("status")) {
                                     skipBody = setStatus(response, getSCFromCGIStatusHeader(value));
+                                    statusSet = true;
                                 } else {
+                                    if (header.equalsIgnoreCase("location")) {
+                                        locationSet = true;
+                                    }
                                     response.addHeader(header, value);
                                 }
                             } else {
                                 log.info(sm.getString("cgiServlet.runBadHeader", line));
                             }
+                        }
+
+                        // RFC 3875, section 6.2.3: a redirect without a status is sent as 302
+                        if (locationSet && !statusSet) {
+                            response.setStatus(HttpServletResponse.SC_FOUND);
                         }
 
                         // write output
@@ -1554,20 +1577,20 @@ public final class CGIServlet extends HttpServlet {
                         log.warn(sm.getString("cgiServlet.commandsStdInFail"), ioe);
                     }
                 }
+                // Let the error stream reader finish before closing its stream
+                if (errReaderThread != null) {
+                    try {
+                        errReaderThread.join(stderrTimeout);
+                    } catch (InterruptedException e) {
+                        log.warn(sm.getString("cgiServlet.runReaderInterrupt"), e);
+                    }
+                }
                 // Close the error stream reader if used
                 if (commandsStdErr != null) {
                     try {
                         commandsStdErr.close();
                     } catch (IOException ioe) {
                         log.warn(sm.getString("cgiServlet.runStdErrReaderFail"), ioe);
-                    }
-                }
-                // Make sure the error stream reader has finished
-                if (errReaderThread != null) {
-                    try {
-                        errReaderThread.join(stderrTimeout);
-                    } catch (InterruptedException e) {
-                        log.warn(sm.getString("cgiServlet.runReaderInterrupt"), e);
                     }
                 }
                 if (proc != null) {
@@ -1635,6 +1658,24 @@ public final class CGIServlet extends HttpServlet {
             }
 
             return statusCode;
+        }
+
+        /*
+         * The script may exit, or close its input, without reading the whole request body.
+         */
+        private void sendInput(OutputStream out) throws IOException {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = stdin.read(buf)) >= 0) {
+                try {
+                    out.write(buf, 0, n);
+                } catch (IOException ioe) {
+                    if (log.isDebugEnabled()) {
+                        log.debug(sm.getString("cgiServlet.runInputIncomplete"), ioe);
+                    }
+                    return;
+                }
+            }
         }
 
         private void sendToLog(BufferedReader rdr) {

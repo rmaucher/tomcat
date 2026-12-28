@@ -129,6 +129,130 @@ public class TestCharChunk {
 
 
     /*
+     * Appending to a chunk that has been partly read writes the unread data and then has the whole buffer available.
+     */
+    @Test
+    public void testAppendCharAfterReadingPart() throws IOException {
+        StringBuilder sink = new StringBuilder();
+        CharChunk cc = createReadChunk(sink, 3);
+
+        cc.append('e');
+
+        Assert.assertEquals("d", sink.toString());
+        Assert.assertEquals("e", cc.toString());
+        Assert.assertEquals(0, cc.getStart());
+        cc.flushBuffer();
+        Assert.assertEquals("de", sink.toString());
+    }
+
+
+    @Test
+    public void testAppendArrayAfterReadingPart() throws IOException {
+        // The data fits in the buffer once the unread data has been written
+        StringBuilder sink = new StringBuilder();
+        CharChunk cc = createReadChunk(sink, 3);
+
+        cc.append("efg".toCharArray(), 0, 3);
+
+        Assert.assertEquals("d", sink.toString());
+        Assert.assertEquals("efg", cc.toString());
+        Assert.assertEquals(0, cc.getStart());
+
+        // The data is larger than the buffer so it is written directly
+        sink = new StringBuilder();
+        cc = createReadChunk(sink, 3);
+
+        cc.append("efghijklm".toCharArray(), 0, 9);
+
+        Assert.assertEquals("defghijklm", sink.toString());
+        Assert.assertEquals("", cc.toString());
+    }
+
+
+    @Test(timeout = 10000)
+    public void testAppendStringAfterReadingPart() throws IOException {
+        StringBuilder sink = new StringBuilder();
+        CharChunk cc = createReadChunk(sink, 3);
+
+        cc.append("efghij");
+
+        Assert.assertEquals("defgh", sink.toString());
+        Assert.assertEquals("ij", cc.toString());
+        cc.flushBuffer();
+        Assert.assertEquals("defghij", sink.toString());
+    }
+
+
+    /*
+     * A chunk without an output channel that has been read to the end is empty, so it has room for data up to its
+     * limit wherever reading left the start of the chunk.
+     */
+    @Test(timeout = 10000)
+    public void testAppendAfterReadingEverythingWithoutOutputChannel() throws IOException {
+        CharChunk cc = createReadChunk(null, 4);
+        cc.append('e');
+        Assert.assertEquals("e", cc.toString());
+        Assert.assertEquals(0, cc.getStart());
+
+        cc = createReadChunk(null, 4);
+        cc.append("efgh".toCharArray(), 0, 4);
+        Assert.assertEquals("efgh", cc.toString());
+        Assert.assertEquals(0, cc.getStart());
+
+        cc = createReadChunk(null, 4);
+        cc.append("efgh");
+        Assert.assertEquals("efgh", cc.toString());
+        Assert.assertEquals(0, cc.getStart());
+
+        // More data than the limit allows is still an overflow
+        CharChunk full = createReadChunk(null, 4);
+        Assert.assertThrows(IOException.class, () -> full.append("efghi".toCharArray(), 0, 5));
+        CharChunk fullString = createReadChunk(null, 4);
+        Assert.assertThrows(IOException.class, () -> fullString.append("efghi"));
+    }
+
+
+    /*
+     * A chunk without an output channel can be filled up to its limit. It is only an overflow if there is more data.
+     */
+    @Test(timeout = 10000)
+    public void testAppendStringToLimitWithoutOutputChannel() throws IOException {
+        CharChunk cc = new CharChunk();
+        cc.allocate(4, 4);
+
+        cc.append("ab");
+        cc.append("xcdx", 1, 2);
+        Assert.assertEquals("abcd", cc.toString());
+
+        // Adding nothing to a full chunk is not an overflow
+        cc.append("");
+        Assert.assertEquals("abcd", cc.toString());
+
+        Assert.assertThrows(IOException.class, () -> cc.append("e"));
+        Assert.assertEquals("abcd", cc.toString());
+    }
+
+
+    /*
+     * The start of an empty chunk is only moved when the data would not otherwise fit.
+     */
+    @Test
+    public void testAppendToEmptyChunkWithSpaceKeepsStart() throws IOException {
+        CharChunk cc = new CharChunk();
+        cc.allocate(8, 8);
+        cc.append("ab".toCharArray(), 0, 2);
+        Assert.assertEquals(2, cc.subtract(new char[2], 0, 2));
+        Assert.assertEquals(2, cc.getStart());
+        Assert.assertEquals(0, cc.getLength());
+
+        cc.append("cd".toCharArray(), 0, 2);
+
+        Assert.assertEquals("cd", cc.toString());
+        Assert.assertEquals(2, cc.getStart());
+    }
+
+
+    /*
      * An input channel may have no data available yet. Reading a single char cannot report that so it must fail
      * rather than read beyond the end of the chunk.
      */
@@ -155,7 +279,7 @@ public class TestCharChunk {
     }
 
 
-    @Test
+    @Test(timeout = 10000)
     public void testAppendStringAfterReadingEverything() throws IOException {
         StringBuilder sink = new StringBuilder();
         CharChunk cc = createReadChunk(sink);
@@ -180,7 +304,7 @@ public class TestCharChunk {
 
 
     @Test
-    public void testAllocate() {
+    public void testAllocate() throws IOException {
         CharChunk cc = new CharChunk();
         cc.allocate(8, 16);
         char[] buffer = cc.getBuffer();
@@ -194,6 +318,28 @@ public class TestCharChunk {
         // A buffer that is too small is replaced
         cc.allocate(32, -1);
         Assert.assertEquals(32, cc.getBuffer().length);
+
+        // The content is discarded along with the cached hash code
+        cc.append("abc");
+        Assert.assertEquals('a', cc.subtract());
+        Assert.assertNotEquals(0, cc.hashCode());
+        cc.allocate(4, -1);
+        Assert.assertEquals(0, cc.getStart());
+        Assert.assertEquals(0, cc.getEnd());
+        Assert.assertEquals(0, cc.hashCode());
+    }
+
+
+    @Test
+    public void testSetCharsEmpty() {
+        CharChunk cc = new CharChunk();
+        Assert.assertTrue(cc.isNull());
+        Assert.assertNull(cc.toString());
+
+        // An empty range is a value, unlike a chunk that has not been set
+        cc.setChars(new char[4], 0, 0);
+        Assert.assertFalse(cc.isNull());
+        Assert.assertEquals("", cc.toString());
     }
 
 
@@ -204,6 +350,10 @@ public class TestCharChunk {
         CharChunk cc = new CharChunk();
         cc.allocate(4, 4);
         cc.setCharOutputChannel((buf, off, len) -> Assert.fail());
+        cc.setCharInputChannel(() -> {
+            Assert.fail();
+            return -1;
+        });
         cc.append("abc");
 
         CharChunk clone = cc.clone();
@@ -212,6 +362,8 @@ public class TestCharChunk {
 
         // The clone does not share the channels
         Assert.assertThrows(IOException.class, () -> clone.flushBuffer());
+        Assert.assertEquals(3, clone.subtract(new char[3], 0, 3));
+        Assert.assertEquals(-1, clone.subtract());
     }
 
 
@@ -430,6 +582,7 @@ public class TestCharChunk {
         CharChunk cc = chunk("xabc", 1);
         Assert.assertTrue(cc.equals("abc"));
         Assert.assertFalse(cc.equals("ab"));
+        Assert.assertFalse(cc.equals("abcd"));
         Assert.assertFalse(cc.equals("abd"));
         // Does work outside of 0-127 (unlike ByteChunk)
         Assert.assertTrue(chunk("\u00e9\u0100", 0).equals("\u00e9\u0100"));
@@ -452,6 +605,9 @@ public class TestCharChunk {
         Assert.assertTrue(chunk("a", 0).equalsIgnoreCase("A"));
         Assert.assertFalse(chunk("\u0100", 0).equalsIgnoreCase("\u0102"));
         Assert.assertFalse(chunk("a", 0).equalsIgnoreCase("\u0101"));
+        // A character above 0xFF is not reduced to its low byte: 0x0161 is not 'a' (0x61)
+        Assert.assertFalse(chunk("a", 0).equalsIgnoreCase("\u0161"));
+        Assert.assertFalse(chunk("\u0161", 0).equalsIgnoreCase("a"));
     }
 
 
@@ -493,6 +649,9 @@ public class TestCharChunk {
         Assert.assertFalse(cc.startsWithIgnoreCase("hELP", 0));
         Assert.assertFalse(cc.startsWithIgnoreCase("\u0101", 0));
         Assert.assertFalse(cc.startsWithIgnoreCase("rlds", 8));
+        // A character above 0xFF is not reduced to its low byte: 0x0161 is not 'a' (0x61)
+        Assert.assertFalse(chunk("abc", 0).startsWithIgnoreCase("\u0161", 0));
+        Assert.assertFalse(chunk("\u0161bc", 0).startsWithIgnoreCase("a", 0));
     }
 
 
@@ -554,9 +713,162 @@ public class TestCharChunk {
         // The second call uses the cached value
         Assert.assertEquals(hashCode, cc.hashCode());
         Assert.assertEquals(hashCode, chunk("abc", 0).hashCode());
-        // Changing the content clears the cached value
+        // Replacing the content clears the cached value
         cc.setChars("abd".toCharArray(), 0, 3);
-        Assert.assertNotEquals(hashCode, cc.hashCode());
+        assertContentAndHashCode("abd", cc);
+    }
+
+
+    @Test
+    public void testHashCodeAfterAppend() throws IOException {
+        CharChunk cc = new CharChunk();
+        cc.allocate(16, 16);
+        assertContentAndHashCode("", cc);
+
+        cc.append('a');
+        assertContentAndHashCode("a", cc);
+
+        cc.append("bc".toCharArray(), 0, 2);
+        assertContentAndHashCode("abc", cc);
+
+        cc.append("de");
+        assertContentAndHashCode("abcde", cc);
+
+        cc.append(chunk("fg", 0));
+        assertContentAndHashCode("abcdefg", cc);
+    }
+
+
+    @Test
+    public void testHashCodeAfterSubtract() throws IOException {
+        CharChunk cc = chunk("abcdef", 0);
+        assertContentAndHashCode("abcdef", cc);
+
+        Assert.assertEquals('a', cc.subtract());
+        assertContentAndHashCode("bcdef", cc);
+
+        Assert.assertEquals(2, cc.subtract(new char[2], 0, 2));
+        assertContentAndHashCode("def", cc);
+    }
+
+
+    @Test
+    public void testHashCodeAfterSetStartAndEnd() {
+        CharChunk cc = chunk("abcdef", 0);
+        assertContentAndHashCode("abcdef", cc);
+
+        cc.setEnd(4);
+        assertContentAndHashCode("abcd", cc);
+
+        cc.setStart(1);
+        assertContentAndHashCode("bcd", cc);
+    }
+
+
+    @Test
+    public void testHashCodeAfterFlush() throws IOException {
+        StringBuilder sink = new StringBuilder();
+        CharChunk cc = new CharChunk();
+        cc.allocate(4, 4);
+        cc.setCharOutputChannel((buf, off, len) -> sink.append(buf, off, len));
+        cc.append("abc".toCharArray(), 0, 3);
+        assertContentAndHashCode("abc", cc);
+
+        cc.flushBuffer();
+        Assert.assertEquals("abc", sink.toString());
+        assertContentAndHashCode("", cc);
+
+        // The buffer is flushed part of the way through the append
+        cc.append("de".toCharArray(), 0, 2);
+        assertContentAndHashCode("de", cc);
+        cc.append("fgh".toCharArray(), 0, 3);
+        Assert.assertEquals("abcdefg", sink.toString());
+        assertContentAndHashCode("h", cc);
+
+        cc.append("ijkl");
+        Assert.assertEquals("abcdefghijk", sink.toString());
+        assertContentAndHashCode("l", cc);
+    }
+
+
+    @Test
+    public void testHashCodeWhenOutputChannelUsesHashCode() throws IOException {
+        // The output channel calculates the hash code, and so caches it, each time it is called
+        StringBuilder sink = new StringBuilder();
+        CharChunk cc = new CharChunk();
+        cc.allocate(4, 4);
+        cc.setCharOutputChannel((buf, off, len) -> {
+            // The hash code has to be the one for the content of the chunk at the time of the call
+            Assert.assertEquals(cc.hash(), cc.hashCode());
+            sink.append(buf, off, len);
+        });
+
+        cc.append("abc".toCharArray(), 0, 3);
+        cc.flushBuffer();
+        assertContentAndHashCode("", cc);
+
+        // The buffer is full so it is flushed before the char is added
+        cc.append("ab".toCharArray(), 0, 2);
+        cc.append("cd".toCharArray(), 0, 2);
+        cc.append('e');
+        assertContentAndHashCode("e", cc);
+
+        // The buffer is filled, flushed and then the remaining data is added
+        cc.append("fghij".toCharArray(), 0, 5);
+        assertContentAndHashCode("ij", cc);
+
+        cc.append("klmnopq");
+        assertContentAndHashCode("q", cc);
+
+        Assert.assertEquals("abcabcdefghijklmnop", sink.toString());
+    }
+
+
+    @Test
+    public void testHashCodeWhenInputChannelUsesHashCode() throws IOException {
+        // The input channel calculates the hash code, and so caches it, each time it adds data
+        CharChunk cc = new CharChunk();
+        String[] values = new String[] { "ab", "cde" };
+        int[] next = new int[1];
+        cc.setCharInputChannel(() -> {
+            if (next[0] == values.length) {
+                return -1;
+            }
+            char[] chars = values[next[0]++].toCharArray();
+            cc.setChars(chars, 0, chars.length);
+            Assert.assertEquals(cc.hash(), cc.hashCode());
+            return chars.length;
+        });
+
+        Assert.assertEquals('a', cc.subtract());
+        assertContentAndHashCode("b", cc);
+        Assert.assertEquals('b', cc.subtract());
+
+        Assert.assertEquals(2, cc.subtract(new char[2], 0, 2));
+        assertContentAndHashCode("e", cc);
+    }
+
+
+    @Test
+    public void testHashCodeAfterRecycle() {
+        CharChunk cc = chunk("abc", 0);
+        assertContentAndHashCode("abc", cc);
+
+        cc.recycle();
+        Assert.assertEquals(0, cc.hashCode());
+    }
+
+
+    /*
+     * Checks the content of the chunk and that the hash code is the one for that content rather than a value cached
+     * before the content changed. The call leaves the hash code cached.
+     */
+    private static void assertContentAndHashCode(String expected, CharChunk cc) {
+        Assert.assertEquals(expected, cc.toString());
+        Assert.assertEquals(cc.hash(), cc.hashCode());
+        CharChunk other = chunk(expected, 0);
+        Assert.assertTrue(cc.equals(other));
+        Assert.assertEquals(other.hashCode(), cc.hashCode());
     }
 
 
@@ -573,15 +885,26 @@ public class TestCharChunk {
      * end of the chunk are both at the limit.
      */
     private static CharChunk createReadChunk(StringBuilder sink) throws IOException {
+        return createReadChunk(sink, 4);
+    }
+
+
+    /*
+     * Creates a chunk with a limit of 4 chars that has been filled with "abcd" and has then had the given number of
+     * chars read from it. The chunk has no output channel if the sink is null.
+     */
+    private static CharChunk createReadChunk(StringBuilder sink, int read) throws IOException {
         CharChunk cc = new CharChunk();
         cc.allocate(4, 4);
-        cc.setCharOutputChannel((buf, off, len) -> sink.append(buf, off, len));
+        if (sink != null) {
+            cc.setCharOutputChannel((buf, off, len) -> sink.append(buf, off, len));
+        }
         cc.append("ab".toCharArray(), 0, 2);
         cc.append("cd".toCharArray(), 0, 2);
-        char[] dest = new char[4];
-        Assert.assertEquals(4, cc.subtract(dest, 0, 4));
-        Assert.assertEquals("abcd", new String(dest));
-        Assert.assertEquals(4, cc.getStart());
+        char[] dest = new char[read];
+        Assert.assertEquals(read, cc.subtract(dest, 0, read));
+        Assert.assertEquals("abcd".substring(0, read), new String(dest));
+        Assert.assertEquals(read, cc.getStart());
         Assert.assertEquals(4, cc.getEnd());
         return cc;
     }

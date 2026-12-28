@@ -51,7 +51,6 @@ import static org.apache.tomcat.util.openssl.openssl_h_Compatibility.*;
 import static org.apache.tomcat.util.openssl.openssl_h_Macros.*;
 import org.apache.juli.logging.Log;
 import org.apache.juli.logging.LogFactory;
-import org.apache.tomcat.util.ExceptionUtils;
 import org.apache.tomcat.util.net.Constants;
 import org.apache.tomcat.util.net.SSLHostConfig;
 import org.apache.tomcat.util.net.SSLHostConfig.CertificateVerification;
@@ -98,6 +97,19 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
 
     static final int OPTIONAL_NO_CA = 3;
 
+    static final String CIPHERS_ALWAYS_DISABLED = "!aNULL:!eNULL:!EXP:";
+
+    // Mirror Tomcat Native's --enable-insecure-export-ciphers option.
+    static final String INSECURE_EXPORT_CIPHERS_PROPERTY =
+            "org.apache.tomcat.util.net.openssl.panama.OpenSSLContext.INSECURE_EXPORT_CIPHERS";
+
+    static String applyCipherPolicy(String cipherList) {
+        if (cipherList == null || Boolean.getBoolean(INSECURE_EXPORT_CIPHERS_PROPERTY)) {
+            return cipherList;
+        }
+        return CIPHERS_ALWAYS_DISABLED + cipherList;
+    }
+
     private static final byte[] HTTP_11_PROTOCOL = new byte[] { 'h', 't', 't', 'p', '/', '1', '.', '1' };
 
 
@@ -124,12 +136,13 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
     private final List<byte[]> negotiableProtocols;
 
     private OpenSSLSessionContext sessionContext;
-    private String enabledProtocol;
-    private boolean initialized = false;
+    private String enabledProtocol = defaultProtocol;
+    private volatile boolean initialized = false;
+    private volatile boolean destroyed = false;
 
     private boolean noOcspCheck = false;
     private boolean ocspSoftFail = true;
-    // 15s default - same as JSSE
+    // 15 seconds, matching JSSE
     private int ocspTimeout = 15000;
     private int ocspVerifyFlags = 0;
     private X509TrustManager x509TrustManager;
@@ -138,6 +151,13 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
     private final Arena contextArena;
     private final Cleanable cleanable;
 
+    /**
+     * Returns the names of the cipher suites configured in the given native SSL context.
+     *
+     * @param sslCtx the native SSL context
+     *
+     * @return an array of cipher suite names, or {@code null} if no ciphers are available
+     */
     public static String[] getCiphers(MemorySegment sslCtx) {
         MemorySegment sk = SSL_CTX_get_ciphers(sslCtx);
         int len = openssl_h_Compatibility.OPENSSL_sk_num(sk);
@@ -153,13 +173,29 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
         return ciphers.toArray(new String[0]);
     }
 
+    private static boolean isProtocolEnabled(long version, long minVersion, long maxVersion, long options,
+            long disableOption) {
+        return (minVersion == 0 || version >= minVersion) && (maxVersion == 0 || version <= maxVersion) &&
+                (options & disableOption) == 0;
+    }
+
+
+    private static boolean hasCommand(OpenSSLConf conf, String name) {
+        for (OpenSSLConfCmd command : conf.getCommands()) {
+            if (name.equalsIgnoreCase(command.getName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+
     public OpenSSLContext(SSLHostConfigCertificate certificate, List<String> negotiableProtocols) throws SSLException {
         this(certificate, negotiableProtocols, false);
     }
 
     public OpenSSLContext(SSLHostConfigCertificate certificate, List<String> negotiableProtocols, boolean clientMode)
             throws SSLException {
-        // Check that OpenSSL was initialized
         if (!OpenSSLStatus.isInitialized()) {
             try {
                 OpenSSLLibrary.init();
@@ -179,7 +215,6 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
         List<byte[]> negotiableProtocolsBytes = null;
         boolean success = false;
         try {
-            // Create OpenSSLConfCmd context if used
             OpenSSLConf openSslConf = sslHostConfig.getOpenSslConf();
             if (openSslConf != null) {
                 if (log.isTraceEnabled()) {
@@ -225,6 +260,9 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                     throw new Exception(sm.getString("openssl.invalidSslProtocol", enabledProtocol));
                 }
             }
+            if (protocol == SSL_PROTOCOL_NONE) {
+                throw new SSLException(sm.getString("openssl.noProtocol"));
+            }
             // Set maximum and minimum protocol versions
             int prot = SSL2_VERSION();
             if ((protocol & SSL_PROTOCOL_TLSV1_3) > 0) {
@@ -239,7 +277,9 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                 prot = SSL3_VERSION();
             }
             maxTlsVersion = prot;
-            SSL_CTX_set_max_proto_version(sslCtx, prot);
+            if (SSL_CTX_set_max_proto_version(sslCtx, prot) <= 0) {
+                throw new SSLException(sm.getString("openssl.errorSettingProtocol", Integer.toHexString(prot)));
+            }
             if (prot == TLS1_3_VERSION() && (protocol & SSL_PROTOCOL_TLSV1_2) > 0) {
                 prot = TLS1_2_VERSION();
             }
@@ -253,7 +293,9 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                 prot = SSL3_VERSION();
             }
             minTlsVersion = prot;
-            SSL_CTX_set_min_proto_version(sslCtx, prot);
+            if (SSL_CTX_set_min_proto_version(sslCtx, prot) <= 0) {
+                throw new SSLException(sm.getString("openssl.errorSettingProtocol", Integer.toHexString(prot)));
+            }
 
             // Disable compression, usually unsafe
             openssl_h_Compatibility.SSL_CTX_set_options(sslCtx, SSL_OP_NO_COMPRESSION());
@@ -280,10 +322,7 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
             // Set ssl_info_callback
             SSL_CTX_set_info_callback(sslCtx, SSL_set_info_callback$cb.allocate(new OpenSSLEngine.InfoCallback(), contextArena));
 
-            // Set server groups
-            // Note: It is also possible to override setSSLParameters in OpenSSLEngine to set the final
-            // list of groups per connection, but this is less efficient than setting the configured
-            // group list on the SSL context and letting OpenSSL figure it out.
+            // Set server groups; per-connection overrides are less efficient than using the context list
             if (sslHostConfig.getGroupList() != null) {
                 StringBuilder sb = new StringBuilder();
                 boolean first = true;
@@ -298,7 +337,6 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                 try (var localArena = Arena.ofConfined()) {
                     if (SSL_CTX_set1_groups_list(sslCtx, localArena.allocateFrom(sb.toString())) <= 0) {
                         logLastError("openssl.errorSettingGroups");
-                        // Consider this is not fatal
                     }
                 }
             }
@@ -308,6 +346,9 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                 negotiableProtocolsBytes = new ArrayList<>(negotiableProtocols.size() + 1);
                 for (String negotiableProtocol : negotiableProtocols) {
                     byte[] negotiableProtocolBytes = negotiableProtocol.getBytes(StandardCharsets.UTF_8);
+                    if (negotiableProtocolBytes.length == 0) {
+                        throw new IllegalArgumentException(sm.getString("openssl.alpn.empty"));
+                    }
                     if (negotiableProtocolBytes.length > 255) {
                         throw new IllegalArgumentException(sm.getString("openssl.alpn.tooLong", negotiableProtocol));
                     }
@@ -325,12 +366,10 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
             this.negotiableProtocols = negotiableProtocolsBytes;
             state = new ContextState(sslCtx, confCtx);
             /*
-             * When an SSLHostConfig is replaced at runtime, it is not possible to call destroy() on the associated
-             * OpenSSLContext since it is likely that there will be in-progress connections using the OpenSSLContext. A
-             * reference chain has been deliberately established (see OpenSSLSessionContext) to ensure that the
-             * OpenSSLContext remains ineligible for GC while those connections are alive. Once those connections
-             * complete, the OpenSSLContext will become eligible for GC and the memory session will ensure that the
-             * associated native resources are cleaned up.
+             * When an SSLHostConfig is replaced at runtime, the old OpenSSLContext is deliberately not destroyed
+             * because in-progress connections may still be using it. A reference chain (see OpenSSLSessionContext)
+             * keeps the context reachable while those connections are alive. Once they complete, the context becomes
+             * eligible for GC and the native state/arena cleanup releases the associated native resources.
              */
             cleanable = cleaner.register(this, state);
 
@@ -341,11 +380,21 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
     }
 
 
+    /**
+     * Returns the fallback application protocol used for new engines.
+     *
+     * @return the fallback application protocol
+     */
     public String getEnabledProtocol() {
         return enabledProtocol;
     }
 
 
+    /**
+     * Sets the fallback application protocol used for new engines.
+     *
+     * @param protocol the protocol, or {@code null} to restore the default
+     */
     public void setEnabledProtocol(String protocol) {
         enabledProtocol = (protocol == null) ? defaultProtocol : protocol;
     }
@@ -353,7 +402,10 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
 
     @Override
     public void destroy() {
-        cleanable.clean();
+        if (!destroyed) {
+            destroyed = true;
+            cleanable.clean();
+        }
     }
 
 
@@ -385,6 +437,7 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                 } else if (name.equals(OpenSSLConfCmd.OCSP_VERIFY_FLAGS)) {
                     ok = true;
                 } else {
+                    openssl_h.ERR_clear_error();
                     int code = SSL_CONF_cmd_value_type(state.confCtx, localArena.allocateFrom(name));
                     ok = true;
                     String errorMessage = OpenSSLLibrary.getLastError();
@@ -397,7 +450,6 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                         ok = false;
                     }
                     if (code == SSL_CONF_TYPE_FILE()) {
-                        // Check file
                         File file = new File(value);
                         if (!file.isFile() || !file.canRead()) {
                             log.error(sm.getString("opensslconf.badFile", name, value));
@@ -405,7 +457,6 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                         }
                     }
                     if (code == SSL_CONF_TYPE_DIR()) {
-                        // Check dir
                         File file = new File(value);
                         if (!file.isDirectory()) {
                             log.error(sm.getString("opensslconf.badDirectory", name, value));
@@ -423,9 +474,6 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
             } else if (log.isTraceEnabled()) {
                 log.trace(sm.getString("opensslconf.resultCommand", name, value, Boolean.TRUE));
             }
-        }
-        if (!result) {
-            log.error(sm.getString("opensslconf.checkFailed"));
         }
         return result;
     }
@@ -451,20 +499,20 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                 log.trace(sm.getString("opensslconf.applyCommand", name, value));
             }
             try (var localArena = Arena.ofConfined()) {
+                // Tomcat internal settings are applied directly rather than through OpenSSLConf.
                 if (name.equals(OpenSSLConfCmd.NO_OCSP_CHECK)) {
-                    // Ignore - Tomcat internal - set directly
                     rc = 1;
                 } else if (name.equals(OpenSSLConfCmd.OCSP_SOFT_FAIL)) {
-                    // Ignore - Tomcat internal - set directly
                     rc = 1;
                 } else if (name.equals(OpenSSLConfCmd.OCSP_TIMEOUT)) {
-                    // Ignore - Tomcat internal - set directly
                     rc = 1;
                 } else if (name.equals(OpenSSLConfCmd.OCSP_VERIFY_FLAGS)) {
-                    // Ignore - Tomcat internal - set directly
                     rc = 1;
                 } else {
-                    rc = SSL_CONF_cmd(state.confCtx, localArena.allocateFrom(name), localArena.allocateFrom(value));
+                    openssl_h.ERR_clear_error();
+                    String commandValue = "CipherString".equals(name) ? applyCipherPolicy(value) : value;
+                    rc = SSL_CONF_cmd(state.confCtx, localArena.allocateFrom(name),
+                            localArena.allocateFrom(commandValue));
                     String errorMessage = OpenSSLLibrary.getLastError();
                     if (rc <= 0 || errorMessage != null) {
                         log.error(sm.getString("opensslconf.commandError", name, value, errorMessage));
@@ -482,7 +530,6 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                 log.trace(sm.getString("opensslconf.resultCommand", name, value, Integer.toString(rc)));
             }
         }
-        // rc = SSLConf.finish(confCtx);
         rc = SSL_CONF_CTX_finish(state.confCtx);
         if (rc <= 0) {
             log.error(sm.getString("opensslconf.finishFailed", Integer.toString(rc)));
@@ -497,7 +544,7 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
     /**
      * Set up the SSL_CTX.
      *
-     * @param kms Must contain a KeyManager of the type {@code OpenSSLKeyManager}
+     * @param kms The key managers, which must include a {@code JSSEKeyManager} or another {@code X509KeyManager}
      * @param tms Must contain a TrustManager of the type {@code X509TrustManager}
      * @param sr  Is not used for this implementation.
      *
@@ -505,12 +552,16 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
      */
     @Override
     public void init(KeyManager[] kms, TrustManager[] tms, SecureRandom sr) throws KeyManagementException {
+        if (destroyed) {
+            throw new KeyManagementException(sm.getString("openssl.contextDestroyed"));
+        }
         if (initialized) {
             log.warn(sm.getString("openssl.doubleInit"));
             return;
         }
         boolean success = true;
-        Exception cause = null;
+        Throwable cause = null;
+        long sslCtxAddress = state.sslCtx.address();
         try (var localArena = Arena.ofConfined()) {
             if (sslHostConfig.getInsecureRenegotiation()) {
                 openssl_h_Compatibility.SSL_CTX_set_options(state.sslCtx, SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION());
@@ -518,8 +569,7 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                 openssl_h_Compatibility.SSL_CTX_clear_options(state.sslCtx, SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION());
             }
 
-            // Use server's preference order for ciphers (rather than
-            // client's)
+            // Use the server's cipher preference order
             if (sslHostConfig.getHonorCipherOrder()) {
                 openssl_h_Compatibility.SSL_CTX_set_options(state.sslCtx, SSL_OP_CIPHER_SERVER_PREFERENCE());
             } else {
@@ -543,9 +593,9 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
             boolean ciphersSet = false;
             String tls12Warning = null;
             String tls13Warning = null;
-            // List the ciphers that the client is permitted to negotiate
             if (minTlsVersion <= TLS1_2_VERSION()) {
-                if (SSL_CTX_set_cipher_list(state.sslCtx, localArena.allocateFrom(sslHostConfig.getCiphers())) <= 0) {
+                if (SSL_CTX_set_cipher_list(state.sslCtx,
+                        localArena.allocateFrom(applyCipherPolicy(sslHostConfig.getCiphers()))) <= 0) {
                     tls12Warning = sm.getString("engine.failedCipherList", sslHostConfig.getCiphers());
                 } else {
                     ciphersSet = true;
@@ -579,18 +629,23 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                 certificate.setCertificateKeyManager(
                         OpenSSLUtil.chooseKeyManager(kms, certificate.getCertificateFile() == null));
 
-                success = addCertificate(certificate, localArena);
+                if (!addCertificate(certificate, localArena)) {
+                    String certificateName = certificate.getCertificateFile() == null ?
+                            certificate.getCertificateKeyAliasOrDefault() : certificate.getCertificateFile();
+                    throw new SSLException(sm.getString("openssl.errorLoadingCertificate", certificateName));
+                }
             }
 
             // Client certificate verification
             int value = switch (sslHostConfig.getCertificateVerification()) {
                 case NONE -> SSL_VERIFY_NONE();
                 case OPTIONAL -> SSL_VERIFY_PEER();
-                case OPTIONAL_NO_CA -> OPTIONAL_NO_CA;
-                case REQUIRED -> SSL_VERIFY_FAIL_IF_NO_PEER_CERT();
+                case OPTIONAL_NO_CA -> SSL_VERIFY_PEER();
+                case REQUIRED -> SSL_VERIFY_PEER() | SSL_VERIFY_FAIL_IF_NO_PEER_CERT();
             };
 
-            if (value == OPTIONAL_NO_CA || !sslHostConfig.getOcspEnabled()) {
+            if (sslHostConfig.getCertificateVerification() == CertificateVerification.OPTIONAL_NO_CA ||
+                    !sslHostConfig.getOcspEnabled()) {
                 noOcspCheck = true;
             }
             ocspSoftFail = sslHostConfig.getOcspSoftFail();
@@ -606,7 +661,7 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                 // Client certificate verification based on custom trust managers
                 x509TrustManager = chooseTrustManager(tms);
                 SSL_CTX_set_cert_verify_callback(state.sslCtx, SSL_CTX_set_cert_verify_callback$cb
-                        .allocate(new CertVerifyCallback(x509TrustManager), contextArena), state.sslCtx);
+                        .allocate(new CertVerifyCallback(x509TrustManager, clientMode), contextArena), state.sslCtx);
 
                 // Pass along the DER encoded certificates of the accepted client
                 // certificate issuers, so that their subjects can be presented
@@ -660,7 +715,7 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
 
             Set<SSLHostConfigPreSharedKey> psks = sslHostConfig.getPreSharedKeys();
             if (!psks.isEmpty()) {
-                OpenSSLPreSharedKeySelector selector = new OpenSSLPreSharedKeySelector(psks);
+                OpenSSLPreSharedKeySelector selector = OpenSSLPreSharedKeySelector.createDetached(psks);
                 for (String protocol : sslHostConfig.getEnabledProtocols()) {
                     if (Constants.SSL_PROTO_TLSv1_2.equals(protocol) && clientMode) {
                         if (openssl_h_Compatibility.LIBRESSL) {
@@ -673,8 +728,7 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                             throw new SSLException(sm.getString("openssl.pskTls13Unsupported"));
                         }
                         SSL_CTX_set_psk_use_session_callback(state.sslCtx, SSL_psk_use_session_cb_func
-                                .allocate(new PskUseSessionCallback(selector, sessionIdContext, contextArena),
-                                        contextArena));
+                                .allocate(new PskUseSessionCallback(selector, sessionIdContext), contextArena));
                     } else if (Constants.SSL_PROTO_TLSv1_2.equals(protocol) && !clientMode) {
                         if (openssl_h_Compatibility.LIBRESSL) {
                             throw new SSLException(sm.getString("openssl.pskTls12Unsupported"));
@@ -695,8 +749,12 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
             }
 
             if (negotiableProtocols != null && !negotiableProtocols.isEmpty()) {
-                SSL_CTX_set_alpn_select_cb(state.sslCtx, SSL_CTX_set_alpn_select_cb$cb
-                        .allocate(new ALPNSelectCallback(negotiableProtocols), contextArena), state.sslCtx);
+                if (clientMode) {
+                    setAlpnProtocols(negotiableProtocols);
+                } else {
+                    SSL_CTX_set_alpn_select_cb(state.sslCtx, SSL_CTX_set_alpn_select_cb$cb
+                            .allocate(new ALPNSelectCallback(negotiableProtocols), contextArena), state.sslCtx);
+                }
             }
 
             // Log any non fatal init errors
@@ -706,19 +764,18 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                 errMessage = OpenSSLLibrary.getLastError();
             }
 
-            // Apply OpenSSLConfCmd if used
             OpenSSLConf openSslConf = sslHostConfig.getOpenSslConf();
             if (openSslConf != null && !MemorySegment.NULL.equals(state.confCtx)) {
-                // Check OpenSSLConfCmd if used
                 if (log.isTraceEnabled()) {
                     log.trace(sm.getString("openssl.checkConf"));
                 }
                 try {
                     if (!checkConf(openSslConf)) {
                         log.error(sm.getString("openssl.errCheckConf"));
+                        throw new Exception(sm.getString("openssl.errCheckConf"));
                     }
                 } catch (Exception e) {
-                    log.error(sm.getString("openssl.errCheckConf"), e);
+                    throw new Exception(sm.getString("openssl.errCheckConf"), e);
                 }
                 if (log.isTraceEnabled()) {
                     log.trace(sm.getString("openssl.applyConf"));
@@ -726,33 +783,52 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                 try {
                     if (!applyConf(openSslConf)) {
                         log.error(sm.getString("openssl.errApplyConf"));
+                        throw new SSLException(sm.getString("openssl.errApplyConf"));
                     }
                 } catch (Exception e) {
-                    log.error(sm.getString("openssl.errApplyConf"), e);
+                    throw new SSLException(sm.getString("openssl.errApplyConf"), e);
                 }
-                // Reconfigure the enabled protocols
+                // Reconfigure the enabled protocols using both the version bounds and option bits
+                long minProto = SSL_CTX_get_min_proto_version(state.sslCtx);
+                long maxProto = SSL_CTX_get_max_proto_version(state.sslCtx);
                 long opts = openssl_h_Compatibility.SSL_CTX_get_options(state.sslCtx);
                 List<String> enabled = new ArrayList<>();
                 // Seems like there is no way to explicitly disable SSLv2Hello
                 // in OpenSSL so it is always enabled
                 enabled.add(Constants.SSL_PROTO_SSLv2Hello);
-                if ((opts & SSL_OP_NO_TLSv1()) == 0) {
+                if (isProtocolEnabled(TLS1_VERSION(), minProto, maxProto, opts, SSL_OP_NO_TLSv1())) {
                     enabled.add(Constants.SSL_PROTO_TLSv1);
                 }
-                if ((opts & SSL_OP_NO_TLSv1_1()) == 0) {
+                if (isProtocolEnabled(TLS1_1_VERSION(), minProto, maxProto, opts, SSL_OP_NO_TLSv1_1())) {
                     enabled.add(Constants.SSL_PROTO_TLSv1_1);
                 }
-                if ((opts & SSL_OP_NO_TLSv1_2()) == 0) {
+                if (isProtocolEnabled(TLS1_2_VERSION(), minProto, maxProto, opts, SSL_OP_NO_TLSv1_2())) {
                     enabled.add(Constants.SSL_PROTO_TLSv1_2);
                 }
-                if ((opts & SSL_OP_NO_TLSv1_3()) == 0) {
+                if (isProtocolEnabled(TLS1_3_VERSION(), minProto, maxProto, opts, SSL_OP_NO_TLSv1_3())) {
                     enabled.add(Constants.SSL_PROTO_TLSv1_3);
                 }
-                if ((opts & SSL_OP_NO_SSLv3()) == 0) {
+                if (isProtocolEnabled(SSL3_VERSION(), minProto, maxProto, opts, SSL_OP_NO_SSLv3())) {
                     enabled.add(Constants.SSL_PROTO_SSLv3);
                 }
                 sslHostConfig.setEnabledProtocols(enabled.toArray(new String[0]));
-                // Reconfigure the enabled ciphers
+
+                // Configure any cipher generation required by the final range, unless explicitly configured
+                if (!hasCommand(openSslConf, "CipherString") && minProto <= TLS1_2_VERSION() &&
+                        SSL_CTX_set_cipher_list(state.sslCtx,
+                                localArena.allocateFrom(applyCipherPolicy(sslHostConfig.getCiphers()))) <= 0) {
+                    log.warn(sm.getString("engine.failedCipherList", sslHostConfig.getCiphers()));
+                }
+                if (!hasCommand(openSslConf, "Ciphersuites") && maxProto >= TLS1_3_VERSION()) {
+                    try {
+                        if (SSL_CTX_set_ciphersuites(state.sslCtx,
+                                localArena.allocateFrom(sslHostConfig.getCipherSuites())) <= 0) {
+                            log.warn(sm.getString("engine.failedCipherSuite", sslHostConfig.getCipherSuites()));
+                        }
+                    } catch (NoClassDefFoundError | UnsatisfiedLinkError e) {
+                        log.warn(sm.getString("engine.failedCipherSuite", sslHostConfig.getCipherSuites()));
+                    }
+                }
                 sslHostConfig.setEnabledCiphers(getCiphers(state.sslCtx));
             }
 
@@ -763,17 +839,30 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
             sessionContext.setSessionIdContext(sessionIdContext);
             sslHostConfig.setOpenSslContext(Long.valueOf(state.sslCtx.address()));
             initialized = true;
-        } catch (Exception e) {
-            cause = e;
+        } catch (Throwable t) {
+            cause = t;
             success = false;
         }
         if (!success) {
+            if (Long.valueOf(sslCtxAddress).equals(sslHostConfig.getOpenSslContext())) {
+                sslHostConfig.setOpenSslContext(null);
+            }
+            sessionContext = null;
+            initialized = false;
             destroy();
+            if (cause instanceof Error error) {
+                throw error;
+            }
             throw new KeyManagementException(sm.getString("openssl.errorSSLCtxInit"), cause);
         }
     }
 
 
+    /**
+     * Returns the native SSL context.
+     *
+     * @return the native SSL context segment, owned by this context and not to be freed by the caller
+     */
     public MemorySegment getSSLContext() {
         return state.sslCtx;
     }
@@ -782,26 +871,31 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
     private static class TmpDHCallback implements SSL_CTX_set_tmp_dh_callback$dh.Function {
         @Override
         public MemorySegment apply(MemorySegment ssl, int isExport, int keylength) {
-            var pkey = SSL_get_privatekey(ssl);
-            int type = (MemorySegment.NULL.equals(pkey)) ? EVP_PKEY_NONE() : EVP_PKEY_base_id(pkey);
-            /*
-             * OpenSSL will call us with either keylen == 512 or keylen == 1024 (see the definition of
-             * SSL_EXPORT_PKEYLENGTH in ssl_locl.h). Adjust the DH parameter length according to the size of the RSA/DSA
-             * private key used for the current connection, and always use at least 1024-bit parameters. Note: This may
-             * cause interoperability issues with implementations which limit their DH support to 1024 bit - e.g. Java 7
-             * and earlier. In this case, SSLCertificateFile can be used to specify fixed 1024-bit DH parameters (with
-             * the effect that OpenSSL skips this callback).
-             */
-            int keylen = 0;
-            if (type == EVP_PKEY_RSA() || type == EVP_PKEY_DSA()) {
-                keylen = EVP_PKEY_bits(pkey);
-            }
-            for (int i = 0; i < OpenSSLLibrary.dhParameters.length; i++) {
-                if (OpenSSLLibrary.dhParameters[i] != null && keylen >= OpenSSLLibrary.dhParameters[i].min) {
-                    return OpenSSLLibrary.dhParameters[i].dh;
+            try {
+                var pkey = SSL_get_privatekey(ssl);
+                int type = (MemorySegment.NULL.equals(pkey)) ? EVP_PKEY_NONE() : EVP_PKEY_base_id(pkey);
+                /*
+                 * OpenSSL will call us with either keylen == 512 or keylen == 1024 (see the definition of
+                 * SSL_EXPORT_PKEYLENGTH in ssl_locl.h). Adjust the DH parameter length according to the size of the RSA/DSA
+                 * private key used for the current connection, and always use at least 1024-bit parameters. Note: This may
+                 * cause interoperability issues with implementations which limit their DH support to 1024 bit - e.g. Java 7
+                 * and earlier. In this case, SSLCertificateFile can be used to specify fixed 1024-bit DH parameters (with
+                 * the effect that OpenSSL skips this callback).
+                 */
+                int keylen = 0;
+                if (type == EVP_PKEY_RSA() || type == EVP_PKEY_DSA()) {
+                    keylen = EVP_PKEY_bits(pkey);
                 }
+                for (int i = 0; i < OpenSSLLibrary.dhParameters.length; i++) {
+                    if (OpenSSLLibrary.dhParameters[i] != null && keylen >= OpenSSLLibrary.dhParameters[i].min) {
+                        return OpenSSLLibrary.dhParameters[i].dh;
+                    }
+                }
+                return MemorySegment.NULL;
+            } catch (Throwable t) {
+                log.error(sm.getString("openssl.callbackError"), t);
+                return MemorySegment.NULL;
             }
-            return MemorySegment.NULL;
         }
     }
 
@@ -841,6 +935,8 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                         protocolStart += protocolLength;
                     }
                 }
+            } catch (Throwable t) {
+                log.error(sm.getString("openssl.callbackError"), t);
             }
             return SSL_TLSEXT_ERR_NOACK();
         }
@@ -856,17 +952,22 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
 
         @Override
         public int apply(MemorySegment ssl, MemorySegment identity, MemorySegment psk, int maxPskLength) {
-            if (MemorySegment.NULL.equals(identity)) {
+            try {
+                if (MemorySegment.NULL.equals(identity)) {
+                    return 0;
+                }
+                byte[] key = selector.select(ssl.address(), identity.getString(0));
+                if (key == null || key.length == 0 || key.length > maxPskLength) {
+                    return 0;
+                }
+                try (var localArena = Arena.ofConfined()) {
+                    psk.reinterpret(key.length, localArena, null).copyFrom(MemorySegment.ofArray(key));
+                }
+                return key.length;
+            } catch (Throwable t) {
+                log.error(sm.getString("openssl.callbackError"), t);
                 return 0;
             }
-            byte[] key = selector.select(ssl.address(), identity.getString(0));
-            if (key == null || key.length == 0 || key.length > maxPskLength) {
-                return 0;
-            }
-            try (var localArena = Arena.ofConfined()) {
-                psk.reinterpret(key.length, localArena, null).copyFrom(MemorySegment.ofArray(key));
-            }
-            return key.length;
         }
     }
 
@@ -897,7 +998,8 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                     psk.reinterpret(key.length, localArena, null).copyFrom(MemorySegment.ofArray(key));
                 }
                 return key.length;
-            } catch (RuntimeException e) {
+            } catch (Throwable t) {
+                log.error(sm.getString("openssl.callbackError"), t);
                 return 0;
             }
         }
@@ -908,13 +1010,12 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
         private final OpenSSLPreSharedKeySelector selector;
         // OpenSSL rejects the session unless it has the session ID context that is configured for the SSL context
         private final byte[] sessionIdContext;
-        private final Arena contextArena;
+        private final Arena identityArena = Arena.ofAuto();
         private final Map<String,ClientIdentity> identities = new ConcurrentHashMap<>();
 
-        PskUseSessionCallback(OpenSSLPreSharedKeySelector selector, byte[] sessionIdContext, Arena contextArena) {
+        PskUseSessionCallback(OpenSSLPreSharedKeySelector selector, byte[] sessionIdContext) {
             this.selector = selector;
             this.sessionIdContext = sessionIdContext;
-            this.contextArena = contextArena;
         }
 
         @Override
@@ -924,6 +1025,9 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                 MemorySegment sessionPointerSegment =
                         sessionPointer.reinterpret(ValueLayout.ADDRESS.byteSize(), localArena, null);
                 sessionPointerSegment.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
+                identity.reinterpret(ValueLayout.ADDRESS.byteSize(), localArena, null)
+                        .set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
+                setIdentityLength(identityLength.reinterpret(ValueLayout.ADDRESS.byteSize(), localArena, null), 0);
 
                 String[] selectedIdentity = new String[1];
                 int[] cipherSuite = new int[1];
@@ -941,6 +1045,10 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                 if (MemorySegment.NULL.equals(cipher)
                         || !Constants.SSL_PROTO_TLSv1_3.equals(SSL_CIPHER_get_version(cipher).getString(0))) {
                     return 0;
+                }
+                if (!isPskDigestCompatible(cipher, md)) {
+                    // Ignore an incompatible PSK so OpenSSL can try another PSK or a full handshake.
+                    return 1;
                 }
 
                 MemorySegment session = SSL_SESSION_new();
@@ -967,8 +1075,8 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                             identities.computeIfAbsent(selectedIdentity[0], this::createIdentity);
                     identity.reinterpret(ValueLayout.ADDRESS.byteSize(), localArena, null)
                             .set(ValueLayout.ADDRESS, 0, clientIdentity.value());
-                    identityLength.reinterpret(ValueLayout.JAVA_LONG.byteSize(), localArena, null)
-                            .set(ValueLayout.JAVA_LONG, 0, clientIdentity.length());
+                    setIdentityLength(identityLength.reinterpret(ValueLayout.ADDRESS.byteSize(), localArena, null),
+                            clientIdentity.length());
                     sessionPointerSegment.set(ValueLayout.ADDRESS, 0, session);
                     success = true;
                     return 1;
@@ -977,12 +1085,15 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                         SSL_SESSION_free(session);
                     }
                 }
+            } catch (Throwable t) {
+                log.error(sm.getString("openssl.callbackError"), t);
+                return 0;
             }
         }
 
         private ClientIdentity createIdentity(String identity) {
             byte[] bytes = identity.getBytes(StandardCharsets.UTF_8);
-            return new ClientIdentity(contextArena.allocateFrom(identity), bytes.length);
+            return new ClientIdentity(identityArena.allocateFrom(identity), bytes.length);
         }
     }
 
@@ -992,13 +1103,25 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
 
     private static class CertVerifyCallback implements SSL_CTX_set_cert_verify_callback$cb.Function {
         private final X509TrustManager x509TrustManager;
+        private final boolean clientMode;
 
-        CertVerifyCallback(X509TrustManager x509TrustManager) {
+        CertVerifyCallback(X509TrustManager x509TrustManager, boolean clientMode) {
             this.x509TrustManager = x509TrustManager;
+            this.clientMode = clientMode;
         }
 
         @Override
-        public int apply(MemorySegment /* X509_STORE_CTX */ x509_ctx, MemorySegment param) {
+        public int apply(MemorySegment x509_ctx, MemorySegment param) {
+            try {
+                return verify(x509_ctx, param);
+            } catch (Throwable t) {
+                log.error(sm.getString("openssl.callbackError"), t);
+                return 0;
+            }
+        }
+
+
+        private int verify(MemorySegment x509_ctx, MemorySegment param) {
             if (log.isTraceEnabled()) {
                 log.trace("Certificate verification");
             }
@@ -1020,14 +1143,11 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                 String authMethod = (MemorySegment.NULL.equals(cipher)) ? "UNKNOWN" :
                         getCipherAuthenticationMethod(SSL_CIPHER_get_auth_nid(cipher), SSL_CIPHER_get_kx_nid(cipher));
                 X509Certificate[] peerCerts = certificates(certificateChain);
-                x509TrustManager.checkClientTrusted(peerCerts, authMethod);
+                checkTrusted(x509TrustManager, clientMode, peerCerts, authMethod);
                 OpenSSLEngine.markPostHandshakeAuthComplete(ssl);
                 return 1;
             } catch (Throwable t) {
-                ExceptionUtils.handleThrowable(t);
-                if (log.isDebugEnabled()) {
-                    log.debug(sm.getString("openssl.certificateVerificationFailed"), t);
-                }
+                log.error(sm.getString("openssl.certificateVerificationFailed"), t);
             }
             return 0;
         }
@@ -1051,13 +1171,33 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
     private static final String SSL_TXT_ECDH = "ECDH";
     private static final String SSL_TXT_ECDSA = "ECDSA";
 
+    private static void setIdentityLength(MemorySegment segment, long length) {
+        if (ValueLayout.ADDRESS.byteSize() == ValueLayout.JAVA_LONG.byteSize()) {
+            segment.set(ValueLayout.JAVA_LONG, 0, length);
+        } else {
+            segment.set(ValueLayout.JAVA_INT, 0, (int) length);
+        }
+    }
+
+
+    static boolean isPskDigestCompatible(MemorySegment cipher, MemorySegment md) {
+        return MemorySegment.NULL.equals(md) ||
+                SSL_CIPHER_get_handshake_digest(cipher).address() == md.address();
+    }
+
+
+    static void checkTrusted(X509TrustManager trustManager, boolean clientMode, X509Certificate[] chain,
+            String authMethod) throws CertificateException {
+        if (clientMode) {
+            trustManager.checkServerTrusted(chain, authMethod);
+        } else {
+            trustManager.checkClientTrusted(chain, authMethod);
+        }
+    }
+
+
     private static String getCipherAuthenticationMethod(int auth, int kx) {
-        // Mirrors the computation Tomcat Native performs for the JNI based
-        // implementation: a switch on the key exchange NID of the current
-        // cipher, using the authentication NID to disambiguate where
-        // required. Combinations without a JSSE authentication type,
-        // including the TLS 1.3 "any" values, result in "UNKNOWN" there and
-        // do so here.
+        // Match the JNI authentication-method mapping, including UNKNOWN for unsupported combinations.
         return switch (kx) {
             case NID_kx_rsa -> SSL_TXT_RSA;
             case NID_kx_dhe -> switch (auth) {
@@ -1085,35 +1225,44 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
 
         @Override
         public int apply(MemorySegment /* char **/ buf, int bufsiz, int verify, MemorySegment /* void **/ cb) {
-            if (log.isTraceEnabled()) {
-                log.trace("Return password for certificate");
-            }
-            if (callbackPassword != null && !callbackPassword.isEmpty()) {
-                try (var localArena = Arena.ofConfined()) {
-                    MemorySegment callbackPasswordNative = localArena.allocateFrom(callbackPassword);
-                    if (callbackPasswordNative.byteSize() > bufsiz) {
-                        // The password is too long
-                        log.error(sm.getString("openssl.passwordTooLong"));
-                    } else {
-                        MemorySegment bufSegment = buf.reinterpret(bufsiz, localArena, null);
-                        bufSegment.copyFrom(callbackPasswordNative);
-                        return (int) callbackPasswordNative.byteSize();
+            try {
+                if (log.isTraceEnabled()) {
+                    log.trace("Return password for certificate");
+                }
+                if (callbackPassword != null && !callbackPassword.isEmpty()) {
+                    try (var localArena = Arena.ofConfined()) {
+                        MemorySegment callbackPasswordNative = localArena.allocateFrom(callbackPassword);
+                        if (callbackPasswordNative.byteSize() > bufsiz) {
+                            log.error(sm.getString("openssl.passwordTooLong"));
+                        } else {
+                            MemorySegment bufSegment = buf.reinterpret(bufsiz, localArena, null);
+                            bufSegment.copyFrom(callbackPasswordNative);
+                            // OpenSSL expects the password length excluding the NUL terminator.
+                            return (int) callbackPasswordNative.byteSize() - 1;
+                        }
                     }
                 }
+            } catch (Throwable t) {
+                log.error(sm.getString("openssl.callbackError"), t);
             }
             return 0;
         }
     }
 
 
+    /**
+     * Loads and applies a certificate and its private key to the SSL context.
+     *
+     * @param certificate the certificate configuration
+     * @param localArena the arena used for temporary native allocations
+     *
+     * @return {@code true} if loading and applying succeeded, {@code false} otherwise
+     *
+     * @throws Exception if an error occurs
+     */
     public boolean addCertificate(SSLHostConfigCertificate certificate, Arena localArena) throws Exception {
-        // Load Server key and certificate
         if (certificate.getCertificateFile() != null) {
-            // Reading the material (PEM certificate and key with an optional
-            // ENGINE fallback for the key, or a PKCS#12 bundle) is delegated
-            // to CertificateLoader, which logs failures. The entry owns the
-            // native leaf, key and chain objects; applying it below transfers
-            // the references OpenSSL needs.
+            // Delegate certificate and key loading to CertificateLoader, which owns the native entry.
             CertificateLoader.CertificateEntry entry = CertificateLoader.loadCertEntry(certificate,
                     localArena, keyFile -> {
                         if (MemorySegment.NULL.equals(OpenSSLLibrary.enginePointer)) {
@@ -1137,7 +1286,7 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                     : createMemoryBio(localArena, certificateFileBytes);
             if (!MemorySegment.NULL.equals(certificateBIO)) {
                 try {
-                    if (certificate.getType() == Type.RSA) {
+                    if (certificate.getType() == Type.RSA || certificate.getType() == Type.UNDEFINED) {
                         BIO_reset(certificateBIO);
                         if (!openssl_h_Compatibility.BORINGSSL) {
                             if (!openssl_h_Compatibility.OPENSSL3) {
@@ -1181,7 +1330,6 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
                                 EC_KEY_free(eckey);
                                 EC_GROUP_free(ecparams);
                             }
-                            // Set callback for DH parameters
                             SSL_CTX_set_tmp_dh_callback(state.sslCtx,
                                     SSL_CTX_set_tmp_dh_callback$dh.allocate(new TmpDHCallback(), contextArena));
                         } else {
@@ -1227,21 +1375,26 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
             if (!applyCertEntry(entry)) {
                 return false;
             }
-            if (!openssl_h_Compatibility.OPENSSL3) {
-                // Set callback for DH parameters
-                SSL_CTX_set_tmp_dh_callback(state.sslCtx,
-                        SSL_CTX_set_tmp_dh_callback$dh.allocate(new TmpDHCallback(), contextArena));
-            } else {
-                // The key material is in memory only: no parameters can be
-                // read from a file, generate DH parameters automatically
-                SSL_CTX_set_dh_auto(state.sslCtx, 1);
+            if (!openssl_h_Compatibility.BORINGSSL) {
+                if (!openssl_h_Compatibility.OPENSSL3) {
+                    SSL_CTX_set_tmp_dh_callback(state.sslCtx,
+                            SSL_CTX_set_tmp_dh_callback$dh.allocate(new TmpDHCallback(), contextArena));
+                } else {
+                    // The key material is in memory only: no parameters can be
+                    // read from a file, generate DH parameters automatically
+                    SSL_CTX_set_dh_auto(state.sslCtx, 1);
+                }
             }
         }
-        // Set revocation
         boolean crlPresent = false;
         MemorySegment certificateStore = SSL_CTX_get_cert_store(state.sslCtx);
         if (sslHostConfig.getCertificateRevocationListFile() != null) {
             MemorySegment x509Lookup = X509_STORE_add_lookup(certificateStore, X509_LOOKUP_file());
+            if (MemorySegment.NULL.equals(x509Lookup)) {
+                throw new IllegalArgumentException(sm.getString(
+                        "openssl.errorLoadingCertificateRevocationListWithError",
+                        sslHostConfig.getCertificateRevocationListFile(), OpenSSLLibrary.getLastError()));
+            }
             var certificateRevocationListFileNative = localArena.allocateFrom(
                     SSLHostConfig.adjustRelativePath(sslHostConfig.getCertificateRevocationListFile()));
             if (X509_LOOKUP_load_file(x509Lookup, certificateRevocationListFileNative,
@@ -1254,6 +1407,11 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
         }
         if (sslHostConfig.getCertificateRevocationListPath() != null) {
             MemorySegment x509Lookup = X509_STORE_add_lookup(certificateStore, X509_LOOKUP_hash_dir());
+            if (MemorySegment.NULL.equals(x509Lookup)) {
+                throw new IllegalArgumentException(sm.getString(
+                        "openssl.errorLoadingCertificateRevocationListWithError",
+                        sslHostConfig.getCertificateRevocationListPath(), OpenSSLLibrary.getLastError()));
+            }
             var certificateRevocationListPathNative = localArena.allocateFrom(
                     SSLHostConfig.adjustRelativePath(sslHostConfig.getCertificateRevocationListPath()));
             if (X509_LOOKUP_add_dir(x509Lookup, certificateRevocationListPathNative,
@@ -1281,31 +1439,66 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
      */
     private boolean applyCertEntry(CertificateLoader.CertificateEntry entry) {
         boolean ok = true;
-        if (SSL_CTX_use_certificate(state.sslCtx, entry.leaf) <= 0) {
-            logLastError("openssl.errorLoadingCertificate");
-            ok = false;
-        }
-        if (ok && SSL_CTX_use_PrivateKey(state.sslCtx, entry.key) <= 0) {
-            logLastError("openssl.errorLoadingPrivateKey");
-            ok = false;
-        }
-        if (ok && SSL_CTX_check_private_key(state.sslCtx) <= 0) {
-            logLastError("openssl.errorPrivateKeyCheck");
-            ok = false;
-        }
-        X509_free(entry.leaf);
-        EVP_PKEY_free(entry.key);
-        for (MemorySegment chainCert : entry.chain) {
-            if (ok && SSL_CTX_add0_chain_cert(state.sslCtx, chainCert) > 0) {
-                continue;
-            }
-            if (ok) {
-                logLastError("openssl.errorAddingCertificate");
+        boolean[] chainTransferred = new boolean[entry.chain.length];
+        try {
+            if (SSL_CTX_use_certificate(state.sslCtx, entry.leaf) <= 0) {
+                logLastError("openssl.errorLoadingCertificate");
                 ok = false;
             }
-            X509_free(chainCert);
+            if (ok && SSL_CTX_use_PrivateKey(state.sslCtx, entry.key) <= 0) {
+                logLastError("openssl.errorLoadingPrivateKey");
+                ok = false;
+            }
+            if (ok && SSL_CTX_check_private_key(state.sslCtx) <= 0) {
+                logLastError("openssl.errorPrivateKeyCheck");
+                ok = false;
+            }
+            for (int i = 0; i < entry.chain.length; i++) {
+                MemorySegment chainCert = entry.chain[i];
+                if (ok && SSL_CTX_add0_chain_cert(state.sslCtx, chainCert) > 0) {
+                    chainTransferred[i] = true;
+                    continue;
+                }
+                if (ok) {
+                    logLastError("openssl.errorAddingCertificate");
+                    ok = false;
+                }
+            }
+            return ok;
+        } finally {
+            X509_free(entry.leaf);
+            EVP_PKEY_free(entry.key);
+            for (int i = 0; i < entry.chain.length; i++) {
+                if (!chainTransferred[i]) {
+                    X509_free(entry.chain[i]);
+                }
+            }
         }
-        return ok;
+    }
+
+
+    private void setAlpnProtocols(List<byte[]> protocols) throws SSLException {
+        int length = 0;
+        for (byte[] protocol : protocols) {
+            length += protocol.length + 1;
+        }
+        try (var localArena = Arena.ofConfined()) {
+            MemorySegment alpnProtos = localArena.allocate(length);
+            int offset = 0;
+            for (byte[] protocol : protocols) {
+                alpnProtos.set(ValueLayout.JAVA_BYTE, offset, (byte) protocol.length);
+                offset++;
+                alpnProtos.asSlice(offset, protocol.length).copyFrom(MemorySegment.ofArray(protocol));
+                offset += protocol.length;
+            }
+            try {
+                if (SSL_CTX_set_alpn_protos(state.sslCtx, alpnProtos, length) != 0) {
+                    throw new SSLException(sm.getString("openssl.errorSettingAlpn"));
+                }
+            } catch (NoClassDefFoundError | UnsatisfiedLinkError e) {
+                throw new SSLException(sm.getString("openssl.errorSettingAlpn"), e);
+            }
+        }
     }
 
 
@@ -1360,9 +1553,14 @@ public class OpenSSLContext implements org.apache.tomcat.util.net.SSLContext {
 
     @Override
     public SSLEngine createSSLEngine() {
-        return new OpenSSLEngine(cleaner, state.sslCtx, defaultProtocol, clientMode, sessionContext, alpn, initialized,
-                sslHostConfig.getCertificateVerificationDepth(),
-                sslHostConfig.getCertificateVerification() == CertificateVerification.OPTIONAL_NO_CA, noOcspCheck,
+        if (destroyed) {
+            throw new IllegalStateException(sm.getString("openssl.contextDestroyed"));
+        }
+        if (!initialized) {
+            throw new IllegalStateException(sm.getString("openssl.contextNotInitialized"));
+        }
+        return new OpenSSLEngine(cleaner, state.sslCtx, enabledProtocol, clientMode, sessionContext, alpn, initialized,
+                sslHostConfig.getCertificateVerification(), sslHostConfig.getCertificateVerificationDepth(), noOcspCheck,
                 ocspSoftFail, ocspTimeout, ocspVerifyFlags);
     }
 

@@ -19,6 +19,7 @@ package org.apache.catalina.connector;
 import java.io.BufferedWriter;
 import java.io.IOException;
 import java.io.Writer;
+import java.nio.CharBuffer;
 import java.nio.charset.StandardCharsets;
 
 import jakarta.servlet.ServletException;
@@ -33,6 +34,7 @@ import org.apache.catalina.Context;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
 import org.apache.tomcat.util.buf.ByteChunk;
+import org.apache.tomcat.util.buf.C2BConverter;
 
 public class TestOutputBuffer extends TomcatBaseTest {
 
@@ -177,6 +179,81 @@ public class TestOutputBuffer extends TomcatBaseTest {
 
         bc.setCharset(StandardCharsets.UTF_8);
         Assert.assertEquals(data, bc.toString());
+    }
+
+
+    /*
+     * The converter holds back a high surrogate at the end of the char buffer. When the next char shows that it is
+     * unpaired it is replaced and the chars that follow it may not fit in the byte buffer. Those chars must still be
+     * written.
+     */
+    @Test
+    public void testUtf8UnpairedSurrogateBody() throws Exception {
+        // Create test data. This is carefully constructed to trigger the edge
+        // case. Small variations may cause the test to miss the edge case.
+        int size = OutputBuffer.DEFAULT_BUFFER_SIZE;
+        char twoBytes = (char) 0xE9;
+        StringBuilder sb = new StringBuilder();
+        // Fill the byte buffer so it is written
+        sb.append("aa");
+        for (int i = 0; i < size / 2 - 1; i++) {
+            sb.append(twoBytes);
+        }
+        // Leave 4 bytes free in the byte buffer
+        for (int i = 0; i < size / 2 - 2; i++) {
+            sb.append(twoBytes);
+        }
+        String prefix = sb.toString();
+        // The unpaired high surrogate is the last char of the char buffer. Its
+        // replacement needs 1 byte and the pair that follows needs 4.
+        String pair = new String(Character.toChars(0x1F600));
+        String data = prefix + pair.charAt(0) + pair;
+        String expected = prefix + '?' + pair;
+
+        Tomcat tomcat = getTomcatInstance();
+        Context root = tomcat.addContext("", TEMP_DIR);
+        Tomcat.addServlet(root, "Test", new Utf8WriteChars(data));
+        root.addServletMapping("/test", "Test");
+
+        tomcat.start();
+
+        ByteChunk bc = new ByteChunk();
+        getUrl("http://localhost:" + getPort() + "/test", bc, null);
+
+        bc.setCharset(StandardCharsets.UTF_8);
+        Assert.assertEquals(expected, bc.toString());
+    }
+
+
+    @Test
+    public void testRecycleRetainsConverter() throws Exception {
+        doTestRecycleConverter(16 * 8, true);
+    }
+
+
+    /*
+     * The byte buffer is discarded when it is too large. The converter references it so must be discarded as well.
+     */
+    @Test
+    public void testRecycleDiscardsConverterWithLargeBuffer() throws Exception {
+        doTestRecycleConverter(16 * 8 + 1, false);
+    }
+
+
+    private void doTestRecycleConverter(int bufferSize, boolean retained) throws Exception {
+        try (OutputBuffer outputBuffer = new OutputBuffer(8, new org.apache.coyote.Response())) {
+            outputBuffer.setBufferSize(bufferSize);
+            outputBuffer.checkConverter();
+            C2BConverter conv = outputBuffer.conv;
+            outputBuffer.realWriteChars(CharBuffer.wrap(new char[] { 'a' }));
+
+            outputBuffer.recycle();
+            outputBuffer.checkConverter();
+
+            Assert.assertEquals(Boolean.valueOf(retained), Boolean.valueOf(conv == outputBuffer.conv));
+            // Nothing to write on close
+            outputBuffer.setSuspended(true);
+        }
     }
 
 

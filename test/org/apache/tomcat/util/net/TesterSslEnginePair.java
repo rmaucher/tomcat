@@ -17,6 +17,7 @@
 package org.apache.tomcat.util.net;
 
 import java.nio.ByteBuffer;
+import java.nio.channels.SocketChannel;
 import java.util.Arrays;
 
 import javax.net.ssl.SSLContext;
@@ -38,6 +39,18 @@ public class TesterSslEnginePair {
 
 
     public TesterSslEnginePair() throws Exception {
+        this(null);
+    }
+
+
+    /**
+     * Creates a pair of engines that have completed a handshake.
+     *
+     * @param protocol The TLS protocol to use, or {@code null} to use the default
+     *
+     * @throws Exception if the handshake fails
+     */
+    public TesterSslEnginePair(String protocol) throws Exception {
         SSLContext serverCtx = SSLContext.getInstance("TLS");
         serverCtx.init(TesterSupport.getUserKeyManagers(TesterSupport.LOCALHOST_RSA_JKS), null, null);
         SSLContext clientCtx = SSLContext.getInstance("TLS");
@@ -47,17 +60,47 @@ public class TesterSslEnginePair {
         server.setUseClientMode(false);
         client = clientCtx.createSSLEngine("localhost", 443);
         client.setUseClientMode(true);
+        if (protocol != null) {
+            server.setEnabledProtocols(new String[] { protocol });
+            client.setEnabledProtocols(new String[] { protocol });
+        }
         handshake();
-    }
-
-
-    public SSLEngine getServer() {
-        return server;
     }
 
 
     public int getApplicationBufferSize() {
         return server.getSession().getApplicationBufferSize();
+    }
+
+
+    /**
+     * Creates a channel for the server end of a connection that uses the server engine, as if the handshake had just
+     * completed.
+     *
+     * @param bufferHandler The socket buffers for the channel
+     * @param socket        The server end of the connection
+     *
+     * @return the channel
+     */
+    public SecureNioChannel newServerChannel(SocketBufferHandler bufferHandler, SocketChannel socket) {
+        SecureNioChannel channel = new SecureNioChannel(bufferHandler, new NioEndpoint());
+        initServerChannel(channel, socket);
+        return channel;
+    }
+
+
+    /**
+     * Configures a channel as the server end of a connection that uses the server engine, as if the handshake had just
+     * completed.
+     *
+     * @param channel The channel to configure
+     * @param socket  The server end of the connection
+     */
+    public void initServerChannel(SecureNioChannel channel, SocketChannel socket) {
+        channel.sc = socket;
+        channel.sslEngine = server;
+        channel.sniComplete = true;
+        channel.handshakeComplete = true;
     }
 
 

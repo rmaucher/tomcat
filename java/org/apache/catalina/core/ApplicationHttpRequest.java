@@ -205,22 +205,6 @@ class ApplicationHttpRequest extends HttpServletRequestWrapper {
      * @param request      The servlet request being wrapped
      * @param context      The target context for the wrapped request
      * @param crossContext {@code true} if the wrapped request will be a cross-context request, otherwise {@code false}
-     *
-     * @deprecated Use {@link #ApplicationHttpRequest(HttpServletRequest, Context, boolean, Wrapper)}. Will be removed
-     *                 in Tomcat 12 onwards.
-     */
-    @Deprecated
-    ApplicationHttpRequest(HttpServletRequest request, Context context, boolean crossContext) {
-        this(request, context, crossContext, null);
-    }
-
-
-    /**
-     * Construct a new wrapped request around the specified servlet request.
-     *
-     * @param request      The servlet request being wrapped
-     * @param context      The target context for the wrapped request
-     * @param crossContext {@code true} if the wrapped request will be a cross-context request, otherwise {@code false}
      * @param wrapper      The target Servlet for the wrapped request
      */
     ApplicationHttpRequest(HttpServletRequest request, Context context, boolean crossContext, Wrapper wrapper) {
@@ -418,12 +402,15 @@ class ApplicationHttpRequest extends HttpServletRequestWrapper {
 
         // Convert a request-relative path to a context-relative one
         String servletPath = (String) getAttribute(RequestDispatcher.INCLUDE_SERVLET_PATH);
+        String pathInfo;
         if (servletPath == null) {
             servletPath = getServletPath();
+            pathInfo = getPathInfo();
+        } else {
+            pathInfo = (String) getAttribute(RequestDispatcher.INCLUDE_PATH_INFO);
         }
 
         // Add the path info, if there is any
-        String pathInfo = getPathInfo();
         String requestPath;
 
         if (pathInfo == null) {

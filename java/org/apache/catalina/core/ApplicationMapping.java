@@ -73,14 +73,22 @@ public class ApplicationMapping {
                                 mappingData.matchType, servletName);
                         break;
                     case PATH:
+                        String wrapperPath = mappingData.wrapperPath.toString();
+                        String pathInfo = mappingData.pathInfo.toString();
+                        if (mappingData.jspWildCardPath != null) {
+                            // The wrapper path holds the full path for a JSP wildcard mapping
+                            if (wrapperPath.length() > mappingData.jspWildCardPath.length()) {
+                                pathInfo = wrapperPath.substring(mappingData.jspWildCardPath.length());
+                            }
+                            wrapperPath = mappingData.jspWildCardPath;
+                        }
                         String matchValue;
-                        if (mappingData.pathInfo.isNull()) {
+                        if (pathInfo == null) {
                             matchValue = null;
                         } else {
-                            matchValue = mappingData.pathInfo.toString().substring(1);
+                            matchValue = pathInfo.substring(1);
                         }
-                        mapping = new MappingImpl(matchValue, mappingData.wrapperPath.toString() + "/*",
-                                mappingData.matchType, servletName);
+                        mapping = new MappingImpl(matchValue, wrapperPath + "/*", mappingData.matchType, servletName);
                         break;
                 }
             }
@@ -96,8 +104,22 @@ public class ApplicationMapping {
         mapping = null;
     }
 
-    private record MappingImpl(String matchValue, String pattern, MappingMatch mappingType, String servletName)
-            implements HttpServletMapping {
+    /*
+     * Not a record. The record accessors would be found by EL first and they are not accessible.
+     */
+    private static class MappingImpl implements HttpServletMapping {
+
+        private final String matchValue;
+        private final String pattern;
+        private final MappingMatch mappingType;
+        private final String servletName;
+
+        MappingImpl(String matchValue, String pattern, MappingMatch mappingType, String servletName) {
+            this.matchValue = matchValue;
+            this.pattern = pattern;
+            this.mappingType = mappingType;
+            this.servletName = servletName;
+        }
 
         @Override
         public String getMatchValue() {

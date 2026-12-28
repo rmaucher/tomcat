@@ -233,6 +233,12 @@ public class StandardSession implements HttpSession, Session, Serializable {
     protected transient boolean lastAccessAtStart;
 
 
+    /**
+     * The names of the attributes that were not written the last time this session was serialized.
+     */
+    private transient volatile String[] notSerializedAttributeNames = null;
+
+
     // ----------------------------------------------------- Session Properties
 
 
@@ -686,6 +692,21 @@ public class StandardSession implements HttpSession, Session, Serializable {
 
 
     /**
+     * Remove, with the usual notifications, the attributes that were not written the last time this session was
+     * serialized. Used when the copy of the session in memory is about to be discarded.
+     */
+    public void removeNotSerializedAttributes() {
+        String[] names = notSerializedAttributeNames;
+        notSerializedAttributeNames = null;
+        if (names != null) {
+            for (String name : names) {
+                removeAttributeInternal(name, true);
+            }
+        }
+    }
+
+
+    /**
      * Perform the internal processing required to passivate this session.
      */
     public void passivate() {
@@ -1002,6 +1023,8 @@ public class StandardSession implements HttpSession, Session, Serializable {
         }
         // Construct an event with the new value
         HttpSessionBindingEvent event = null;
+        // Constructed on demand when an existing value is replaced
+        HttpSessionBindingEvent replacedEvent = null;
 
         // Call the valueBound() method if necessary
         boolean valueBoundHasBeenCalled = false;
@@ -1070,10 +1093,10 @@ public class StandardSession implements HttpSession, Session, Serializable {
                 if (unbound != null) {
                     if (unbound != value || manager.getNotifyAttributeListenerOnUnchangedValue()) {
                         context.fireContainerEvent("beforeSessionAttributeReplaced", listener);
-                        if (event == null) {
-                            event = new HttpSessionBindingEvent(getSession(), name, unbound);
+                        if (replacedEvent == null) {
+                            replacedEvent = new HttpSessionBindingEvent(getSession(), name, unbound);
                         }
-                        listener.attributeReplaced(event);
+                        listener.attributeReplaced(replacedEvent);
                         context.fireContainerEvent("afterSessionAttributeReplaced", listener);
                     }
                 } else {
@@ -1105,7 +1128,7 @@ public class StandardSession implements HttpSession, Session, Serializable {
 
     private void notifyAttributeUnbound(String name, Object value) {
         try {
-            ((HttpSessionBindingListener) value).valueUnbound(new HttpSessionBindingEvent(getSession(), name));
+            ((HttpSessionBindingListener) value).valueUnbound(new HttpSessionBindingEvent(getSession(), name, value));
         } catch (Throwable t) {
             ExceptionUtils.handleThrowable(t);
             manager.getContext().getLogger().error(sm.getString("standardSession.bindingEvent"), t);
@@ -1270,9 +1293,10 @@ public class StandardSession implements HttpSession, Session, Serializable {
      * <b>IMPLEMENTATION NOTE</b>: The owning Manager will not be stored in the serialized representation of this
      * Session. After calling <code>readObject()</code>, you must set the associated Manager explicitly.
      * <p>
-     * <b>IMPLEMENTATION NOTE</b>: Any attribute that is not Serializable will be unbound from the session, with
-     * appropriate actions if it implements HttpSessionBindingListener. If you do not want any such attributes, be sure
-     * the <code>distributable</code> property of the associated Manager is set to <code>true</code>.
+     * <b>IMPLEMENTATION NOTE</b>: Any attribute that is not Serializable, or that is excluded, is not written and
+     * stays in this session. Use {@link #removeNotSerializedAttributes()} to unbind such attributes when the session
+     * in memory is about to be discarded. If you do not want any such attributes, be sure the
+     * <code>distributable</code> property of the associated Manager is set to <code>true</code>.
      *
      * @param stream The output stream to write to
      *
@@ -1342,6 +1366,7 @@ public class StandardSession implements HttpSession, Session, Serializable {
         String[] keys = keys();
         List<String> saveNames = new ArrayList<>();
         List<Object> saveValues = new ArrayList<>();
+        List<String> notSavedNames = new ArrayList<>();
         for (String key : keys) {
             Object value = attributes.get(key);
             if (value == null) {
@@ -1350,9 +1375,10 @@ public class StandardSession implements HttpSession, Session, Serializable {
                 saveNames.add(key);
                 saveValues.add(value);
             } else {
-                removeAttributeInternal(key, true);
+                notSavedNames.add(key);
             }
         }
+        notSerializedAttributeNames = notSavedNames.toArray(new String[0]);
 
         // Serialize the attribute count and the Serializable attributes
         int n = saveNames.size();

@@ -93,10 +93,7 @@ public class TestClientCert extends TomcatBaseTest {
 
         getTomcatInstance().start();
 
-        Assume.assumeFalse("LibreSSL does not allow renegotiation",
-                TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.LIBRESSL));
-        Assume.assumeFalse("BoringSSL does not allow TLS renegotiation",
-                TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.BORINGSSL));
+        assumeRenegotiationSupported();
 
         // Unprotected resource
         ByteChunk res = getUrl("https://localhost:" + getPort() + "/unprotected");
@@ -152,10 +149,7 @@ public class TestClientCert extends TomcatBaseTest {
         Assert.assertTrue(tomcat.getConnector().setProperty("connectionTimeout", connectionTimeout));
         tomcat.start();
 
-        Assume.assumeFalse("LibreSSL does not allow renegotiation",
-                TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.LIBRESSL));
-        Assume.assumeFalse("BoringSSL does not allow TLS renegotiation",
-                TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.BORINGSSL));
+        assumeRenegotiationSupported();
 
         ByteChunk res = getUrl("https://localhost:" + getPort() + "/protected");
         Assert.assertEquals("OK-" + TesterSupport.ROLE, res.toString());
@@ -191,13 +185,24 @@ public class TestClientCert extends TomcatBaseTest {
 
     @Test
     public void testClientCertPostExpectContinue() throws Exception {
+        doTestClientCertPostExpectContinue("immediately");
+    }
+
+    /*
+     * The 100 response has to be sent before the request body is buffered, whenever the connector is configured to
+     * send it.
+     */
+    @Test
+    public void testClientCertPostExpectContinueOnRead() throws Exception {
+        doTestClientCertPostExpectContinue("onRead");
+    }
+
+    private void doTestClientCertPostExpectContinue(String continueResponseTiming) throws Exception {
         Tomcat tomcat = getTomcatInstance();
+        Assert.assertTrue(tomcat.getConnector().setProperty("continueResponseTiming", continueResponseTiming));
         tomcat.start();
 
-        Assume.assumeFalse("LibreSSL does not allow renegotiation",
-                TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.LIBRESSL));
-        Assume.assumeFalse("BoringSSL does not allow TLS renegotiation",
-                TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.BORINGSSL));
+        assumeRenegotiationSupported();
 
         try (Socket socket = HttpsURLConnection.getDefaultSSLSocketFactory().createSocket("localhost", getPort())) {
             socket.setSoTimeout(10000);
@@ -234,10 +239,7 @@ public class TestClientCert extends TomcatBaseTest {
         Tomcat tomcat = getTomcatInstance();
         tomcat.start();
 
-        Assume.assumeFalse("LibreSSL does not allow renegotiation",
-                TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.LIBRESSL));
-        Assume.assumeFalse("BoringSSL does not allow TLS renegotiation",
-                TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.BORINGSSL));
+        assumeRenegotiationSupported();
 
         byte[] body = new byte[bodySize];
         Arrays.fill(body, TesterSupport.DATA);
@@ -288,6 +290,14 @@ public class TestClientCert extends TomcatBaseTest {
             Assert.assertEquals("OK-" + expectedBodySize, res.toString());
         }
     }
+
+    private void assumeRenegotiationSupported() {
+        Assume.assumeFalse("LibreSSL does not allow renegotiation",
+                TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.LIBRESSL));
+        Assume.assumeFalse("BoringSSL does not allow TLS renegotiation",
+                TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.BORINGSSL));
+    }
+
 
     @Override
     public void setUp() throws Exception {

@@ -60,6 +60,7 @@ import org.apache.juli.logging.LogFactory;
 import org.apache.tomcat.util.buf.Asn1Parser;
 import org.apache.tomcat.util.http.Method;
 import org.apache.tomcat.util.net.Constants;
+import org.apache.tomcat.util.net.SSLHostConfig.CertificateVerification;
 import org.apache.tomcat.util.net.SSLUtil;
 import org.apache.tomcat.util.net.openssl.ciphers.OpenSSLCipherConfigurationParser;
 import org.apache.tomcat.util.openssl.SSL_CTX_set_verify$callback;
@@ -155,6 +156,7 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
     private boolean isOutboundDone;
     private boolean engineClosed;
     private boolean sendHandshakeError = false;
+    private String handshakeError = null;
 
     private final boolean clientMode;
     private final String fallbackApplicationProtocol;
@@ -177,17 +179,17 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
      * @param alpn                                {@code true} if alpn should be used, {@code false} otherwise
      * @param initialized                         {@code true} if this instance gets its protocol, cipher and client
      *                                                verification from the {@code SSL_CTX} {@code sslCtx}
+     * @param certificateVerification             The configured certificate verification mode
      * @param certificateVerificationDepth        Certificate verification depth
-     * @param certificateVerificationOptionalNoCA Skip CA verification in optional mode
      * @param noOcspCheck                         Enable OCSP if true
      * @param ocspSoftFail                        Allow OCSP checks to pass if the responder can't be contacted
      * @param ocspTimeout                         Timeout in ms to use for OCSP requests
      * @param ocspVerifyFlags                     Verification flags for OCSP
      */
     OpenSSLEngine(Cleaner cleaner, MemorySegment sslCtx, String fallbackApplicationProtocol, boolean clientMode,
-            OpenSSLSessionContext sessionContext, boolean alpn, boolean initialized, int certificateVerificationDepth,
-            boolean certificateVerificationOptionalNoCA, boolean noOcspCheck, boolean ocspSoftFail, int ocspTimeout,
-            int ocspVerifyFlags) {
+            OpenSSLSessionContext sessionContext, boolean alpn, boolean initialized,
+            CertificateVerification certificateVerification, int certificateVerificationDepth, boolean noOcspCheck,
+            boolean ocspSoftFail, int ocspTimeout, int ocspVerifyFlags) {
         if (sslCtx == null || MemorySegment.NULL.equals(sslCtx)) {
             throw new IllegalArgumentException(sm.getString("engine.noSSLContext"));
         }
@@ -223,7 +225,14 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
         this.sessionContext = sessionContext;
         this.alpn = alpn;
         this.initialized = initialized;
-        this.certificateVerificationOptionalNoCA = certificateVerificationOptionalNoCA;
+        this.certificateVerificationOptionalNoCA = certificateVerification == CertificateVerification.OPTIONAL_NO_CA;
+        if (!clientMode) {
+            setClientAuth(switch (certificateVerification) {
+                case NONE -> ClientAuthMode.NONE;
+                case OPTIONAL, OPTIONAL_NO_CA -> ClientAuthMode.OPTIONAL;
+                case REQUIRED -> ClientAuthMode.REQUIRE;
+            });
+        }
         cleanable = cleaner.register(this, state);
     }
 
@@ -276,7 +285,8 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
     private int writeEncryptedData(final MemorySegment networkBIO, final ByteBuffer src) throws SSLException {
         clearLastError();
         final int pos = src.position();
-        final int len = src.remaining();
+        // There may be more than one packet. Any data that is not written remains in the source buffer.
+        final int len = Math.min(src.remaining(), MAX_ENCRYPTED_PACKET_LENGTH);
         MemorySegment srcSegment = src.isDirect() ? MemorySegment.ofBuffer(src) : bufSegment;
         if (!src.isDirect()) {
             MemorySegment.copy(src.array(), src.arrayOffset() + pos, bufSegment, ValueLayout.JAVA_BYTE, 0, len);
@@ -405,7 +415,7 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
                 continueHandshake();
             }
 
-            return new SSLEngineResult(getEngineStatus(), getHandshakeStatus(), 0, bytesProduced);
+            return new SSLEngineResult(getWrapStatus(), getHandshakeStatus(), 0, bytesProduced);
         }
 
         // There was no pending data in the network BIO -- encrypt any application data
@@ -448,12 +458,12 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
                         throw new SSLException(e);
                     }
 
-                    return new SSLEngineResult(getEngineStatus(), getHandshakeStatus(), bytesConsumed, bytesProduced);
+                    return new SSLEngineResult(getWrapStatus(), getHandshakeStatus(), bytesConsumed, bytesProduced);
                 }
             }
         }
 
-        return new SSLEngineResult(getEngineStatus(), getHandshakeStatus(), bytesConsumed, bytesProduced);
+        return new SSLEngineResult(getWrapStatus(), getHandshakeStatus(), bytesConsumed, bytesProduced);
     }
 
     @Override
@@ -498,12 +508,10 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
             return new SSLEngineResult(getEngineStatus(), SSLEngineResult.HandshakeStatus.NEED_WRAP, 0, 0);
         }
 
-        int len = src.remaining();
-
-        // protect against protocol overflow attack vector
-        if (len > MAX_ENCRYPTED_PACKET_LENGTH) {
+        // The handshake failed and the peer has been informed. OpenSSL will not process any further data.
+        if (!handshakeFinished && handshakeError != null) {
             shutdown();
-            throw new SSLException(sm.getString("engine.oversizedPacket"));
+            throw new SSLException(handshakeError);
         }
 
         // Write encrypted data to network BIO
@@ -580,7 +588,9 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
             closeInbound();
         }
 
-        if (bytesProduced == 0 && (written == 0 || (written > 0 && !src.hasRemaining() && handshakeFinished))) {
+        // Once the close_notify from the peer has been processed there is no more data to wait for
+        if (bytesProduced == 0 && !isInboundDone &&
+                (written == 0 || (written > 0 && !src.hasRemaining() && handshakeFinished))) {
             return new SSLEngineResult(SSLEngineResult.Status.BUFFER_UNDERFLOW, getHandshakeStatus(), written, 0);
         } else {
             return new SSLEngineResult(getEngineStatus(), getHandshakeStatus(), written, bytesProduced);
@@ -726,7 +736,7 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
 
         final String cipherSuiteSpec = buf.toString();
         try (var localArena = Arena.ofConfined()) {
-            SSL_set_cipher_list(state.ssl, localArena.allocateFrom(cipherSuiteSpec));
+            SSL_set_cipher_list(state.ssl, localArena.allocateFrom(OpenSSLContext.applyCipherPolicy(cipherSuiteSpec)));
         } catch (Exception e) {
             throw new IllegalStateException(sm.getString("engine.failedCipherSuite", cipherSuiteSpec), e);
         }
@@ -947,6 +957,7 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
         if (log.isTraceEnabled()) {
             log.trace("Start renegotiate");
         }
+        handshakeError = null;
         clearLastError();
         int code;
         if (SSL_get_version(state.ssl).getString(0).equals(Constants.SSL_PROTO_TLSv1_3)) {
@@ -978,6 +989,10 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
             // Many errors can occur during handshake and need to be reported
             if (!handshakeFinished) {
                 sendHandshakeError = true;
+                // Later errors are likely to be a consequence of the first
+                if (handshakeError == null) {
+                    handshakeError = sslError;
+                }
             } else {
                 throw new SSLException(sslError);
             }
@@ -994,6 +1009,18 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
 
     private SSLEngineResult.Status getEngineStatus() {
         return engineClosed ? SSLEngineResult.Status.CLOSED : SSLEngineResult.Status.OK;
+    }
+
+    /*
+     * Receiving a close_notify from the peer only closes this engine for input. TLS 1.3 allows this side to continue to
+     * send data, RFC 8446 section 6.1. Earlier versions require that any pending writes are discarded, RFC 5246 section
+     * 7.2.1, so for those the engine is closed for output as well.
+     */
+    private SSLEngineResult.Status getWrapStatus() {
+        if (handshakeFinished && !isOutboundDone && Constants.SSL_PROTO_TLSv1_3.equals(version)) {
+            return SSLEngineResult.Status.OK;
+        }
+        return getEngineStatus();
     }
 
     @Override
@@ -1112,9 +1139,6 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
             return;
         }
         synchronized (this) {
-            if (clientAuth == mode) {
-                return;
-            }
             state.certificateVerifyMode = switch (mode) {
                 case NONE -> SSL_VERIFY_NONE();
                 case REQUIRE -> SSL_VERIFY_FAIL_IF_NO_PEER_CERT();
@@ -1137,20 +1161,34 @@ public final class OpenSSLEngine extends SSLEngine implements SSLUtil.ProtocolIn
     static class InfoCallback implements SSL_set_info_callback$cb.Function {
         @Override
         public void apply(MemorySegment ssl, int where, int ret) {
-            EngineState state = getState(ssl);
-            if (state == null) {
-                log.warn(sm.getString("engine.noSSLState", Long.valueOf(ssl.address())));
-                return;
-            }
-            if (0 != (where & SSL_CB_HANDSHAKE_DONE())) {
-                state.handshakeCount++;
+            try {
+                EngineState state = getState(ssl);
+                if (state == null) {
+                    log.warn(sm.getString("engine.noSSLState", Long.valueOf(ssl.address())));
+                    return;
+                }
+                if (0 != (where & SSL_CB_HANDSHAKE_DONE())) {
+                    state.handshakeCount++;
+                }
+            } catch (Throwable t) {
+                log.error(sm.getString("openssl.callbackError"), t);
             }
         }
     }
 
     static class VerifyCallback implements SSL_set_verify$callback.Function, SSL_CTX_set_verify$callback.Function {
         @Override
-        public int apply(int preverify_ok, MemorySegment /* X509_STORE_CTX */ x509ctx) {
+        public int apply(int preverify_ok, MemorySegment x509ctx) {
+            try {
+                return verify(preverify_ok, x509ctx);
+            } catch (Throwable t) {
+                log.error(sm.getString("openssl.callbackError"), t);
+                return 0;
+            }
+        }
+
+
+        private int verify(int preverify_ok, MemorySegment x509ctx) {
             MemorySegment ssl = X509_STORE_CTX_get_ex_data(x509ctx, SSL_get_ex_data_X509_STORE_CTX_idx());
             EngineState state = getState(ssl);
             if (state == null) {

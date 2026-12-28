@@ -589,13 +589,17 @@ public abstract class AbstractEndpoint<S, U> {
             getLog().debug(sm.getString("endpoint.tls.enabledGroups", groupList));
         }
 
+        String[] enabledProtocols = null;
+        String[] enabledCiphers = null;
         boolean firstCertificate = true;
         for (SSLHostConfigCertificate certificate : sslHostConfig.getCertificates(true)) {
             SSLUtil sslUtil = sslImplementation.getSSLUtil(certificate);
             if (firstCertificate) {
                 firstCertificate = false;
-                sslHostConfig.setEnabledProtocols(sslUtil.getEnabledProtocols());
-                sslHostConfig.setEnabledCiphers(sslUtil.getEnabledCiphers());
+                enabledProtocols = sslUtil.getEnabledProtocols();
+                enabledCiphers = sslUtil.getEnabledCiphers();
+                sslHostConfig.setEnabledProtocols(enabledProtocols);
+                sslHostConfig.setEnabledCiphers(enabledCiphers);
             }
 
             SSLContext sslContext = certificate.getSslContext();
@@ -607,6 +611,10 @@ public abstract class AbstractEndpoint<S, U> {
             // Reload, SSLContext provided - sslContext will be non-null and sslContextGenerated will be null
             // Reload, SSLContext not provided - sslContext non-null and equal to sslContextGenerated
             if (sslContext == null || sslContext == sslContextGenerated) {
+                // Each generated context must start with the same configuration. A previous context may have
+                // updated these values after applying OpenSSLConf.
+                sslHostConfig.setEnabledProtocols(enabledProtocols);
+                sslHostConfig.setEnabledCiphers(enabledCiphers);
                 try {
                     sslContext = sslUtil.createSSLContext(negotiableProtocols);
                 } catch (Exception e) {
@@ -1846,7 +1854,7 @@ public abstract class AbstractEndpoint<S, U> {
      */
     public void addNegotiatedProtocol(String negotiableProtocol) {
         if (negotiableProtocol.getBytes(StandardCharsets.UTF_8).length > 255) {
-            throw new IllegalArgumentException(sm.getString("abstractEndpoint.alpn.tooLong", negotiableProtocol));
+            throw new IllegalArgumentException(sm.getString("endpoint.alpn.tooLong", negotiableProtocol));
         }
         negotiableProtocols.add(negotiableProtocol);
     }
@@ -2120,17 +2128,22 @@ public abstract class AbstractEndpoint<S, U> {
                 if (getLog().isTraceEnabled()) {
                     getLog().trace("Socket unlock completed for:" + unlockAddress);
                 }
-            }
-            // Wait for up to 1000ms for acceptor thread to unlock. Particularly
-            // for the unit tests, we want to exit this loop as quickly as
-            // possible. However, we also don't want to trigger excessive CPU
-            // usage if the unlock takes longer than expected. Therefore, we
-            // initially wait for the unlock in a tight loop but if that takes
-            // more than 1ms we start using short sleeps to reduce CPU usage.
-            long startTime = System.nanoTime();
-            while (startTime + 1_000_000_000 > System.nanoTime() && acceptor.getState() == AcceptorState.RUNNING) {
-                if (startTime + 1_000_000 < System.nanoTime()) {
-                    Thread.sleep(1);
+
+                // Keep the socket open while waiting for the acceptor. With
+                // SO_LINGER(0), closing it earlier can reset the connection
+                // before accept() returns on macOS with the firewall enabled.
+                //
+                // Wait for up to 1000ms for acceptor thread to unlock. Particularly
+                // for the unit tests, we want to exit this loop as quickly as
+                // possible. However, we also don't want to trigger excessive CPU
+                // usage if the unlock takes longer than expected. Therefore, we
+                // initially wait for the unlock in a tight loop but if that takes
+                // more than 1ms we start using short sleeps to reduce CPU usage.
+                long startTime = System.nanoTime();
+                while (startTime + 1_000_000_000 > System.nanoTime() && acceptor.getState() == AcceptorState.RUNNING) {
+                    if (startTime + 1_000_000 < System.nanoTime()) {
+                        Thread.sleep(1);
+                    }
                 }
             }
         } catch (Throwable t) {

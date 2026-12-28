@@ -17,12 +17,14 @@
 package org.apache.tomcat.util.net.openssl;
 
 import java.lang.reflect.Method;
+import java.security.KeyManagementException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.logging.Level;
 
 import org.hamcrest.CoreMatchers;
 import org.hamcrest.MatcherAssert;
@@ -36,6 +38,7 @@ import org.junit.runners.Parameterized.Parameter;
 
 import org.apache.catalina.Lifecycle;
 import org.apache.catalina.LifecycleEvent;
+import org.apache.catalina.LifecycleException;
 import org.apache.catalina.LifecycleListener;
 import org.apache.catalina.connector.Connector;
 import org.apache.catalina.core.AprLifecycleListener;
@@ -160,6 +163,80 @@ public class TestOpenSSLConf extends TomcatBaseTest {
         MatcherAssert.assertThat("Wrong native SSL context ciphers", ciphers,
                 CoreMatchers.is(EXPECTED_CIPHERS));
     }
+
+    @Test
+    public void testCipherStringAlwaysDisablesWeakCiphers() throws Exception {
+        initOpenSSL();
+        SSLHostConfig sslHostConfig = initOpenSSLConfCmd("CipherString", "ALL:eNULL");
+        String[] ciphers = sslHostConfig.getEnabledCiphers();
+        Assert.assertNotNull(ciphers);
+        Assert.assertTrue(ciphers.length > 0);
+        for (String cipher : ciphers) {
+            Assert.assertFalse("NULL cipher was enabled: " + cipher, cipher.contains("NULL"));
+            Assert.assertFalse("Anonymous cipher was enabled: " + cipher, cipher.startsWith("ADH-"));
+            Assert.assertFalse("Export cipher was enabled: " + cipher, cipher.contains("EXP-") ||
+                    cipher.contains("EXP1024-"));
+        }
+    }
+
+
+    @Test
+    public void testProtocolBoundsAffectEnabledProtocols() throws Exception {
+        initOpenSSL();
+        SSLHostConfig sslHostConfig = initOpenSSLConfCmd("MinProtocol", "TLSv1.2", "MaxProtocol", "TLSv1.2");
+        List<String> protocols = Arrays.asList(sslHostConfig.getEnabledProtocols());
+        Assert.assertTrue(protocols.contains("TLSv1.2"));
+        Assert.assertFalse(protocols.contains("TLSv1.3"));
+        Assert.assertFalse(protocols.contains("TLSv1.1"));
+    }
+
+
+    @Test
+    public void testProtocolRangeChangeConfiguresTls13Ciphers() throws Exception {
+        initOpenSSL();
+        Assume.assumeTrue(hasTLS13());
+        SSLHostConfig sslHostConfig = getTomcatInstance().getConnector().findSslHostConfigs()[0];
+        sslHostConfig.setProtocols("TLSv1.2");
+        OpenSSLConf conf = new OpenSSLConf();
+        conf.addCmd(new OpenSSLConfCmd("MaxProtocol", "TLSv1.3"));
+        sslHostConfig.setOpenSslConf(conf);
+        getTomcatInstance().start();
+        Assert.assertTrue(Arrays.asList(sslHostConfig.getEnabledCiphers()).contains("TLS_AES_256_GCM_SHA384"));
+    }
+
+
+    @Test
+    public void testInvalidOpenSSLConfCommandIsFatal() throws Exception {
+        initOpenSSL();
+        OpenSSLConf conf = new OpenSSLConf();
+        conf.addCmd(new OpenSSLConfCmd("UnknownCommand", "value"));
+        getTomcatInstance().getConnector().findSslHostConfigs()[0].setOpenSslConf(conf);
+        // A command that fails checkConf must be fatal for both the
+        // tomcat-native (JNI) and FFM implementations: starting Tomcat
+        // must fail instead of silently continuing with the command ignored.
+        try (TomcatBaseTest.LogCapture log = attachLogCapture(Level.SEVERE,
+                "org.apache.tomcat.util.net.openssl.OpenSSLContext",
+                "org.apache.tomcat.util.net.openssl.panama.OpenSSLContext")) {
+            try {
+                getTomcatInstance().start();
+                Assert.fail("Expected LifecycleException for invalid OpenSSLConf command");
+            } catch (LifecycleException e) {
+                boolean sslContextFailure = false;
+                for (Throwable cause = e; cause != null; cause = cause.getCause()) {
+                    if (cause instanceof KeyManagementException) {
+                        sslContextFailure = true;
+                        break;
+                    }
+                }
+                Assert.assertTrue("Expected SSL context initialization to fail, got: " + e, sslContextFailure);
+            }
+            // Both implementations log the check failure via openssl.errCheckConf;
+            // the command name itself is only logged by the FFM implementation
+            // (tomcat-native's SSLConf.check throws instead).
+            Assert.assertTrue(log.containsText("Error during OpenSSLConf check"));
+        }
+    }
+
 
     @Test
     public void testOpenSSLConfCmdProtocol() throws Exception {

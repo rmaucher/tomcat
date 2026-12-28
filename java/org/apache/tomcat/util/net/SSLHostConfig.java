@@ -385,9 +385,13 @@ public class SSLHostConfig implements Serializable {
     /**
      * Expose in String form for JMX.
      *
-     * @return the configuration type as a string
+     * @return the configuration type as a string or {@code null} if no property that is specific to one type of
+     *             configuration has been set
      */
     public String getConfigType() {
+        if (configType == null) {
+            return null;
+        }
         return configType.name();
     }
 
@@ -504,12 +508,10 @@ public class SSLHostConfig implements Serializable {
     // ------------------------------------------- Nested configuration elements
 
     private void registerDefaultCertificate() {
-        if (defaultCertificate == null) {
-            SSLHostConfigCertificate defaultCertificate =
-                    new SSLHostConfigCertificate(this, SSLHostConfigCertificate.Type.UNDEFINED);
-            addCertificate(defaultCertificate);
-            this.defaultCertificate = defaultCertificate;
-        }
+        SSLHostConfigCertificate defaultCertificate =
+                new SSLHostConfigCertificate(this, SSLHostConfigCertificate.Type.UNDEFINED);
+        addCertificate(defaultCertificate);
+        this.defaultCertificate = defaultCertificate;
     }
 
 
@@ -556,7 +558,7 @@ public class SSLHostConfig implements Serializable {
         if (conf == null) {
             throw new IllegalArgumentException(sm.getString("sslHostConfig.opensslconf.null"));
         } else if (openSslConf != null) {
-            throw new IllegalArgumentException(sm.getString("sslHostConfig.opensslconf.alreadySet"));
+            throw new IllegalArgumentException(sm.getString("sslHostConfig.opensslconf.alreadyset"));
         }
         openSslConf = conf;
     }

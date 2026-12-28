@@ -30,6 +30,9 @@ import static org.apache.tomcat.util.openssl.openssl_h.*;
 @SuppressWarnings("javadoc")
 public class openssl_h_Macros {
 
+    private static final int SSL_CTRL_GET_MIN_PROTO_VERSION = 130;
+    private static final int SSL_CTRL_GET_MAX_PROTO_VERSION = 131;
+
 
     /**
      * Set maximum protocol version on the given context.
@@ -47,7 +50,7 @@ public class openssl_h_Macros {
             class Holder {
                 static final String NAME = "SSL_CTX_set_max_proto_version";
                 static final FunctionDescriptor DESC =
-                        FunctionDescriptor.of(openssl_h.C_LONG, openssl_h.C_POINTER, openssl_h.C_LONG);
+                        FunctionDescriptor.of(openssl_h.C_INT, openssl_h.C_POINTER, openssl_h.C_SHORT);
                 static final MethodHandle MH = Linker.nativeLinker().downcallHandle(openssl_h.findOrThrow(NAME), DESC);
             }
             var mh$ = Holder.MH;
@@ -55,7 +58,7 @@ public class openssl_h_Macros {
                 if (openssl_h.TRACE_DOWNCALLS) {
                     openssl_h.traceDowncall(Holder.NAME, sslCtx, Long.valueOf(version));
                 }
-                return (long) mh$.invokeExact(sslCtx, version);
+                return (int) mh$.invokeExact(sslCtx, (short) version);
             } catch (Throwable ex$) {
                 throw new AssertionError("should not reach here", ex$);
             }
@@ -81,7 +84,7 @@ public class openssl_h_Macros {
             class Holder {
                 static final String NAME = "SSL_CTX_set_min_proto_version";
                 static final FunctionDescriptor DESC =
-                        FunctionDescriptor.of(openssl_h.C_LONG, openssl_h.C_POINTER, openssl_h.C_LONG);
+                        FunctionDescriptor.of(openssl_h.C_INT, openssl_h.C_POINTER, openssl_h.C_SHORT);
                 static final MethodHandle MH = Linker.nativeLinker().downcallHandle(openssl_h.findOrThrow(NAME), DESC);
             }
             var mh$ = Holder.MH;
@@ -89,12 +92,106 @@ public class openssl_h_Macros {
                 if (openssl_h.TRACE_DOWNCALLS) {
                     openssl_h.traceDowncall(Holder.NAME, sslCtx, Long.valueOf(version));
                 }
-                return (long) mh$.invokeExact(sslCtx, version);
+                return (int) mh$.invokeExact(sslCtx, (short) version);
             } catch (Throwable ex$) {
                 throw new AssertionError("should not reach here", ex$);
             }
         } else {
             return SSL_CTX_ctrl(sslCtx, SSL_CTRL_SET_MIN_PROTO_VERSION(), version, MemorySegment.NULL);
+        }
+    }
+
+
+    /**
+     * Get the minimum protocol version on the given context.
+     *
+     * @param sslCtx the SSL context
+     *
+     * @return the minimum protocol version, or zero if automatic
+     */
+    public static long SSL_CTX_get_min_proto_version(MemorySegment sslCtx) {
+        if (openssl_h_Compatibility.BORINGSSL) {
+            class Holder {
+                static final MethodHandle MH = Linker.nativeLinker().downcallHandle(
+                        openssl_h.findOrThrow("SSL_CTX_get_min_proto_version"),
+                        FunctionDescriptor.of(openssl_h.C_SHORT, openssl_h.C_POINTER));
+            }
+            try {
+                return (short) Holder.MH.invokeExact(sslCtx);
+            } catch (Throwable ex$) {
+                throw new AssertionError("should not reach here", ex$);
+            }
+        } else {
+            return SSL_CTX_ctrl(sslCtx, SSL_CTRL_GET_MIN_PROTO_VERSION, 0, MemorySegment.NULL);
+        }
+    }
+
+
+    /**
+     * Get the maximum protocol version on the given context.
+     *
+     * @param sslCtx the SSL context
+     *
+     * @return the maximum protocol version, or zero if automatic
+     */
+    public static long SSL_CTX_get_max_proto_version(MemorySegment sslCtx) {
+        if (openssl_h_Compatibility.BORINGSSL) {
+            class Holder {
+                static final MethodHandle MH = Linker.nativeLinker().downcallHandle(
+                        openssl_h.findOrThrow("SSL_CTX_get_max_proto_version"),
+                        FunctionDescriptor.of(openssl_h.C_SHORT, openssl_h.C_POINTER));
+            }
+            try {
+                return (short) Holder.MH.invokeExact(sslCtx);
+            } catch (Throwable ex$) {
+                throw new AssertionError("should not reach here", ex$);
+            }
+        } else {
+            return SSL_CTX_ctrl(sslCtx, SSL_CTRL_GET_MAX_PROTO_VERSION, 0, MemorySegment.NULL);
+        }
+    }
+
+
+    /**
+     * Set the ALPN protocols on the given context.
+     *
+     * @param sslCtx    the SSL context
+     * @param protos    the protocols in ALPN wire format
+     * @param protosLen the length of the wire-format data
+     *
+     * @return 0 if successful, non-zero on failure
+     */
+    public static int SSL_CTX_set_alpn_protos(MemorySegment sslCtx, MemorySegment protos, int protosLen) {
+        class Holder {
+            static final MethodHandle MH = Linker.nativeLinker().downcallHandle(
+                    openssl_h.findOrThrow("SSL_CTX_set_alpn_protos"),
+                    FunctionDescriptor.of(openssl_h.C_INT, openssl_h.C_POINTER, openssl_h.C_POINTER, openssl_h.C_INT));
+        }
+        try {
+            return (int) Holder.MH.invokeExact(sslCtx, protos, protosLen);
+        } catch (Throwable ex$) {
+            throw new AssertionError("should not reach here", ex$);
+        }
+    }
+
+
+    /**
+     * Get the handshake digest for a cipher.
+     *
+     * @param cipher the cipher
+     *
+     * @return the handshake digest, or {@code MemorySegment.NULL} if unavailable
+     */
+    public static MemorySegment SSL_CIPHER_get_handshake_digest(MemorySegment cipher) {
+        class Holder {
+            static final MethodHandle MH = Linker.nativeLinker().downcallHandle(
+                    openssl_h.findOrThrow("SSL_CIPHER_get_handshake_digest"),
+                    FunctionDescriptor.of(openssl_h.C_POINTER, openssl_h.C_POINTER));
+        }
+        try {
+            return (MemorySegment) Holder.MH.invokeExact(cipher);
+        } catch (Throwable ex$) {
+            throw new AssertionError("should not reach here", ex$);
         }
     }
 
