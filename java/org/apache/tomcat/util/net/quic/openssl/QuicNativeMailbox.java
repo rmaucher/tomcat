@@ -16,6 +16,9 @@
  */
 package org.apache.tomcat.util.net.quic.openssl;
 
+import java.lang.foreign.Arena;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -72,9 +75,9 @@ import org.apache.tomcat.util.res.StringManager;
  * retained-connection reclaim) driving the same OpenSSL QUIC engine.
  * <p>
  * This class owns all three queues. {@code QuicOpenSSLEndpoint} exposes
- * one-line delegating wrappers for the drains so call sites document the
- * required ordering (streams before connections); those wrappers add no state
- * and must stay that way.
+ * one-line delegating wrappers for the two Cleaner drains so those call sites
+ * document the required ordering (streams before connections); those wrappers
+ * add no state and must stay that way.
  */
 class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbox {
 
@@ -145,9 +148,10 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
 
     /**
      * Receives a fatal native-binding failure detected during a deferred
-     * free/drain. The endpoint marks the generation failed; after notifying it
-     * the drain rethrows the fatal error so the poll/stop thread does not
-     * continue driving broken bindings. May be {@code null} for tests.
+     * free/drain or the closed-mailbox inline free. The endpoint marks the
+     * generation failed; after notifying it the drain rethrows the fatal error
+     * so the poll/stop thread does not continue driving broken bindings. May be
+     * {@code null} for tests.
      */
     private final Consumer<Throwable> fatalFailureHandler;
 
@@ -197,7 +201,8 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      * @param taskFailureHandler handles a poll-task failure; may be
      *                         {@code null} for the base log-and-continue policy
      * @param fatalFailureHandler receives fatal native-binding failures from
-     *                         the deferred drains; may be {@code null}
+     *                         the deferred drains and closed-mailbox inline
+     *                         free; may be {@code null}
      * @param connectionFreedHandler receives the address of a connection SSL
      *                         freed by a deferred Cleaner request; required,
      *                         must not be {@code null}
@@ -254,8 +259,9 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
             // super.close() succeeded, a drain failure is propagated (fatal
             // binding Errors fail closed; runtime/assertion failures abort the
             // stop thread instead of being swallowed). If super.close() failed,
-            // the drain failure is recorded as suppressed on the primary close
-            // failure so it does not mask it.
+            // merge the drain failure with the primary using the Error/VM
+            // priority implemented by mergeDrainFailures() and propagate the
+            // merged failure; a drain Error can therefore be promoted.
             Throwable drainFailure = null;
             try {
                 // Serialize the drain with the endpoint's other native sections
@@ -360,49 +366,102 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
         if (first == null) {
             return next;
         }
+        if (next == null || first == next) {
+            return first;
+        }
         Throwable selected = first;
         Throwable suppressed = next;
-        if (!(first instanceof Error)) {
-            if (next instanceof VirtualMachineError &&
-                    !(next instanceof StackOverflowError)) {
-                selected = next;
-                suppressed = first;
-            } else if (next instanceof Error) {
-                selected = next;
-                suppressed = first;
-            }
+        if (next instanceof VirtualMachineError &&
+                !(next instanceof StackOverflowError) &&
+                (!(first instanceof VirtualMachineError) ||
+                        first instanceof StackOverflowError)) {
+            selected = next;
+            suppressed = first;
+        } else if (!(first instanceof Error) && next instanceof Error) {
+            selected = next;
+            suppressed = first;
         } else if (first instanceof StackOverflowError &&
                 next instanceof VirtualMachineError) {
             selected = next;
             suppressed = first;
         }
-        selected.addSuppressed(suppressed);
+        if (selected != suppressed) {
+            selected.addSuppressed(suppressed);
+        }
         return selected;
+    }
+
+
+    /**
+     * Accumulates failures while a drain is completing its queued cleanup.
+     * Reporting and logging are allowed to fail without abandoning the queue;
+     * the selected failure is propagated after the drain has finished.
+     */
+    private static final class DrainFailure {
+
+        private Throwable failure;
+
+        void add(Throwable t) {
+            if (t != null) {
+                failure = mergeDrainFailures(failure, t);
+            }
+        }
+
+        Throwable get() {
+            return failure;
+        }
+    }
+
+
+    private static void throwDrainFailure(Throwable failure) {
+        if (failure instanceof Error error) {
+            throw error;
+        }
+        if (failure instanceof RuntimeException runtime) {
+            throw runtime;
+        }
+        if (failure != null) {
+            throw new RuntimeException(failure);
+        }
     }
 
 
     /**
      * Reports a possible fatal binding failure to the endpoint before a drain
      * rethrows it. The endpoint handler marks the generation failed and must
-     * not throw; non-VM accidental handler failures are swallowed and logged
-     * here, while {@code VirtualMachineError}s (except
-     * {@code StackOverflowError}) propagate via
-     * {@code ExceptionUtils.handleThrowable()}.
+     * not throw. Accidental handler and logging failures are recorded in
+     * {@code failure}; in particular, they do not abort the remaining queued
+     * frees. The caller propagates the recorded failure after cleanup.
      *
-     * @param t The caught failure
+     * @param t       The caught failure
+     * @param failure The drain failure accumulator
      *
      * @return The fatal binding failure, or {@code null}
      */
-    private Throwable reportFatalFailure(Throwable t) {
-        Throwable fatal = QuicOpenSSLEndpoint.findFatalBindingFailure(t);
+    private Throwable reportFatalFailure(Throwable t, DrainFailure failure) {
+        Throwable fatal;
+        try {
+            fatal = QuicOpenSSLEndpoint.findFatalBindingFailure(t);
+        } catch (Throwable reportingFailure) {
+            failure.add(reportingFailure);
+            return null;
+        }
         if (fatal != null && fatalFailureHandler != null) {
             try {
                 fatalFailureHandler.accept(fatal);
             } catch (Throwable handlerFailure) {
-                ExceptionUtils.handleThrowable(handlerFailure);
-                log.warn(sm.getString(
-                        "quicEndpoint.deferredFreeHandlerError"),
-                        handlerFailure);
+                try {
+                    ExceptionUtils.handleThrowable(handlerFailure);
+                } catch (Throwable vmFailure) {
+                    failure.add(vmFailure);
+                }
+                try {
+                    log.warn(sm.getString(
+                            "quicEndpoint.deferredFreeHandlerError"),
+                            handlerFailure);
+                } catch (Throwable loggingFailure) {
+                    failure.add(loggingFailure);
+                }
             }
         }
         return fatal;
@@ -464,15 +523,22 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      * claim is held, the owning path queues the free again when it releases
      * the claim. Callers must still own the stream's teardown and hold its
      * active-handler reference to keep the connection SSL ordering intact.
+     * If that inline free throws, the failure is reported to the fatal-failure
+     * handler and the owning connection is marked with the sticky stream-free
+     * failure. The failure is then rethrown after that accounting, with any
+     * reporting or logging failures merged. No retry is queued on the closed
+     * mailbox: the native free may already have claimed the once-guard.
      *
      * @param stream The stream whose free is deferred until its write buffer
      *               drains
      * @return {@code true} if the stream was queued for a deferred drain;
-     *         {@code false} if it was not queued: either the mailbox is closed
-     *         and the stream SSL was freed inline, or the mailbox is closed and
-     *         the processing claim is held, in which case the free is deferred
-     *         to the claim owner (the owning path queues the free again when it
-     *         releases the claim). In neither case is the stream queued.
+     *         {@code false} if it was not queued because the mailbox was closed
+     *         or its generation changed during submission. For a closed
+     *         mailbox, the stream SSL is freed inline unless the processing
+     *         claim is held; in the latter case the free is deferred to the
+     *         claim owner (the owning path queues the free again when it
+     *         releases the claim). A generation-mismatch rejection uses the
+     *         same fallback conservatively.
      */
     boolean queueStreamDrain(QuicStreamWrapper stream) {
         if (!addDeferredWhileOpen(() -> {
@@ -489,13 +555,22 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
             // deadline when it can act on it.
             pendingStreamDrains.add(stream);
         })) {
-            if (log.isDebugEnabled()) {
-                log.debug("Skipping deferred stream drain for stream " +
-                        Long.toHexString(stream.getStreamId()) +
-                        " because the QUIC mailbox is closed");
+            DrainFailure failure = new DrainFailure();
+            try {
+                if (log.isDebugEnabled()) {
+                    log.debug("Skipping deferred stream drain for stream " +
+                            Long.toHexString(stream.getStreamId()) +
+                            " because the QUIC mailbox is closed or its generation " +
+                            "changed");
+                }
+            } catch (Throwable loggingFailure) {
+                // A diagnostic failure must not prevent the inline cleanup.
+                failure.add(loggingFailure);
             }
-            // The poll thread is gone (that is why the mailbox is closed) and
-            // the rejected-free fallback cannot reclaim a stream that was
+            // A closed mailbox is the normal reason for rejection; a generation
+            // mismatch can also reject a submission parked across close()/open().
+            // Endpoint lifecycle guards prevent that case for active workers.
+            // The rejected-free fallback cannot reclaim a stream that was
             // deregistered before this enqueue, so free it here, before any
             // connection SSL free, per SSL_new_stream(3). Take the processing
             // claim first (freeSslIfIdle): a worker or another teardown path
@@ -507,17 +582,100 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
             // a retained-connection reclaim) can be driving the shared engine
             // concurrently, and native work on that engine must not overlap.
             boolean freed;
-            synchronized (nativeAccessLock) {
-                freed = stream.freeSslIfIdle();
+            try {
+                synchronized (nativeAccessLock) {
+                    try {
+                        freed = stream.freeSslIfIdle();
+                    } catch (Throwable t) {
+                        // Set the sticky flag before releasing nativeAccessLock.
+                        // Otherwise another cleanup thread could free the
+                        // connection between the failed stream free and this
+                        // accounting update.
+                        try {
+                            QuicConnectionWrapper conn = stream.getConnection();
+                            if (conn != null) {
+                                conn.markStreamFreeFailed();
+                            }
+                        } catch (Throwable accountingFailure) {
+                            failure.add(accountingFailure);
+                        }
+                        throw t;
+                    }
+                }
+            } catch (Throwable t) {
+                // Preserve the inline free failure while doing the additional
+                // fatal reporting. The sticky accounting above was completed
+                // while still holding nativeAccessLock.
+                failure.add(t);
+                Throwable fatal = reportFatalFailure(t, failure);
+                if (fatal != null) {
+                    failure.add(fatal);
+                }
+                try {
+                    log.warn(sm.getString("quicEndpoint.streamSslFreeError",
+                            Long.toHexString(stream.getStreamId())), t);
+                } catch (Throwable loggingFailure) {
+                    failure.add(loggingFailure);
+                }
+                throwDrainFailure(failure.get());
+                return false;
             }
-            if (!freed && log.isDebugEnabled()) {
-                log.debug("Deferring closed-mailbox stream free for stream " +
-                        Long.toHexString(stream.getStreamId()) +
-                        " because its processing claim is held");
+            if (!freed) {
+                try {
+                    if (log.isDebugEnabled()) {
+                        log.debug("Deferring stream free for stream " +
+                                Long.toHexString(stream.getStreamId()) +
+                                " because its processing claim is held");
+                    }
+                } catch (Throwable loggingFailure) {
+                    failure.add(loggingFailure);
+                }
             }
+            throwDrainFailure(failure.get());
             return false;
         }
         return true;
+    }
+
+
+    /**
+     * Lazily allocated native scratch shared by the statistic queries in one
+     * drain pass. Allocation is deliberately inside {@link #get()} so a native
+     * allocation failure is handled by the owning stream's existing catch.
+     */
+    private static final class DrainValueScratch implements AutoCloseable {
+        private Arena arena;
+        private MemorySegment value;
+
+        MemorySegment get() {
+            if (value == null) {
+                Arena created = Arena.ofConfined();
+                try {
+                    value = created.allocate(ValueLayout.JAVA_LONG);
+                    arena = created;
+                } catch (RuntimeException | Error t) {
+                    try {
+                        created.close();
+                    } catch (RuntimeException | Error closeFailure) {
+                        if (closeFailure != t) {
+                            t.addSuppressed(closeFailure);
+                        }
+                    }
+                    throw t;
+                }
+            }
+            return value;
+        }
+
+        @Override
+        public void close() {
+            if (arena != null) {
+                Arena toClose = arena;
+                arena = null;
+                value = null;
+                toClose.close();
+            }
+        }
     }
 
 
@@ -556,6 +714,15 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
         if (pendingStreamDrains.isEmpty()) {
             return;
         }
+        try (DrainValueScratch scratch = new DrainValueScratch()) {
+            drainPendingStreamDrainsInternal(forceFreeConn, forceAll, scratch);
+        }
+    }
+
+
+    private void drainPendingStreamDrainsInternal(
+            QuicConnectionWrapper forceFreeConn, boolean forceAll,
+            DrainValueScratch scratch) {
         List<QuicStreamWrapper> waiting = new ArrayList<>();
         QuicStreamWrapper stream;
         while ((stream = pendingStreamDrains.poll()) != null) {
@@ -574,27 +741,29 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
                 waiting.add(stream);
                 continue;
             }
-            // The stream is now unclaimed: this is the first point at which
-            // the drain can act on it. If the enqueue happened while a
-            // handler still owned the stream, no deadline was armed then; arm
-            // it now so the bounded drain wait starts at claim release and
-            // does not include the handler's own execution time (a handler
-            // can legitimately run longer than STREAM_DRAIN_TIMEOUT_MS and
-            // must not stall-fail a healthy connection when it finishes).
-            long drainDeadline;
-            try {
-                drainDeadline = Math.addExact(System.nanoTime(),
-                        TimeUnit.MILLISECONDS.toNanos(STREAM_DRAIN_TIMEOUT_MS));
-            } catch (ArithmeticException e) {
-                // Overflow on the bounded drain deadline: an already-expired
-                // deadline keeps the bounded-wait guarantee unconditional
-                // instead of saturating for ~292 years.
-                drainDeadline = System.nanoTime();
-            }
-            stream.setStreamDrainDeadlineIfUnsetNanos(drainDeadline);
             boolean keep = false;
+            QuicConnectionWrapper conn = null;
             try {
-                QuicConnectionWrapper conn = stream.getConnection();
+                // The stream is now unclaimed: this is the first point at which
+                // the drain can act on it. If the enqueue happened while a
+                // handler still owned the stream, no deadline was armed then;
+                // arm it now so the bounded drain wait starts at claim release
+                // and does not include the handler's own execution time (a
+                // handler can legitimately run longer than
+                // STREAM_DRAIN_TIMEOUT_MS and must not stall-fail a healthy
+                // connection when it finishes).
+                long drainDeadline;
+                try {
+                    drainDeadline = Math.addExact(System.nanoTime(),
+                            TimeUnit.MILLISECONDS.toNanos(STREAM_DRAIN_TIMEOUT_MS));
+                } catch (ArithmeticException e) {
+                    // Overflow on the bounded drain deadline: an already-expired
+                    // deadline keeps the bounded-wait guarantee unconditional
+                    // instead of saturating for ~292 years.
+                    drainDeadline = System.nanoTime();
+                }
+                stream.setStreamDrainDeadlineIfUnsetNanos(drainDeadline);
+                conn = stream.getConnection();
                 boolean force = forceAll ||
                         (forceFreeConn != null && forceFreeConn == conn) ||
                         conn == null || conn.isClosing() || conn.isClosed() ||
@@ -608,7 +777,8 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
                 // whole connection. Such a stream therefore has nothing to
                 // drain and can be freed immediately.
                 long used = force || !stream.isWritable() ? 0L
-                        : QuicBindings.SSL_get_stream_write_buf_used(stream.getSsl());
+                        : QuicBindings.SSL_get_stream_write_buf_used(
+                                stream.getSsl(), scratch.get());
                 if (used != 0L) {
                     long deadline = stream.getStreamDrainDeadlineNanos();
                     if (!force && deadline != 0L &&
@@ -661,34 +831,72 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
                     stream.freeSslOnce();
                 }
             } catch (Throwable t) {
-                // freeSslOnce() marks the shared freed flag before calling
-                // SSL_free(), so a failed free cannot be retried safely. If
-                // the failure happened before the stream was freed (for
-                // example the write-buffer statistic query failed), mark the
-                // connection sticky so its own SSL is retained rather than
-                // freed under a possibly-live stream.
-                if (!stream.isFreed()) {
-                    QuicConnectionWrapper conn = stream.getConnection();
+                DrainFailure failure = new DrainFailure();
+                boolean freed = false;
+                try {
+                    freed = stream.isFreed();
+                } catch (Throwable freedFailure) {
+                    failure.add(freedFailure);
+                }
+                if (!freed) {
+                    // A failure before freeSslOnce() (for example a failed
+                    // write-buffer statistic query) leaves the native stream
+                    // alive. Retain the connection and put the stream back so
+                    // a later drain can retry it; a free that already claimed
+                    // the once-guard is not retried.
+                    if (conn == null) {
+                        try {
+                            conn = stream.getConnection();
+                        } catch (Throwable connectionFailure) {
+                            failure.add(connectionFailure);
+                        }
+                    }
                     if (conn != null) {
-                        conn.markStreamFreeFailed();
+                        try {
+                            conn.markStreamFreeFailed();
+                        } catch (Throwable accountingFailure) {
+                            failure.add(accountingFailure);
+                        }
                     }
                 }
-                // Do not lose the streams parked earlier in this pass if a
-                // fatal error aborts it (including the VirtualMachineError that
-                // reportFatalFailure()/ExceptionUtils.handleThrowable()
-                // rethrows): re-add them to the shared queue before notifying
-                // the fatal handler and propagating the throwable so a
-                // subsequent drain can still free them.
-                if (!waiting.isEmpty()) {
-                    pendingStreamDrains.addAll(waiting);
-                    waiting.clear();
+                // Keep a pre-free failure in the local waiting list rather
+                // than putting it straight back into the queue being polled.
+                // Otherwise a persistent query failure would be polled again
+                // forever in this same invocation. The list is requeued at the
+                // end of the pass, or immediately before a failure is thrown.
+                if (!freed) {
+                    waiting.add(stream);
                 }
-                Throwable fatal = reportFatalFailure(t);
-                ExceptionUtils.handleThrowable(t);
-                log.warn(sm.getString("quicEndpoint.streamFreeDrainError",
-                        Long.toHexString(stream.getStreamId())), t);
-                if (fatal != null) {
-                    throw (Error) fatal;
+                // The current stream is either in waiting or its free was
+                // already claimed; do not add it to waiting a second time.
+                keep = false;
+                try {
+                    Throwable fatal = reportFatalFailure(t, failure);
+                    if (t instanceof VirtualMachineError &&
+                            !(t instanceof StackOverflowError)) {
+                        failure.add(t);
+                    }
+                    if (fatal != null) {
+                        failure.add(fatal);
+                    }
+                    try {
+                        log.warn(sm.getString("quicEndpoint.streamFreeDrainError",
+                                Long.toHexString(stream.getStreamId())), t);
+                    } catch (Throwable loggingFailure) {
+                        failure.add(loggingFailure);
+                    }
+                } catch (Throwable reportingFailure) {
+                    // The reporting helpers normally contain their own
+                    // failures. If one escapes, retain it and still restore
+                    // every stream before propagating anything.
+                    failure.add(reportingFailure);
+                }
+                if (failure.get() != null) {
+                    if (!waiting.isEmpty()) {
+                        pendingStreamDrains.addAll(waiting);
+                        waiting.clear();
+                    }
+                    throwDrainFailure(failure.get());
                 }
             } finally {
                 stream.clearProcessing();
@@ -794,36 +1002,31 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      */
     void drainCleanerStreamFrees() {
         confinementCheck.accept("drainCleanerStreamFrees");
-        Throwable failure = null;
+        DrainFailure failure = new DrainFailure();
         QuicStreamWrapper.DeferredStreamFree request;
         while ((request = cleanerStreamFrees.poll()) != null) {
             try {
                 request.run();
             } catch (Throwable t) {
-                Throwable fatal = reportFatalFailure(t);
+                Throwable fatal = reportFatalFailure(t, failure);
                 if (t instanceof VirtualMachineError &&
                         !(t instanceof StackOverflowError)) {
-                    fatal = mergeDrainFailures(fatal, t);
-                } else if (fatal == null) {
-                    ExceptionUtils.handleThrowable(t);
+                    failure.add(t);
                 }
                 if (fatal != null) {
-                    failure = mergeDrainFailures(failure, fatal);
+                    failure.add(fatal);
                 }
-                log.warn(sm.getString("quicEndpoint.streamFreeCleanerError"), t);
+                try {
+                    log.warn(sm.getString("quicEndpoint.streamFreeCleanerError"), t);
+                } catch (Throwable loggingFailure) {
+                    failure.add(loggingFailure);
+                }
             }
         }
-        // Drain every queued stream free before propagating, so a fatal free
-        // cannot leave later stream SSLs queued while connection SSLs are freed.
-        if (failure != null) {
-            if (failure instanceof Error error) {
-                throw error;
-            }
-            if (failure instanceof RuntimeException runtime) {
-                throw runtime;
-            }
-            throw new RuntimeException(failure);
-        }
+        // Drain every queued stream free before propagating, including when
+        // fatal reporting or logging itself fails. Otherwise a fatal free could
+        // leave later stream SSLs queued while connection SSLs are freed.
+        throwDrainFailure(failure.get());
     }
 
 
@@ -838,6 +1041,7 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
      */
     void drainCleanerConnectionFrees() {
         confinementCheck.accept("drainCleanerConnectionFrees");
+        DrainFailure failure = new DrainFailure();
         QuicConnectionWrapper.DeferredConnectionFree request;
         while ((request = cleanerConnectionFrees.poll()) != null) {
             try {
@@ -845,14 +1049,26 @@ class QuicNativeMailbox extends org.apache.tomcat.util.net.quic.QuicNativeMailbo
                     connectionFreedHandler.accept(request.getSslAddress());
                 }
             } catch (Throwable t) {
-                Throwable fatal = reportFatalFailure(t);
-                ExceptionUtils.handleThrowable(t);
-                log.warn(sm.getString("quicEndpoint.connectionFreeCleanerError"), t);
+                Throwable fatal = reportFatalFailure(t, failure);
+                if (t instanceof VirtualMachineError &&
+                        !(t instanceof StackOverflowError)) {
+                    failure.add(t);
+                }
                 if (fatal != null) {
-                    throw (Error) fatal;
+                    failure.add(fatal);
+                }
+                try {
+                    log.warn(sm.getString(
+                            "quicEndpoint.connectionFreeCleanerError"), t);
+                } catch (Throwable loggingFailure) {
+                    failure.add(loggingFailure);
                 }
             }
         }
+        // Finish the queue before propagating a failure, including when fatal
+        // reporting or logging itself fails; otherwise later requests are
+        // stranded while the lifecycle drain moves on to other cleanup.
+        throwDrainFailure(failure.get());
     }
 
 

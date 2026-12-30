@@ -53,10 +53,12 @@ import org.apache.tomcat.util.res.StringManager;
  * which is not necessarily the chain a transport presents, and
  * {@link #getAcceptedIssuers()} returns {@code null} (unavailable): client-certificate
  * trust material is per host and is applied natively at handshake time, not
- * exposed through this reporting-only context. Any other method that would
- * create engines or sockets, or initialize native TLS state, throws
- * {@link UnsupportedOperationException}; {@link #destroy()} is a no-op
- * because this context holds no resources.
+ * exposed through this reporting-only context. The {@code init()},
+ * {@code createSSLEngine()}, {@code getServerSessionContext()},
+ * {@code getServerSocketFactory()} and {@code getSupportedSSLParameters()}
+ * methods throw {@link UnsupportedOperationException}; {@link #destroy()}
+ * is a no-op because this context holds no resources. Inherited reporting
+ * helpers remain usable for alias resolution.
  */
 public class QuicSSLContext implements SSLContext {
 
@@ -89,10 +91,10 @@ public class QuicSSLContext implements SSLContext {
      * The alias is never used to select the chain: this context reports the
      * one chain of the certificate it was created for and returns that same
      * chain for any alias. Which certificate is actually presented is decided
-     * by the transport, not here: the OpenSSL transport selects among the
-     * configured certificates by SNI and key type at handshake time, whereas
-     * the quiche transport serves a single default certificate and performs no
-     * SNI selection.
+     * by the transport, not here: the OpenSSL and ngtcp2 transports select
+     * among the configured certificates by SNI and key type at handshake time,
+     * whereas the quiche transport serves a single default certificate and
+     * performs no SNI selection.
      *
      * @param alias The key alias (ignored)
      *

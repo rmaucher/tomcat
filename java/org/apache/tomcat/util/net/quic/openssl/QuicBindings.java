@@ -16,6 +16,7 @@
  */
 package org.apache.tomcat.util.net.quic.openssl;
 
+import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
 import java.lang.foreign.MemorySegment;
@@ -42,16 +43,16 @@ import org.apache.tomcat.util.res.StringManager;
  * available only when both the platform implementation and these OpenSSL
  * symbols are usable. All bindings follow the same pattern as the existing
  * bindings in {@code openssl_h}. Some symbols also exist in the generated
- * {@code openssl_h} bindings; the local handles are intentionally retained
- * for ABI-sensitive signatures and must stay consistent with the generated
+ * {@code openssl_h} bindings; the local handles are retained as compatibility
+ * copies (some are ABI-sensitive) and must stay consistent with the generated
  * definitions when either side is regenerated.
  * <p>
- * The list below summarizes the main groups of functions bound here; the
- * individual fields are the authoritative list. OpenSSL manages QUIC I/O
- * internally, so the list is limited to the endpoint's native surface plus a
- * few compatibility definitions retained for callers/tests. The required
- * symbols are probed by the {@code QUIC_AVAILABLE} check; optional extension
- * symbols (currently {@code SSL_get_quic_ready_channels()}) are bound through
+ * The list below is a non-exhaustive overview of the main groups of functions
+ * bound here; the individual fields are the authoritative list. OpenSSL manages
+ * QUIC I/O internally, so the bindings cover the endpoint's native surface plus
+ * compatibility definitions retained for callers/tests. The required symbols
+ * are probed by the {@code QUIC_AVAILABLE} check; optional extension symbols
+ * (currently {@code SSL_get_quic_ready_channels()}) are bound through
  * {@code createOptionalHandle()} and deliberately do not gate availability:
  * <ul>
  * <li>{@code OSSL_QUIC_server_method()}</li>
@@ -738,24 +739,36 @@ public class QuicBindings {
      *            {@link #SSL_VALUE_STREAM_WRITE_BUF_AVAIL}
      * @return The statistic, or {@code -1} if the library rejected the query
      *         (for example because the SSL object is not a QUIC stream or has
-     *         no send buffer). The handled failure clears the OpenSSL error
-     *         queue so the rejection entry is not mistaken for a later
-     *         failure.
+     *         no send buffer). The handled failure deliberately clears the
+     *         entire calling thread's OpenSSL error queue, including entries
+     *         that predate this call, so the rejection entry is not mistaken
+     *         for a later failure. Callers must capture any earlier diagnostic
+     *         before invoking this method.
      * <p>
-     * This method uses the calling thread's confined value scratch (see
-     * {@link QuicPoll#getValueScratch()}). Callers on a thread that may
-     * terminate must pair it with {@link QuicPoll#releaseThreadScratch()}
-     * before the thread goes away, because confined-arena memory is not
-     * reclaimed by GC or thread exit; the endpoint poll thread and
-     * stop-thread reclaim paths do so.
+     * The output segment belongs to a confined arena scoped to this call. The
+     * arena is closed on every exit, so callers do not need to manage scratch
+     * or release thread-local native memory.
      */
     public static long SSL_get_stream_write_buf_stat(MemorySegment ssl, int id) {
-        // Reuse the calling thread's 8-byte value scratch instead of
-        // allocating a confined arena per call: this method runs once per
-        // stream per drain pass from the mailbox drain loop. The caller must
-        // pair this with QuicPoll.releaseThreadScratch() before the thread
-        // goes away (the poll loop and the stop-thread reclaim paths do).
-        MemorySegment value = QuicPoll.getValueScratch();
+        try (Arena localArena = Arena.ofConfined()) {
+            return SSL_get_stream_write_buf_stat(ssl, id,
+                    localArena.allocate(ValueLayout.JAVA_LONG));
+        }
+    }
+
+
+    /**
+     * Reads a stream write-buffer statistic into caller-owned scratch. The
+     * caller retains ownership of the segment and its arena, and must not use
+     * the segment concurrently.
+     *
+     * @param ssl The stream SSL object
+     * @param id One of the {@code SSL_VALUE_STREAM_WRITE_BUF_*} identifiers
+     * @param value An eight-byte output segment
+     * @return The statistic, or {@code -1} if the query was rejected
+     */
+    static long SSL_get_stream_write_buf_stat(MemorySegment ssl, int id,
+            MemorySegment value) {
         value.set(ValueLayout.JAVA_LONG, 0, 0L);
         if (SSL_get_value_uint(ssl, SSL_VALUE_CLASS_GENERIC, id, value) != 1) {
             // SSL_get_value_uint() raises SSL_R_STREAM_RECV_ONLY /
@@ -771,6 +784,20 @@ public class QuicBindings {
         }
         return value.get(ValueLayout.JAVA_LONG, 0);
     }
+
+    /**
+     * Reads the used-byte statistic into caller-owned scratch.
+     *
+     * @param ssl The stream SSL object
+     * @param value An eight-byte output segment
+     * @return The used byte count, or {@code -1} if unavailable
+     */
+    static long SSL_get_stream_write_buf_used(MemorySegment ssl,
+            MemorySegment value) {
+        return SSL_get_stream_write_buf_stat(ssl, SSL_VALUE_STREAM_WRITE_BUF_USED,
+                value);
+    }
+
 
     /**
      * {@code SSL_get_stream_write_buf_used(ssl, &value)}: the number of
@@ -1794,15 +1821,43 @@ public class QuicBindings {
      *                                           size_t max_channels)}
      *
      * @param listener     The QUIC listener SSL object
-     * @param channels     The array receiving ready connection SSL pointers,
-     *                     or {@code NULL} to query the queued count
+     * @param channels     The native array receiving ready connection SSL
+     *                     pointers (writable when {@code maxChannels > 0}), or
+     *                     {@code NULL} (including Java {@code null}) to query
+     *                     the queued count
      * @param maxChannels  The array capacity, or zero to query the count
      * @return The number of channels written, or the queued count when
      *         querying; zero when the API is unavailable or on error
+     *
+     * @throws IllegalArgumentException if {@code maxChannels} is negative, or
+     *         a non-NULL array is not a native segment, is read-only when it
+     *         will be written, or is too small for {@code maxChannels}
      */
     public static long SSL_get_quic_ready_channels(MemorySegment listener,
             MemorySegment channels, long maxChannels) {
         MethodHandle handle = SSL_get_quic_ready_channels$handle;
+        if (maxChannels < 0) {
+            throw new IllegalArgumentException(
+                    "maxChannels must be >= 0: " + maxChannels);
+        }
+        if (channels == null) {
+            channels = MemorySegment.NULL;
+        }
+        if (!channels.equals(MemorySegment.NULL)) {
+            if (!channels.isNative() ||
+                    (maxChannels > 0 && channels.isReadOnly())) {
+                throw new IllegalArgumentException(
+                        "channels must be native and writable when writing");
+            }
+            if (maxChannels > 0) {
+                long addressSize = ValueLayout.ADDRESS.byteSize();
+                // Division avoids overflowing maxChannels * addressSize.
+                if (maxChannels > channels.byteSize() / addressSize) {
+                    throw new IllegalArgumentException(
+                            "channels segment too small for maxChannels");
+                }
+            }
+        }
         if (handle == null) {
             return 0;
         }
@@ -2114,8 +2169,14 @@ public class QuicBindings {
         if (!platformSupported) {
             String reason = platform.unavailableReason();
             if (reason == null) {
-                reason = sm.getString("quicPlatform.unsupportedAbi",
-                        String.valueOf(ValueLayout.ADDRESS.byteSize() * 8));
+                if (ValueLayout.ADDRESS.byteSize() != Long.BYTES) {
+                    reason = sm.getString("quicPlatform.unsupportedAbi",
+                            String.valueOf(
+                                    ValueLayout.ADDRESS.byteSize() * 8));
+                } else {
+                    reason = "OpenSSL QUIC platform ABI is not supported by " +
+                            "this platform implementation";
+                }
             }
             log.warn(reason);
         }

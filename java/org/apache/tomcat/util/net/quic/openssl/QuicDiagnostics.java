@@ -33,11 +33,13 @@ import org.apache.tomcat.util.openssl.openssl_h;
  * Both helpers act on the calling thread's error queue (OpenSSL keeps it per
  * thread), so a dump taken on a thread other than the one that hit the failure
  * renders that other thread's queue, usually {@code "<empty>"}.
- * {@link #dumpErrorQueue()} pops and clears the queue as a side effect, so
- * capture or inspect any code that is still needed (for example with
- * {@code ERR_peek_error()}) BEFORE calling it. {@link #clearErrorQueue()} is
- * for failure paths that only want to discard a handled error; it also empties
- * the queue and is not a way to preserve it.
+ * {@link #dumpErrorQueue()} pops entries as a side effect, so capture or
+ * inspect any code that is still needed (for example with
+ * {@code ERR_peek_error()}) BEFORE calling it. The dump consumes at most the
+ * bounded number of entries and clears any unread entries only when that drain
+ * did not complete. {@link #clearErrorQueue()} is for failure paths that only
+ * want to discard a handled error; it also empties the queue and is not a way
+ * to preserve it.
  */
 final class QuicDiagnostics {
 
@@ -51,37 +53,44 @@ final class QuicDiagnostics {
     }
 
     /**
-     * Swallows ordinary diagnostic failures while preserving fatal failures:
-     * {@link VirtualMachineError}s and generated-binding {@link Error}s must
-     * propagate so the caller's fail-closed handling is not bypassed.
+     * Swallows ordinary diagnostic failures while preserving fatal failures.
+     * {@link StackOverflowError} is treated as recoverable, as in
+     * {@link ExceptionUtils#handleThrowable(Throwable)}; all other
+     * {@link Error} instances propagate so the caller's fail-closed handling is
+     * not bypassed.
      *
      * @param t The caught diagnostic failure
      */
     private static void swallowDiagnosticFailure(Throwable t) {
         ExceptionUtils.handleThrowable(t);
-        if (t instanceof Error e) {
-            throw e;
+        if (t instanceof Error && !(t instanceof StackOverflowError)) {
+            throw (Error) t;
         }
     }
 
 
     /**
-     * Returns the OpenSSL error queue contents as a single string, then clears
-     * the queue. Ordinary diagnostic failures are swallowed (it is used on
-     * failure paths where a throw from diagnostics would mask the real error);
-     * fatal {@code VirtualMachineError}s and generated-binding {@code Error}s
-     * propagate.
+     * Renders up to {@link #MAX_ERROR_QUEUE_ENTRIES} OpenSSL error-queue entries
+     * as a single string. Ordinary diagnostic failures are swallowed, so the
+     * result may contain only the entries read before a failure. If the bounded
+     * drain did not complete, any unread entries are cleared; a completed drain
+     * needs no redundant final {@code ERR_clear_error()} call. This is used on
+     * failure paths where a throw from diagnostics would mask the real error.
+     * {@code StackOverflowError} is swallowed as recoverable; all other
+     * {@code Error} instances propagate.
      *
-     * @return The rendered error queue, or {@code "<empty>"} when the queue is
-     *         empty or could not be read
+     * @return The rendered entries, or {@code "<empty>"} when no entry could be
+     *         rendered
      */
     static String dumpErrorQueue() {
         StringBuilder sb = new StringBuilder();
+        boolean drained = false;
         try (Arena localArena = Arena.ofConfined()) {
-            // One reusable, zero-initialized buffer for the per-entry reason
-            // strings; ERR_error_string_n() overwrites it each iteration.
+            // One reusable buffer for the per-entry reason strings. Arena
+            // allocation is zero-initialized and ERR_error_string_n()
+            // NUL-terminates each successful result; getString() reads only
+            // through the first NUL.
             MemorySegment buf = localArena.allocate(256);
-            buf.fill((byte) 0);
             for (int i = 0; i < MAX_ERROR_QUEUE_ENTRIES; i++) {
                 long code;
                 try {
@@ -96,10 +105,11 @@ final class QuicDiagnostics {
                     break;
                 }
                 if (code == 0) {
+                    drained = true;
                     break;
                 }
                 try {
-                    QuicBindings.ERR_error_string_n(code, buf, 256L);
+                    QuicBindings.ERR_error_string_n(code, buf, buf.byteSize());
                     sb.append(buf.getString(0)).append(' ');
                 } catch (Throwable t) {
                     swallowDiagnosticFailure(t);
@@ -107,14 +117,19 @@ final class QuicDiagnostics {
                 }
             }
         } catch (Throwable t) {
-            // Ordinary diagnostic failures are ignored; fatal errors propagate
+            // Ordinary diagnostic failures are ignored; non-recoverable errors propagate
             swallowDiagnosticFailure(t);
         }
-        try {
-            openssl_h.ERR_clear_error();
-        } catch (Throwable t) {
-            // Ordinary diagnostic failures are ignored; fatal errors propagate
-            swallowDiagnosticFailure(t);
+        if (!drained) {
+            // The bounded loop stopped early or could not read the queue.
+            // Clear only in that case; a normal drain already removed every
+            // entry and does not need another native call.
+            try {
+                openssl_h.ERR_clear_error();
+            } catch (Throwable t) {
+                // Ordinary diagnostic failures are ignored; non-recoverable errors propagate
+                swallowDiagnosticFailure(t);
+            }
         }
         String out = sb.toString().trim();
         return out.isEmpty() ? "<empty>" : out;
@@ -127,15 +142,15 @@ final class QuicDiagnostics {
      * called, so handled entries from repeated failures do not accumulate in
      * the fixed-size ERR ring or remain to be misattributed to a later
      * operation. Any older queued entries are also discarded, so callers that
-     * need a code must capture or dump it before calling this method.
-     * Ordinary diagnostic failures are swallowed; fatal {@code VirtualMachineError}s
-     * and generated-binding {@code Error}s propagate.
+     * need a code must capture or dump it before calling this method. Ordinary
+     * diagnostic failures are swallowed; {@code StackOverflowError} is swallowed
+     * as recoverable, while all other {@code Error} instances propagate.
      */
     static void clearErrorQueue() {
         try {
             openssl_h.ERR_clear_error();
         } catch (Throwable t) {
-            // Ordinary diagnostic failures are ignored; fatal errors propagate
+            // Ordinary diagnostic failures are ignored; non-recoverable errors propagate
             swallowDiagnosticFailure(t);
         }
     }

@@ -189,9 +189,13 @@ final class Http3Settings {
      *        decoder may block; advertised only when positive (omitted for 0
      *        and negative values; the RFC 9204 Section 5 default is 0)
      * @param maxFieldSectionSize The maximum field section size to advertise;
-     *        the value is clamped to [0, Integer.MAX_VALUE] so that zero and
-     *        negative values advertise the zero-byte limit the decoder
-     *        actually enforces (RFC 9114 Section 7.2.4.1 and Section 11.2.2
+     *        the value is clamped to [0, Integer.MAX_VALUE] for QUIC-varint
+     *        safety so that zero and negative values advertise the zero-byte
+     *        limit the decoder actually enforces. The additional
+     *        Constants.MAX_FIELD_SECTION_SIZE_FOR_FRAME_LIMIT clamp is applied
+     *        by Http3ConnectionManager when it snapshots the setting and by
+     *        AbstractHttp3Protocol.getMaxFieldSectionSizeInt() on the
+     *        decoder side (RFC 9114 Section 7.2.4.1 and Section 11.2.2
      *        Table 3 define the absent setting as unlimited)
      * @param enableConnectProtocol Whether to enable extended CONNECT (RFC 9220)
      * @param h2CompatibleIdentity Whether to advertise the unregistered
@@ -225,16 +229,19 @@ final class Http3Settings {
         }
         // SETTINGS_MAX_FIELD_SECTION_SIZE (RFC 9114 Section 4.2.2) must
         // advertise the same limit the local decoder enforces. Values are
-        // clamped to [0, Integer.MAX_VALUE] exactly as the decoder-side
-        // consumer (AbstractHttp3Protocol.getMaxFieldSectionSizeInt) clamps
-        // them. This includes an explicit zero: the RFC default when the
-        // setting is absent is unlimited, so omitting the setting while the
-        // local decoder enforces a zero-byte limit would make the peer send
-        // field sections the server is guaranteed to reject. The clamp also
-        // handles a value of 2^62 or more, which does not fit a QUIC varint
-        // (RFC 9000 Section 16 caps it at 62 payload bits); writing it raw
-        // would merge its top bit with the 2-bit prefix and silently
-        // advertise a smaller limit.
+        // clamped here to [0, Integer.MAX_VALUE] for QUIC-varint safety;
+        // Http3ConnectionManager applies the additional
+        // Constants.MAX_FIELD_SECTION_SIZE_FOR_FRAME_LIMIT clamp when it
+        // snapshots the setting, and AbstractHttp3Protocol
+        // getMaxFieldSectionSizeInt() applies the same frame-limit clamp on
+        // the decoder side. This includes an explicit zero: the RFC default
+        // when the setting is absent is unlimited, so omitting the setting
+        // while the local decoder enforces a zero-byte limit would make the
+        // peer send field sections the server is guaranteed to reject. The
+        // clamp also handles a value of 2^62 or more, which does not fit a
+        // QUIC varint (RFC 9000 Section 16 caps it at 62 payload bits);
+        // writing it raw would merge its top bit with the 2-bit prefix and
+        // silently advertise a smaller limit.
         Qpack.encodeQuicInteger(buffer, Constants.H3_SETTINGS_MAX_FIELD_SECTION_SIZE);
         Qpack.encodeQuicInteger(buffer,
                 Constants.clampToNonNegativeInt(maxFieldSectionSize));

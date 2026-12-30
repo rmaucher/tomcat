@@ -17,6 +17,7 @@
 package org.apache.coyote.http3;
 
 import java.io.Serial;
+import java.io.Serializable;
 
 import org.apache.tomcat.util.res.StringManager;
 
@@ -55,6 +56,24 @@ public class QpackBlockedException extends QpackException {
      * section can be decoded.
      */
     private final long requiredInsertCount;
+    private final RetryContext retryContext;
+
+
+    /*
+     * Immutable prefix context for a retry of the same blocked field section.
+     */
+    record RetryContext(int blockStart, long encodedInsertCount, boolean sign,
+            long deltaBase, long requiredInsertCount) implements Serializable {
+        @Serial
+        private static final long serialVersionUID = 1L;
+
+        boolean matches(int blockStart, long encodedInsertCount, boolean sign,
+                long deltaBase) {
+            return this.blockStart == blockStart &&
+                    this.encodedInsertCount == encodedInsertCount &&
+                    this.sign == sign && this.deltaBase == deltaBase;
+        }
+    }
 
 
     /**
@@ -65,9 +84,15 @@ public class QpackBlockedException extends QpackException {
      *                            before the field section can be decoded
      */
     public QpackBlockedException(long requiredInsertCount) {
+        this(requiredInsertCount, null);
+    }
+
+
+    QpackBlockedException(long requiredInsertCount, RetryContext retryContext) {
         super(sm.getString("qpack.blocked",
                 Long.valueOf(requiredInsertCount)));
         this.requiredInsertCount = requiredInsertCount;
+        this.retryContext = retryContext;
     }
 
 
@@ -80,5 +105,10 @@ public class QpackBlockedException extends QpackException {
      */
     public long getRequiredInsertCount() {
         return requiredInsertCount;
+    }
+
+
+    RetryContext getRetryContext() {
+        return retryContext;
     }
 }

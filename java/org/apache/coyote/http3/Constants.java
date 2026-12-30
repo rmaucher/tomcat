@@ -144,15 +144,17 @@ public final class Constants {
     /**
      * Returns the worst-case wire size (the maximum undecoded length) of a
      * field section whose decoded size is at most {@code decodedLimit}
-     * bytes. The bound is 15/4 of the decoded size plus 32 bytes of slack
-     * (the two maximum-length prefix IRPs plus per-line/per-entry overhead).
-     * The division by 4 truncates toward zero, but the fixed slack more than
-     * covers the lost fractional byte, so the result stays a conservative
-     * upper bound for every non-negative limit. A negative limit
-     * is clamped to zero so the configured-limit paths agree. The frame-length preflight uses this
-     * function; the settings clamp uses its inverse,
-     * {@link #maxDecodedFieldSectionSizeForFrameLimit()}, evaluated once at
-     * the frame-length limit.
+     * bytes. The bound is {@code floor(15/4 * decodedLimit) + 32}. The fixed
+     * 32 bytes cover the two maximum-length prefix IRPs (20 bytes) plus fixed
+     * and rounding slack. Per-field wire overhead and per-string Huffman
+     * rounding are covered by the 32-byte-per-field decoded-size credit
+     * included in {@code decodedLimit}. The division by 4 truncates toward
+     * zero, but the fixed slack more than covers the lost fractional byte, so
+     * the result stays a conservative upper bound for every non-negative
+     * limit. A negative limit is clamped to zero so the configured-limit paths
+     * agree. The frame-length preflight uses this function; the settings clamp
+     * uses its inverse, {@link #maxDecodedFieldSectionSizeForFrameLimit()},
+     * evaluated once at the frame-length limit.
      *
      * @param decodedLimit The decoded field-section size limit in bytes
      * @return The corresponding wire-size bound

@@ -8674,6 +8674,80 @@ public class TestHttp3Functional extends Http3TestBase {
     }
 
 
+    @Test
+    public void testFinWithStagedSkipIsNotReady() throws Exception {
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        Http3Processor processor = new Http3Processor(protocol, TEST_ADAPTER);
+        processor.setStreamId(0);
+
+        StubQuicSocketWrapper wrapper = new StubQuicSocketWrapper() {
+            @Override
+            public QuicStream getQuicStream() {
+                return new StubQuicStream() {
+                    @Override
+                    public ReadState getReadState() {
+                        return ReadState.FINISHED;
+                    }
+                };
+            }
+        };
+        Method setWrapper = AbstractProcessor.class.getDeclaredMethod(
+                "setSocketWrapper", SocketWrapperBase.class);
+        setWrapper.setAccessible(true);
+        setWrapper.invoke(processor, wrapper);
+
+        Object inBuf = processor.getRequest().getInputBuffer();
+        Field pendingSkip = inBuf.getClass().getDeclaredField(
+                "pendingSkipRemaining");
+        pendingSkip.setAccessible(true);
+        pendingSkip.setLong(inBuf, 10L);
+        setProcessorInputBuffer(processor, new byte[] { 0x41 });
+        setReadListener(processor);
+
+        Assert.assertFalse("A clean FIN with a staged ignored-frame skip that "
+                + "would-block must not be reported ready",
+                processor.isReadyForRead());
+    }
+
+
+    @Test
+    public void testFinWithStagedTrailerIsNotReady() throws Exception {
+        AbstractHttp3Protocol protocol = newHttp3Protocol();
+        Http3Processor processor = new Http3Processor(protocol, TEST_ADAPTER);
+        processor.setStreamId(0);
+
+        StubQuicSocketWrapper wrapper = new StubQuicSocketWrapper() {
+            @Override
+            public QuicStream getQuicStream() {
+                return new StubQuicStream() {
+                    @Override
+                    public ReadState getReadState() {
+                        return ReadState.FINISHED;
+                    }
+                };
+            }
+        };
+        Method setWrapper = AbstractProcessor.class.getDeclaredMethod(
+                "setSocketWrapper", SocketWrapperBase.class);
+        setWrapper.setAccessible(true);
+        setWrapper.invoke(processor, wrapper);
+
+        Object inBuf = processor.getRequest().getInputBuffer();
+        Field trailerPayload = inBuf.getClass().getDeclaredField(
+                "trailerPayload");
+        trailerPayload.setAccessible(true);
+        ByteBuffer stagedTrailer = ByteBuffer.allocate(10);
+        stagedTrailer.put(new byte[] { 0, 1, 0x41 });
+        trailerPayload.set(inBuf, stagedTrailer);
+        setProcessorInputBuffer(processor, new byte[0]);
+        setReadListener(processor);
+
+        Assert.assertFalse("A clean FIN with a staged trailer payload that "
+                + "would-block must not be reported ready",
+                processor.isReadyForRead());
+    }
+
+
     private static void setReadListener(Http3Processor processor)
             throws Exception {
         Field listenerField = processor.getRequest().getClass()
@@ -9066,8 +9140,9 @@ public class TestHttp3Functional extends Http3TestBase {
         Field trailerPayload = inBuf.getClass().getDeclaredField(
                 "trailerPayload");
         trailerPayload.setAccessible(true);
-        trailerPayload.set(inBuf,
-                ByteBuffer.wrap(new byte[] { 0, 1, 0x41 }));
+        ByteBuffer stagedTrailer = ByteBuffer.allocate(10);
+        stagedTrailer.put(new byte[] { 0, 1, 0x41 });
+        trailerPayload.set(inBuf, stagedTrailer);
 
         Field inputBufferHasData = Http3Processor.class.getDeclaredField(
                 "inputBufferHasData");

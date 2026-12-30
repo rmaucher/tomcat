@@ -353,6 +353,7 @@ public class Ngtcp2StreamWrapper implements QuicStream {
     public void shrinkReadBuffer(int newCapacity) {
         ByteBuffer current = readBuffer;
         if (current == null || current.position() != 0 ||
+                current.limit() != current.capacity() ||
                 current.capacity() <= newCapacity) {
             return;
         }
@@ -656,11 +657,13 @@ public class Ngtcp2StreamWrapper implements QuicStream {
         // balanced; the CAS makes this race-free against the notify path
         // that normally clears the latch (exactly one of them sees the
         // true→false transition and releases the re-arm registration).
-        if (clearWriteInterest()) {
-            connection.releaseWriteRearm(this);
-        }
-        if (clearReadInterest()) {
-            connection.removeReadInterestRearm(this);
+        if (connection != null) {
+            if (clearWriteInterest()) {
+                connection.releaseWriteRearm(this);
+            }
+            if (clearReadInterest()) {
+                connection.removeReadInterestRearm(this);
+            }
         }
     }
 

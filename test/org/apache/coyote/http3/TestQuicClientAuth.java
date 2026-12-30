@@ -360,8 +360,16 @@ public class TestQuicClientAuth extends Http3TestBase {
                 configClass.getMethod("free").invoke(config);
             } finally {
                 Object arena = configClass.getField("arena").get(config);
-                Class.forName("java.lang.foreign.Arena").getMethod("close")
-                        .invoke(arena);
+                try {
+                    Class.forName("java.lang.foreign.Arena").getMethod("close")
+                            .invoke(arena);
+                } catch (Exception e) {
+                    // free() now closes the snapshot arena; tolerate an
+                    // already-closed arena here.
+                    if (!(e.getCause() instanceof IllegalStateException)) {
+                        throw e;
+                    }
+                }
             }
         }
     }

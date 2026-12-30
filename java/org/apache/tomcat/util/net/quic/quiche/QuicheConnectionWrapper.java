@@ -23,7 +23,6 @@ import java.lang.ref.Cleaner;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.security.cert.X509Certificate;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -31,7 +30,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -205,6 +206,14 @@ public class QuicheConnectionWrapper implements QuicConnection {
      */
     private final AtomicInteger freeState = new AtomicInteger(FREE_STATE_LIVE);
 
+    /**
+     * Serializes native connection free and stream/pending-send teardown
+     * across the poll thread, lifecycle/shutdown threads, the last-handler
+     * worker and the Cleaner. The lock object is shared with the Cleaner's
+     * {@link State}, but does not keep this wrapper strongly reachable.
+     */
+    private final Object cleanupLock = new Object();
+
     private static final int FREE_STATE_LIVE = 0;
     private static final int FREE_STATE_IN_PROGRESS = 1;
     private static final int FREE_STATE_FAILED = 2;
@@ -346,7 +355,7 @@ public class QuicheConnectionWrapper implements QuicConnection {
         this.conn = conn;
         // Pass the shared free state (not 'this') to the State so the
         // Cleaner does not keep this wrapper strongly reachable.
-        State state = new State(conn, this.freeState);
+        State state = new State(conn, this.freeState, this.cleanupLock);
         cleaner.register(this, state);
     }
 
@@ -562,7 +571,7 @@ public class QuicheConnectionWrapper implements QuicConnection {
                     // ngtcp2 and OpenSSL backends).
                     throw (Error) fatal;
                 }
-                ExceptionUtils.handleThrowable(t);
+                ExceptionUtils.handleThrowable(unwrapExecutionException(t));
                 // The poll thread is not (or no longer) reachable: the SNI
                 // host name is not critical, report "no SNI".
                 if (log.isDebugEnabled()) {
@@ -572,6 +581,23 @@ public class QuicheConnectionWrapper implements QuicConnection {
             }
         }
         return result;
+    }
+
+
+    /**
+     * Unwraps poll-hop {@link ExecutionException}s so a task failure that is a
+     * {@link VirtualMachineError} is not hidden by the wrapper exception.
+     *
+     * @param t The failure caught from the hop
+     *
+     * @return The innermost non-{@code ExecutionException} cause, or {@code t}
+     */
+    private static Throwable unwrapExecutionException(Throwable t) {
+        Throwable cause = t;
+        while (cause instanceof ExecutionException && cause.getCause() != null) {
+            cause = cause.getCause();
+        }
+        return cause;
     }
 
 
@@ -604,9 +630,10 @@ public class QuicheConnectionWrapper implements QuicConnection {
 
     /**
      * Reads the SNI host name from the native connection. Must only be
-     * called on the QUIC poll thread. The endpoint calls this during
-     * connection accept; {@link #getSniHostName()} hops to the poll thread
-     * lazily when the accept-time read did not populate the cache.
+     * called on the QUIC poll thread. The endpoint calls {@link #getSniHostName()}
+     * during connection accept; on the poll thread that reaches this method via
+     * {@link #readSniHostNameCached()}. {@link #getSniHostName()} hops to the
+     * poll thread lazily when the accept-time read did not populate the cache.
      *
      * @return the SNI host name, in lower case, or an empty string if the
      *         client sent no SNI or sent a malformed name. A native binding
@@ -693,7 +720,7 @@ public class QuicheConnectionWrapper implements QuicConnection {
                 // OpenSSL backends).
                 throw (Error) fatal;
             }
-            ExceptionUtils.handleThrowable(t);
+            ExceptionUtils.handleThrowable(unwrapExecutionException(t));
             // The hop did not run (or did not complete in time). Mark the
             // close JVM-side and wake the loop: its teardown sweep picks up
             // closed connections that are still registered and releases
@@ -878,6 +905,13 @@ public class QuicheConnectionWrapper implements QuicConnection {
      * never retry a partially-run native free.
      */
     public void freeConnOnce() {
+        synchronized (cleanupLock) {
+            freeConnOnceLocked();
+        }
+    }
+
+
+    private void freeConnOnceLocked() {
         int state = freeState.get();
         if (state != FREE_STATE_LIVE && state != FREE_STATE_FAILED) {
             return;
@@ -940,13 +974,14 @@ public class QuicheConnectionWrapper implements QuicConnection {
      * Drained by the next send flush, in order, before anything newer is
      * pulled from quiche, so wire order survives a full socket buffer.
      * Poll-thread confined while the loop runs; the stop thread's shutdown
-     * flush drains it after the poll loop has stopped, and {@code closeAllStreams()}
-     * clears it during shutdown/deferred-free paths, so a plain deque suffices.
-     * Bounded by
+     * flush drains it after the poll loop has stopped. The concurrent deque
+     * also permits {@code closeAllStreams()} to clear it during concurrent
+     * lifecycle/worker cleanup without an ArrayDeque data race. Bounded by
      * {@link #MAX_PENDING_SENDS} with oldest-first
      * loss - the queue merely moves the kernel's drop point into the heap.
      */
-    private final ArrayDeque<PendingSend> pendingSends = new ArrayDeque<>();
+    private final ConcurrentLinkedDeque<PendingSend> pendingSends =
+            new ConcurrentLinkedDeque<>();
 
     /**
      * Reusable copy of the bytes passed to {@code QuicConnection.writeToStream}.
@@ -964,9 +999,9 @@ public class QuicheConnectionWrapper implements QuicConnection {
      * returned deque is the live object; only the poll thread may mutate it
      * while the loop runs, the stop thread may drain it during the shutdown
      * flush after the poll loop has stopped, and {@code closeAllStreams()} may
-     * clear it during teardown/free.
+     * clear it during teardown/free under {@link #cleanupLock}.
      */
-    ArrayDeque<PendingSend> pendingSends() {
+    ConcurrentLinkedDeque<PendingSend> pendingSends() {
         return pendingSends;
     }
 
@@ -1177,6 +1212,26 @@ public class QuicheConnectionWrapper implements QuicConnection {
 
 
     /**
+     * Drops a write re-arm entry only if the stream still has no write
+     * interest and no parked writer at the instant the map entry is removed.
+     * The latch/parked check is performed inside the map compute so a
+     * concurrent {@link #addWriteRearm(QuicheStreamWrapper)} cannot slip
+     * between the check and the removal and leave a live stream without an
+     * index entry.
+     *
+     * @param stream  The stream whose inactive entry should be removed
+     * @param wrapper The socket wrapper used to inspect the parked writer
+     */
+    void removeWriteRearmIfInactive(QuicheStreamWrapper stream,
+            QuicheSocketWrapper wrapper) {
+        writeRearm.compute(stream, (k, v) -> {
+            boolean parked = wrapper.hasWriteWaiter() && wrapper.hasBufferedWrites();
+            return (!stream.hasWriteInterest() && !parked) ? null : v;
+        });
+    }
+
+
+    /**
      * Whether the writable re-arm has any stream to consider.
      *
      * @return {@code true} if at least one stream has a parked blocking writer
@@ -1279,7 +1334,8 @@ public class QuicheConnectionWrapper implements QuicConnection {
      * the returned streams' processing claims and releases any parked
      * claim-retry waiters; a parked waiter waits on that claim and holding it
      * would retain the connection forever even though no handler will ever
-     * run. Called by the stop/start paths after the executor has terminated.
+     * run. Called by the bind/start/stop cleanup paths when there is no
+     * executor or the executor has terminated.
      * <p>
      * Caller invariant: balancing the returned streams' references does not
      * complete a deferred native free (this method decrements the active-handler
@@ -1679,14 +1735,23 @@ public class QuicheConnectionWrapper implements QuicConnection {
      * This method makes no native call and may run on the QUIC poll thread or,
      * when that loop is not running, on a lifecycle/shutdown/worker thread
      * (start or unbind cleanup, the stop thread, or the last handler worker
-     * after the mailbox has closed).
+     * after the mailbox has closed). Concurrent cleanup callers are serialized
+     * by {@link #cleanupLock}, including the clearing of {@code pendingSends}.
      * <p>
      * Balancing the discarded waiters' references here does not complete a
      * deferred native free (it does not route through the
-     * finishStreamDispatch() zero-check); a caller that defers or may defer the
-     * free must drive it itself (freeConnectionOrDefer()/freeConnOnce()).
+     * {@code QuicheEndpoint.finishStreamDispatch()} zero-check); a caller that
+     * defers or may defer the free must drive it itself through
+     * {@code QuicheEndpoint.freeConnectionOrDefer()} or {@link #freeConnOnce()}.
      */
     public void closeAllStreams() {
+        synchronized (cleanupLock) {
+            closeAllStreamsLocked();
+        }
+    }
+
+
+    private void closeAllStreamsLocked() {
         int discardedWaiters = 0;
         for (QuicheStreamWrapper stream : streams.values()) {
             while (stream.pollClaimWaiter() != null) {
@@ -1741,14 +1806,23 @@ public class QuicheConnectionWrapper implements QuicConnection {
         // Shared free state (NOT the wrapper) so this State does not keep the
         // QuicheConnectionWrapper strongly reachable from the static Cleaner.
         private final AtomicInteger freeState;
+        private final Object cleanupLock;
 
-        State(MemorySegment conn, AtomicInteger freeState) {
+        State(MemorySegment conn, AtomicInteger freeState, Object cleanupLock) {
             this.conn = conn;
             this.freeState = freeState;
+            this.cleanupLock = cleanupLock;
         }
 
         @Override
         public void run() {
+            synchronized (cleanupLock) {
+                runLocked();
+            }
+        }
+
+
+        private void runLocked() {
             // Free the native connection exactly once (races safely with
             // explicit cleanup via the shared state). The endpoint's
             // bookkeeping keeps the wrapper strongly reachable while any

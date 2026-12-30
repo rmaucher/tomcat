@@ -330,6 +330,27 @@ public class QuicheStreamWrapper implements QuicStream {
 
 
     /**
+     * Shrinks an empty read buffer to the given capacity. Used after an
+     * unknown client unidirectional stream has been identified as discarded
+     * and consumed all buffered bytes.
+     *
+     * @param newCapacity The new capacity; ignored when the buffer is null,
+     *                    not an empty put-mode buffer, or already no larger
+     *                    than this value
+     */
+    void shrinkReadBuffer(int newCapacity) {
+        ByteBuffer current = readBuffer;
+        if (current == null || newCapacity <= 0 ||
+                current.position() != 0 ||
+                current.limit() != current.capacity() ||
+                current.capacity() <= newCapacity) {
+            return;
+        }
+        readBuffer = ByteBuffer.allocate(newCapacity);
+    }
+
+
+    /**
      * Returns the current read state.
      *
      * @return The read state

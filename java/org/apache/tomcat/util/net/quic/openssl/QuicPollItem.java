@@ -18,6 +18,9 @@ package org.apache.tomcat.util.net.quic.openssl;
 
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.util.function.Consumer;
+
+import org.apache.tomcat.util.ExceptionUtils;
 
 
 /**
@@ -49,15 +52,32 @@ class QuicPollItem {
      * thread while the loop runs; after the poll loop has been joined/stopped,
      * the stop thread and lifecycle cleanup paths (pollSet.clear(),
      * closeAllStreams(), drained poll tasks and the shutdown drain) may access
-     * them sequentially on a single thread. There is no concurrent access to
-     * the non-volatile fields; {@link #disposed} is volatile because lifecycle
-     * threads can set/observe it across the stop/worker boundary.
+     * them sequentially on a single thread. The other fields retain that
+     * confinement contract; {@link #dispose()} and {@link #writeTo()} share
+     * the endpoint's native-poll monitor and use a consistent lock order to
+     * serialize lifecycle/materialization with native polling, and
+     * {@link #disposed} is volatile because lifecycle threads can set/observe
+     * it across the stop/worker boundary.
      */
 
     /**
      * The SSL* pointer associated with this poll item.
      */
     private final MemorySegment ssl;
+
+    /**
+     * Monitor shared with the owning poll set and native {@code SSL_poll()}
+     * call. Disposal and native-struct materialisation use this monitor before
+     * their item monitor, so disposal cannot overlap an in-flight native poll.
+     */
+    private final Object nativePollLock;
+
+    /**
+     * Optional production confinement check for item lifecycle and native
+     * materialisation entry points. The compatibility constructor uses a
+     * no-op; endpoint-created items supply the endpoint's explicit checker.
+     */
+    private final Consumer<String> confinementCheck;
 
     /**
      * Membership slot recorded while this item is in the set. It is no longer
@@ -83,14 +103,18 @@ class QuicPollItem {
      * {@code QuicOpenSSLSocketWrapper.resumeInterest()}). After the poll thread
      * is joined/stopped, the single stop thread may also read/write it through
      * drained poll tasks and the shutdown drain (flushServerUniStreamWrite()).
-     * Those accesses are serialized and never concurrent with the poll thread,
-     * so the read-modify-write in setWantEvents() needs no synchronisation and
-     * the field is deliberately not volatile.
+     * Those accesses are serialized and never concurrent with the poll thread.
+     * Callers perform their get/modify/set sequences under that confinement;
+     * setWantEvents() itself only assigns the supplied mask and therefore does
+     * not need synchronisation or a volatile field.
      */
     private long wantEvents;
 
     /**
-     * Events that occurred (set by SSL_poll).
+     * Events copied from the native SSL_POLL_ITEM by
+     * {@link QuicPollSet#syncPollRevents()} after {@code SSL_poll()} returns.
+     * The Java copy is reset when the item leaves the current poll subset;
+     * {@code writeTo()} zeroes the native copy before the next poll.
      */
     private long revents;
 
@@ -122,27 +146,58 @@ class QuicPollItem {
      * {@link #setWantEvents(long)}. The endpoint uses it to force the next
      * poll pass even when no packet, hop or timer would otherwise wake the
      * loop; the forced poll-pass wake is one-shot (consumed by the poll
-     * loop). Must not be {@code null}.
+     * loop). Must not be {@code null}. Non-VM notifier failures are contained;
+     * {@link VirtualMachineError} instances propagate.
      */
     private final Runnable interestChangeNotifier;
 
 
     /**
      * Creates a poll item with a notifier invoked whenever its interest mask
-     * changes.
+     * changes. Non-VM notifier failures are contained so they cannot corrupt
+     * the item's updated interest state; VM errors still propagate.
      *
      * @param ssl                   The SSL* pointer
      * @param events                The initial events mask
      * @param data                  Application data
-     * @param interestChangeNotifier Notifier for interest changes; required,
-     *                              must not be {@code null}
+     * @param interestChangeNotifier Notifier for interest changes; required
+     *                              and must not be {@code null}
+     *
+     * @throws IllegalArgumentException if {@code ssl} is not a non-NULL native
+     *         segment
      */
     QuicPollItem(MemorySegment ssl, long events, Object data,
             Runnable interestChangeNotifier) {
+        this(ssl, events, data, interestChangeNotifier,
+                QuicPoll.getDefaultNativePollLock(), operation -> {
+                    // Compatibility constructor: no endpoint checker.
+                });
+    }
+
+
+    /**
+     * Creates a poll item with endpoint-owned native-poll coordination.
+     *
+     * @param ssl                   The SSL* pointer
+     * @param events                The initial events mask
+     * @param data                  Application data
+     * @param interestChangeNotifier Notifier for interest changes
+     * @param nativePollLock        Monitor shared with the poll set and
+     *                              {@code SSL_poll()}
+     * @param confinementCheck      Explicit production confinement checker
+     */
+    QuicPollItem(MemorySegment ssl, long events, Object data,
+            Runnable interestChangeNotifier, Object nativePollLock,
+            Consumer<String> confinementCheck) {
         this.ssl = java.util.Objects.requireNonNull(ssl, "ssl");
-        if (ssl.equals(MemorySegment.NULL)) {
-            throw new IllegalArgumentException("ssl must not be NULL");
+        if (!ssl.isNative() || ssl.address() == 0L) {
+            throw new IllegalArgumentException(
+                    "ssl must be a non-NULL native segment");
         }
+        this.nativePollLock = java.util.Objects.requireNonNull(
+                nativePollLock, "nativePollLock");
+        this.confinementCheck = java.util.Objects.requireNonNull(
+                confinementCheck, "confinementCheck");
         this.wantEvents = events;
         this.revents = 0;
         this.appData = data;
@@ -151,15 +206,32 @@ class QuicPollItem {
     }
 
     /**
-     * Marks this item as permanently retired so it is never registered or
-     * polled again. Only a flag is set; the item owns no native memory (see
-     * {@link #writeTo(MemorySegment, long)}). Called by the poll set's
-     * remove()/clear() paths and by the endpoint for items that never entered
-     * the poll set (refused or un-promoted streams, failed bootstrap) or whose
-     * SSL address was reused. Safe to call more than once.
+     * Marks this item as permanently retired. This method does not remove an
+     * existing member from its poll set or clear its Java revents; the owning
+     * poll set must remove it from membership and the current subset. Further
+     * adds are rejected, and {@link #writeTo(MemorySegment, long)} rejects an
+     * item that is already disposed when it is called. Called by
+     * the poll set's remove()/clear() paths and by the endpoint for items that
+     * never entered the poll set (refused or un-promoted streams, failed
+     * bootstrap) or whose SSL address was reused. Safe to call more than once.
+     * Disposal and native-struct materialisation are serialized with
+     * {@link #writeTo(MemorySegment, long)} and with the native
+     * {@code SSL_poll()} section through the shared native-poll monitor. Every
+     * call, including an already-disposed call, takes that monitor so disposal
+     * is a barrier against an already in-flight native poll.
      */
     void dispose() {
-        disposed = true;
+        synchronized (nativePollLock) {
+            synchronized (this) {
+                if (disposed) {
+                    // Still take the native-poll monitor before returning so
+                    // repeated disposal remains a barrier to an in-flight poll.
+                    return;
+                }
+                confinementCheck.accept("QuicPollItem.dispose");
+                disposed = true;
+            }
+        }
     }
 
 
@@ -180,14 +252,43 @@ class QuicPollItem {
      *
      * @param array  The poll set's native array
      * @param offset Byte offset of this item's slot in the array
+     *
+     * @throws IllegalArgumentException if {@code array} is {@code null}
+     * @throws IllegalStateException if this item has been disposed, the native
+     *         array's arena has been closed, or the array is not accessible by
+     *         the calling thread
      */
     void writeTo(MemorySegment array, long offset) {
-        array.set(ValueLayout.JAVA_INT, offset + QuicPoll.DESC_TYPE_OFFSET,
-                QuicPoll.BIO_POLL_DESCRIPTOR_TYPE_SSL);
-        array.set(ValueLayout.ADDRESS, offset + QuicPoll.DESC_VALUE_OFFSET, ssl);
-        array.set(ValueLayout.JAVA_LONG, offset + QuicPoll.EVENTS_OFFSET,
-                wantEvents);
-        array.set(ValueLayout.JAVA_LONG, offset + QuicPoll.REVENTS_OFFSET, 0L);
+        confinementCheck.accept("QuicPollItem.writeTo");
+        synchronized (nativePollLock) {
+            synchronized (this) {
+                if (disposed) {
+                    throw new IllegalStateException(
+                            "Cannot write a disposed poll item");
+                }
+                if (array == null) {
+                    throw new IllegalArgumentException(
+                            "Cannot write to a null native array");
+                }
+                if (!array.scope().isAlive()) {
+                    throw new IllegalStateException(
+                            "Cannot write to a closed native arena");
+                }
+                if (!array.isAccessibleBy(Thread.currentThread())) {
+                    throw new IllegalStateException(
+                            "Native array is not accessible by this thread");
+                }
+                array.set(ValueLayout.JAVA_INT,
+                        offset + QuicPoll.DESC_TYPE_OFFSET,
+                        QuicPoll.BIO_POLL_DESCRIPTOR_TYPE_SSL);
+                array.set(ValueLayout.ADDRESS,
+                        offset + QuicPoll.DESC_VALUE_OFFSET, ssl);
+                array.set(ValueLayout.JAVA_LONG,
+                        offset + QuicPoll.EVENTS_OFFSET, wantEvents);
+                array.set(ValueLayout.JAVA_LONG,
+                        offset + QuicPoll.REVENTS_OFFSET, 0L);
+            }
+        }
     }
 
 
@@ -196,7 +297,10 @@ class QuicPollItem {
      * into the native array through {@link QuicPollSet#writePollItems()}.
      * A call that does not change the mask is a no-op and does not run the
      * interest-change notifier: the interest is already armed, so forcing an
-     * extra poll pass would add work without changing what is polled.
+     * extra poll pass would add work without changing what is polled. Non-VM
+     * notifier failures are contained after the new mask has been stored; a
+     * failed wake is best-effort and the next bounded poll observes the mask.
+     * {@link VirtualMachineError} instances propagate.
      *
      * @param events The new event mask
      */
@@ -205,7 +309,14 @@ class QuicPollItem {
             return;
         }
         this.wantEvents = events;
-        interestChangeNotifier.run();
+        try {
+            interestChangeNotifier.run();
+        } catch (Throwable t) {
+            // The interest update is already visible to the poll loop. A
+            // best-effort wake failure must not escape and kill that loop;
+            // ExceptionUtils still propagates VirtualMachineError.
+            ExceptionUtils.handleThrowable(t);
+        }
     }
 
 
@@ -282,6 +393,16 @@ class QuicPollItem {
 
 
     /**
+     * Returns the monitor shared with the owning poll set and native poll.
+     *
+     * @return The native-poll monitor
+     */
+    Object getNativePollLock() {
+        return nativePollLock;
+    }
+
+
+    /**
      * Returns the events we want to monitor.
      *
      * @return The want events mask
@@ -292,7 +413,9 @@ class QuicPollItem {
 
 
     /**
-     * Returns the events that occurred during the last SSL_poll call.
+     * Returns the events from the last poll pass in which this item was
+     * selected. The value is cleared when the item leaves the current subset
+     * or is removed from/cleared from its poll set.
      *
      * @return The revents mask
      */
@@ -316,10 +439,10 @@ class QuicPollItem {
 
 
     /**
-     * Resets the Java-side revents field before the next SSL_poll call. The
-     * native array's revents field is not touched here: it is zeroed by
-     * {@link #writeTo(MemorySegment, long)} when the item is written into the
-     * compact poll subset.
+     * Resets the Java-side revents field before the next SSL_poll call or when
+     * an item leaves the current subset. The native array's revents field is
+     * not touched here: it is zeroed by {@link #writeTo(MemorySegment, long)}
+     * when the item is written into the compact poll subset.
      */
     void resetRevents() {
         this.revents = 0;

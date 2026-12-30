@@ -344,6 +344,7 @@ public class QuicConnectionWrapper implements QuicConnection {
         // a private copy keeps later streams on the connection from observing
         // those mutations through getCachedPeerCerts().
         this.cachedPeerCerts = peerCerts == null ? null : peerCerts.clone();
+        this.peerCertsResolved = peerCerts != null;
     }
 
 
@@ -644,13 +645,9 @@ public class QuicConnectionWrapper implements QuicConnection {
             try {
                 result = endpoint.callOnPollThread(this::readSniHostNameCached);
             } catch (Throwable t) {
-                Throwable fatal =
-                        QuicOpenSSLEndpoint.findFatalBindingFailure(t);
+                Throwable fatal = endpoint.recordFatalBindingFailure(
+                        "getSniHostName", t);
                 if (fatal != null) {
-                    log.error(sm.getString(
-                            "quicEndpoint.bindingAssertionFailure",
-                            "getSniHostName"), fatal);
-                    endpoint.markPollLoopFailed();
                     throw (Error) fatal;
                 }
                 // The poll thread is not (or no longer) reachable: the SNI
@@ -769,9 +766,10 @@ public class QuicConnectionWrapper implements QuicConnection {
 
     /**
      * Reads the SNI host name from the native connection SSL. Must only be
-     * called on the QUIC poll thread. Used by the setup-time cache and by the
-     * explicit retry in {@code ensureServedProtocol()}; {@link #getSniHostName()}
-     * does not call it for an already-cached empty value.
+     * called on the QUIC poll thread. Used by the setup-time cache and by
+     * {@link #readSniHostNameCached()}, which is invoked from
+     * {@link #getSniHostName()} when the cached value is {@code null} or empty
+     * while unresolved. An already-resolved empty value is not re-read.
      *
      * @return the SNI host name, in lower case, or an empty string if the
      *         client sent no SNI or sent a malformed name. Malformed names are
@@ -801,6 +799,11 @@ public class QuicConnectionWrapper implements QuicConnection {
             // ClientHello has not been processed yet, so leave the resolved
             // flag unset for the stream-event path to retry.
             this.sniResolved = true;
+        } else {
+            // A later null/empty overwrite must not leave a stale resolved
+            // flag that would make getSniHostName() treat the empty value as
+            // authoritative and skip the native re-read.
+            this.sniResolved = false;
         }
     }
 
@@ -834,12 +837,9 @@ public class QuicConnectionWrapper implements QuicConnection {
                 return null;
             });
         } catch (Throwable t) {
-            Throwable fatal = QuicOpenSSLEndpoint.findFatalBindingFailure(t);
+            Throwable fatal = endpoint.recordFatalBindingFailure(
+                    "failConnection", t);
             if (fatal != null) {
-                log.error(sm.getString(
-                        "quicEndpoint.bindingAssertionFailure",
-                        "failConnection"), fatal);
-                endpoint.markPollLoopFailed();
                 throw (Error) fatal;
             }
             // The hop timed out or was rejected. Mark the connection closed so
@@ -1327,7 +1327,10 @@ public class QuicConnectionWrapper implements QuicConnection {
             // The stream or its connection has already been torn down. Do not
             // touch the stream SSL; report all bytes as consumed so the
             // protocol caller drops its pending state instead of retrying a
-            // write that can never reach the wire.
+            // write that can never reach the wire. If the connection is still
+            // live, report the server-unidirectional stream closure so a
+            // critical stream is not silently lost.
+            notifyServerUniStreamClosedIfLive(s);
             data.position(startPos + len);
             return len;
         }
@@ -1350,10 +1353,13 @@ public class QuicConnectionWrapper implements QuicConnection {
             if (QuicPoll.isTerminalWriteState(writeState)) {
                 // The stream can never accept these bytes: consume them so
                 // the caller drops its pending state instead of retrying
-                // forever. The connection's terminal path is already running.
-                // OpenSSL raised SSL_R_STREAM_FINISHED/RESET/RECV_ONLY for
-                // this write; drain the handled error before returning so it
-                // cannot fill the per-thread ERR ring.
+                // forever. If the connection is still live, report the
+                // server-unidirectional stream closure so a critical stream
+                // is not silently lost. OpenSSL raised
+                // SSL_R_STREAM_FINISHED/RESET/RECV_ONLY for this write; drain
+                // the handled error before returning so it cannot fill the
+                // per-thread ERR ring.
+                notifyServerUniStreamClosedIfLive(s);
                 data.position(startPos + len);
                 QuicDiagnostics.clearErrorQueue();
                 return len;
@@ -1409,6 +1415,34 @@ public class QuicConnectionWrapper implements QuicConnection {
             }
             data.position(startPos);
             return 0;
+        }
+    }
+
+
+    /**
+     * Notifies the protocol manager that a server-initiated unidirectional
+     * stream is closed when the connection is still live. Used when a write
+     * to a terminal stream would otherwise silently consume protocol data.
+     *
+     * @param s The stream whose server-unidirectional index should be reported
+     */
+    private void notifyServerUniStreamClosedIfLive(QuicStreamWrapper s) {
+        if (s.getServerUniIndex() < 0) {
+            return;
+        }
+        QuicConnectionWrapper conn = (QuicConnectionWrapper) s.getConnection();
+        if (conn == null || conn.isClosing() || conn.isClosed() ||
+                conn.isFreed() || conn.hasConnectionFreeFailure()) {
+            return;
+        }
+        QuicConnectionManager mgr = conn.getQuicConnectionManager();
+        if (mgr == null) {
+            return;
+        }
+        try {
+            mgr.serverUniStreamClosed(conn, s.getServerUniIndex());
+        } catch (Throwable t) {
+            ExceptionUtils.handleThrowable(t);
         }
     }
 
@@ -1502,20 +1536,24 @@ public class QuicConnectionWrapper implements QuicConnection {
      * ({@link #hasActiveHandlers()} / pending-free deferral).
      * <p>
      * The method makes Java bookkeeping changes and guarded native SSL frees;
-     * it may run on the QUIC poll thread, on the stop/start thread once the
-     * poll loop has stopped, or on the last worker completing a deferred free,
-     * provided the caller has established that no live poll thread can race
-     * the native release.
+     * it may run on the QUIC poll thread or on the stop/start thread once the
+     * poll loop has stopped, provided the caller has established that no live
+     * poll thread can race the native release.
      * <p>
      * Balancing discarded claim-retry waiters' active-handler references does
      * not complete or schedule a deferred native connection free; a caller
      * that defers or may defer the free must subsequently drive it itself
-     * ({@link #freeConnectionOrDefer()} / {@link #freeSslOnce()}).
+     * through the endpoint's retained-connection cleanup path or
+     * {@link #freeSslOnce()}.
      */
     public void closeAllStreams() {
         boolean failed = hasStreamFreeFailure();
         int discardedWaiters = 0;
-        for (QuicStreamWrapper stream : streams.values()) {
+        ArrayList<QuicStreamWrapper> allStreams = new ArrayList<>();
+        allStreams.addAll(streams.values());
+        allStreams.addAll(serverUniStreams.values());
+        allStreams.addAll(pendingStreams);
+        for (QuicStreamWrapper stream : allStreams) {
             while (stream.pollClaimWaiter() != null) {
                 discardedWaiters++;
             }

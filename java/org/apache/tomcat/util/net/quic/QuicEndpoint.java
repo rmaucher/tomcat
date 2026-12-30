@@ -47,12 +47,14 @@ import org.apache.tomcat.util.net.AbstractEndpoint;
  *            {@code serverSocketAccept()} and {@code setSocketOptions(U)}/
  *            {@code destroySocket(U)} as throwing/no-op stubs.
  *            {@code doCloseServerSocket()} must never close the multiplexed
- *            listener socket: every transport leaves that socket open. The
- *            graceful-shutdown new-work refusal is implemented by each
- *            transport setting the endpoint's {@code paused} flag in
- *            {@code doCloseServerSocket()} (the base
+ *            listener socket: every transport leaves that socket open. When
+ *            graceful shutdown reaches {@code doCloseServerSocket()} (the
+ *            {@code bindOnInit=false} path), each transport sets the
+ *            endpoint's {@code paused} flag. With the default
+ *            {@code bindOnInit=true}, the endpoint is paused later through
+ *            {@code connector.pause()}. The base
  *            {@code getHandler().pause()} notification is aimed at
- *            HTTP/2-style protocol handlers and is not the QUIC gate);
+ *            HTTP/2-style protocol handlers and is not the QUIC gate;
  *            {@code Http3Processor.service()} and the endpoint demux paths
  *            then refuse new connections and streams while existing
  *            connections drain.
@@ -122,18 +124,23 @@ public abstract class QuicEndpoint<U> extends AbstractEndpoint<QuicStream, U> {
 
     /**
      * Called by the application protocol when a transport parameter exposed
-     * by {@link QuicProtocol} changes at runtime. Transports that bake such
-     * parameters into a native configuration generation (per connection, or a
-     * shared per-endpoint config as quiche does) can rebuild it here (new
-     * connections use the new generation; existing connections keep the
-     * configuration they were created with). Implementations that apply
-     * parameters dynamically may keep the default no-op.
+     * by {@link QuicProtocol} changes at runtime. It is also invoked by
+     * {@link #setQuicProtocol(QuicProtocol)} during protocol registration,
+     * potentially while the protocol object is still under construction.
+     * Transports that bake such parameters into a native configuration
+     * generation (per connection, or a shared per-endpoint config as quiche
+     * does) can rebuild it here (new connections use the new generation;
+     * existing connections keep the configuration they were created with).
+     * Implementations that apply parameters dynamically may keep the default
+     * no-op.
      * <p>
      * Implementations that rebuild native state must be safe to call from a
      * management thread concurrently with connection accepts and with
      * {@code bind()}/{@code unbind()}; they must not free or replace a native
-     * object the poll thread may be using. The call may also arrive before
-     * the endpoint is bound.
+     * object the poll thread may be using. The call may arrive before the
+     * endpoint is bound, including during protocol construction, so overrides
+     * must tolerate a not-yet-fully-initialized protocol and an unbound
+     * endpoint.
      */
     public void protocolConfigurationChanged() {
         // NO-OP by default

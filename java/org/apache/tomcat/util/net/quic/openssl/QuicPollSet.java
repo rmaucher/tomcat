@@ -19,6 +19,9 @@ package org.apache.tomcat.util.net.quic.openssl;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -46,17 +49,19 @@ import org.apache.tomcat.util.res.StringManager;
  * revents) on each pass; {@code SSL_poll()} therefore never sees the full
  * membership array, only the subset. Removal is amortized O(1): swap-remove
  * is O(1), with an occasional O(capacity) shrink resize when the set falls to
- * a quarter of its capacity. Add is amortized O(1): capacity doubles on growth
- * and halves when the set falls to a quarter of its capacity, with the native
- * array, slots array and poll-subset array reallocated together (the subset is
- * sized {@code max(newCapacity, pollCount)} so a shrink during event dispatch
- * cannot lose subset entries).
+ * a quarter of its capacity. Add is amortized O(1): capacity doubles on
+ * growth. The native array, slots array and poll-subset array are reallocated
+ * together whenever capacity changes (the subset is sized
+ * {@code max(newCapacity, pollCount)} so a shrink during event dispatch cannot
+ * lose subset entries).
  * <p>
  * The native array is kept on a dedicated {@link Arena} per generation:
  * when the set is resized (growth or shrink) the array is allocated on a fresh
- * arena and the previous arena is closed, so no superseded array is retained. An item owns no native struct of its own: the poll loop's compact
- * subset is materialised into this array by {@link #writePollItems()} at the
- * start of every poll pass.
+ * arena and the previous arena is closed, or retained for a later close retry
+ * if closing it fails.
+ * An item owns no native struct of its own: the poll loop's compact subset is
+ * materialised into this array by {@link #writePollItems()} at the start of
+ * every poll pass.
  * <p>
  * Per SSL_poll(3) (OpenSSL 3.5+), SSL_poll() initialises the revents of all
  * items in the input array upon returning, so no other per-iteration
@@ -70,9 +75,11 @@ import org.apache.tomcat.util.res.StringManager;
  * after the poll thread has been joined/stopped (stop-thread drained poll
  * tasks, shutdown drain, {@code pollSet.clear()}/{@code closeAllStreams()},
  * and {@code unbind()} bind-resource release), the bind/stop/unbind thread
- * accesses the same state sequentially on a single thread. There is no
- * concurrent access, so the mutation entry points perform no locking of their
- * own; the lookup map is a ConcurrentHashMap purely as a defensive measure.
+ * accesses the same state sequentially on a single thread. The endpoint
+ * confinement contract remains necessary for mutation and native polling;
+ * the shared native-poll monitor serializes subset mutation, item disposal,
+ * close/resize and the native poll section, and the lookup map is a
+ * ConcurrentHashMap purely as a defensive measure.
  */
 public class QuicPollSet {
 
@@ -86,20 +93,35 @@ public class QuicPollSet {
             QuicPlatformSupport.get().abi();
 
     /**
-     * Debug-only confinement check applied to the mutating entry points
-     * ({@link #add(QuicPollItem)}, {@link #remove(long)} and
-     * {@link #clear()}). The endpoint supplies its assertNativeAccess()
-     * checker; every constructor requires a non-null checker, so the class is
-     * not usable without one.
+     * Confinement callback applied unconditionally to membership mutators and
+     * entry points that materialise or access native poll state. The endpoint
+     * supplies its assertNativeAccess() checker, which now rejects invalid
+     * callers explicitly in production as well as with {@code -ea}; a custom
+     * callback may enforce its own policy. Every constructor requires a
+     * non-null callback. The endpoint remains responsible for enforcing its
+     * lifecycle policy in production.
      */
     private final Consumer<String> confinementCheck;
 
     /**
-     * Arena holding the current native poll array. Replaced (and the
-     * previous arena closed) whenever the array is resized, including on
-     * growth and on the shrink path.
+     * Monitor shared with the endpoint's native {@code SSL_poll()} section and
+     * all poll items. It serialises membership/subset mutation, arena close and
+     * item disposal against native polling.
+     */
+    private final Object nativePollLock;
+
+    /**
+     * Arena holding the current native poll array. Replaced whenever the array
+     * is resized, including on growth and on the shrink path. The previous
+     * arena is closed, or retained for retry if that close fails.
      */
     private Arena arrayArena;
+
+    /**
+     * Whether the current native array arena has been closed successfully.
+     * Access is serialized by {@link #close()} and {@link #resize(int)}.
+     */
+    private boolean arrayArenaClosed;
 
     /**
      * Native array of SSL_POLL_ITEM structs.
@@ -141,11 +163,11 @@ public class QuicPollSet {
     private final ConcurrentHashMap<Long, QuicPollItem> items = new ConcurrentHashMap<>();
 
     /**
-     * Optional callback invoked with the stale item evicted when a different
-     * item is registered for the same SSL address. The owning endpoint uses it
-     * to remove the item from its own stream-item/linger bookkeeping, which is
-     * otherwise left retaining a disposed item. Poll-thread only; may be
-     * {@code null} for standalone/test sets.
+     * Optional callback invoked with the stale item before it is evicted when
+     * a different item is registered for the same SSL address. The owning
+     * endpoint uses it to remove the item from its own stream-item/linger
+     * bookkeeping, which is otherwise left retaining a disposed item. Poll-thread
+     * only; may be {@code null} for standalone/test sets.
      */
     private volatile Consumer<QuicPollItem> evictedItemListener;
 
@@ -180,9 +202,27 @@ public class QuicPollSet {
     private int pollCount;
 
     /**
+     * Highest populated poll-subset index plus one. Entries at or beyond this
+     * index are null, allowing beginPoll()/clear() to release every retained
+     * reference without scanning the entire capacity-sized array.
+     */
+    private int pollItemsHighWater;
+
+    /**
      * Arena for the result_count value passed to SSL_poll.
      */
     private final Arena resultCountArena;
+
+    /**
+     * Whether the result-count arena has been closed successfully.
+     */
+    private boolean resultCountArenaClosed;
+
+    /**
+     * Older native array arenas whose close failed during a resize. They are
+     * retained only so a later close can retry; successful closes remove them.
+     */
+    private final List<Arena> retiredArenas = new ArrayList<>();
 
     /**
      * Segment that holds the result_count value for SSL_poll.
@@ -191,19 +231,33 @@ public class QuicPollSet {
 
 
     /**
-     * Creates the poll set with a confinement check applied to the membership
-     * mutators {@link #add(QuicPollItem)}, {@link #remove(long)} and
-     * {@link #clear()} under {@code -ea}. The endpoint supplies its
-     * {@code assertNativeAccess()} checker; poll-subset mutators such as
-     * {@link #beginPoll()} and {@link #addPollItem(QuicPollItem)} are
-     * poll-thread-only by caller contract and do not invoke the checker.
+     * Creates the poll set with a confinement callback applied unconditionally
+     * to the membership mutators and the poll-subset/native-access entry
+     * points. The endpoint supplies its {@code assertNativeAccess()} checker,
+     * which enforces confinement explicitly in production; the poll set itself
+     * always invokes the callback. Production confinement remains an endpoint
+     * lifecycle responsibility.
      *
      * @param confinementCheck The confinement check, called with the
      *                         operation name
      */
     public QuicPollSet(Consumer<String> confinementCheck) {
+        this(confinementCheck, QuicPoll.getDefaultNativePollLock());
+    }
+
+
+    /**
+     * Creates a poll set sharing an endpoint-specific native-poll monitor.
+     *
+     * @param confinementCheck The confinement check, called with the
+     *                         operation name
+     * @param nativePollLock   Monitor shared with the endpoint and poll items
+     */
+    QuicPollSet(Consumer<String> confinementCheck, Object nativePollLock) {
         this.confinementCheck = java.util.Objects.requireNonNull(
                 confinementCheck, "confinementCheck");
+        this.nativePollLock = java.util.Objects.requireNonNull(
+                nativePollLock, "nativePollLock");
         this.capacity = INITIAL_CAPACITY;
         this.count = 0;
         Arena arrayArenaLocal = Arena.ofShared();
@@ -289,12 +343,15 @@ public class QuicPollSet {
      * @param arena The arena to close (may be {@code null})
      */
     private static void closeQuietly(Arena arena) {
-        if (arena != null) {
+        if (arena != null && arena.scope().isAlive()) {
             try {
                 arena.close();
             } catch (Throwable t) {
-                ExceptionUtils.handleThrowable(t);
-                // Ignore - the allocation failure is the reportable error
+                if (arena.scope().isAlive() || t instanceof VirtualMachineError) {
+                    ExceptionUtils.handleThrowable(t);
+                }
+                // Ignore - the allocation failure is the reportable error, and
+                // an already-closed arena needs no further cleanup.
             }
         }
     }
@@ -320,33 +377,48 @@ public class QuicPollSet {
      * @return {@code true} if the item is now in the set (including the same
      *         item already being present), {@code false} if the item was
      *         disposed or another item already owns its SSL address
+     *
+     * @throws IllegalArgumentException if the item and set do not share the
+     *         native-poll monitor
      */
     public boolean add(QuicPollItem item) {
         confinementCheck.accept("QuicPollSet.add");
-        checkOpen();
-        if (item == null || item.isDisposed()) {
-            return false;
+        synchronized (nativePollLock) {
+            checkOpen();
+            if (item == null) {
+                return false;
+            }
+            if (item.getNativePollLock() != nativePollLock) {
+                // A disposal and an SSL_poll() must use the same monitor. A
+                // mismatched item could otherwise dispose without waiting for
+                // this set's in-flight native poll.
+                throw new IllegalArgumentException(
+                        "Poll item and poll set must share the native-poll monitor");
+            }
+            if (item.isDisposed()) {
+                return false;
+            }
+            long key = item.getSsl().address();
+            QuicPollItem previous = items.get(key);
+            if (previous != null) {
+                return handleDuplicateAdd(item, previous);
+            }
+            if (count == capacity) {
+                grow();
+            }
+            // Publish the item only after capacity growth succeeded, so an
+            // allocation failure cannot leave the map referencing an item that
+            // was never placed in the slots/native array.
+            previous = items.putIfAbsent(key, item);
+            if (previous != null) {
+                return handleDuplicateAdd(item, previous);
+            }
+            slots[count] = item;
+            item.setSlot(count);
+            count++;
+            changed = true;
+            return true;
         }
-        long key = item.getSsl().address();
-        QuicPollItem previous = items.get(key);
-        if (previous != null) {
-            return handleDuplicateAdd(item, previous);
-        }
-        if (count == capacity) {
-            grow();
-        }
-        // Publish the item only after capacity growth succeeded, so an
-        // allocation failure cannot leave the map referencing an item that
-        // was never placed in the slots/native array.
-        previous = items.putIfAbsent(key, item);
-        if (previous != null) {
-            return handleDuplicateAdd(item, previous);
-        }
-        slots[count] = item;
-        item.setSlot(count);
-        count++;
-        changed = true;
-        return true;
     }
 
 
@@ -361,10 +433,10 @@ public class QuicPollSet {
      * new item is disposed: two live SSL objects cannot share an address, so
      * the duplicate is an erroneous registration and evicting the healthy item
      * would stop polling a live object. If the existing item is stale (its SSL
-     * was released or its wrapper is gone), the stale item is evicted, the
-     * eviction listener is notified, and the new item is disposed; the caller
-     * must abort or clean up the new object rather than continue with an
-     * unregistered item.
+     * was released or its wrapper is gone), the new item is disposed and the
+     * eviction listener is notified while the stale item is still tracked; the
+     * stale item is then evicted. The caller must abort or clean up the new
+     * object rather than continue with an unregistered item.
      *
      * @param item     The item being added
      * @param previous The item already tracked for the same SSL address
@@ -413,8 +485,8 @@ public class QuicPollSet {
 
     /**
      * Removes a poll item by SSL pointer address. The item owns no native
-     * memory; {@link QuicPollItem#dispose()} is still called as the lifecycle
-     * hook.
+     * memory; its Java revents are cleared and {@link QuicPollItem#dispose()}
+     * is called as the lifecycle hook.
      *
      * @param sslAddr The SSL pointer address
      *
@@ -422,25 +494,28 @@ public class QuicPollSet {
      */
     public QuicPollItem remove(long sslAddr) {
         confinementCheck.accept("QuicPollSet.remove");
-        checkOpen();
-        QuicPollItem removed = items.remove(sslAddr);
-        if (removed == null) {
-            return null;
+        synchronized (nativePollLock) {
+            checkOpen();
+            QuicPollItem removed = items.remove(sslAddr);
+            if (removed == null) {
+                return null;
+            }
+            int slot = removed.getSlot();
+            count--;
+            if (slot < count) {
+                QuicPollItem last = slots[count];
+                slots[slot] = last;
+                last.setSlot(slot);
+            }
+            slots[count] = null;
+            removed.resetRevents();
+            removed.dispose();
+            changed = true;
+            if (capacity > INITIAL_CAPACITY && count <= capacity / 4) {
+                shrink();
+            }
+            return removed;
         }
-        int slot = removed.getSlot();
-        count--;
-        if (slot < count) {
-            QuicPollItem last = slots[count];
-            slots[slot] = last;
-            last.setSlot(slot);
-        }
-        slots[count] = null;
-        removed.dispose();
-        changed = true;
-        if (capacity > INITIAL_CAPACITY && count <= capacity / 4) {
-            shrink();
-        }
-        return removed;
     }
 
 
@@ -452,6 +527,8 @@ public class QuicPollSet {
      * @return The poll item, or {@code null} if not found
      */
     public QuicPollItem get(long sslAddr) {
+        // The concurrent map is deliberately lock-free for liveness checks
+        // made by workers while the poll thread is in native SSL_poll().
         return items.get(sslAddr);
     }
 
@@ -478,18 +555,28 @@ public class QuicPollSet {
 
     /**
      * Starts a new poll-subset pass. Clears the previous subset's membership
-     * flags; the caller then selects items with {@link #addPollItem} and
-     * writes the subset with {@link #writePollItems()}.
+     * flags and Java revents; the caller then selects items with
+     * {@link #addPollItem} and writes the subset with {@link #writePollItems()}.
      */
     public void beginPoll() {
-        for (int i = 0; i < pollCount; i++) {
-            pollItems[i].setPollActive(false);
-            // Drop the reference as well as the flag. A shrinking subset must
-            // not keep removed/freed wrappers and their read buffers reachable
-            // through the unused tail of the array.
-            pollItems[i] = null;
+        confinementCheck.accept("QuicPollSet.beginPoll");
+        synchronized (nativePollLock) {
+            int highWater = Math.max(pollCount, pollItemsHighWater);
+            for (int i = 0; i < highWater; i++) {
+                QuicPollItem item = pollItems[i];
+                if (item != null) {
+                    item.setPollActive(false);
+                    item.resetRevents();
+                    // Drop the reference as well as the flag. A shrinking subset
+                    // must not keep removed/freed wrappers and their read buffers
+                    // reachable through the unused tail of the array.
+                    pollItems[i] = null;
+                }
+            }
+            pollCount = 0;
+            pollItemsHighWater = 0;
+            trimHighWaterArrays();
         }
-        pollCount = 0;
     }
 
 
@@ -500,32 +587,32 @@ public class QuicPollSet {
      * @param item The item to poll
      */
     public void addPollItem(QuicPollItem item) {
-        checkOpen();
-        if (item == null || item.isDisposed() || item.isPollActive()) {
-            return;
+        confinementCheck.accept("QuicPollSet.addPollItem");
+        synchronized (nativePollLock) {
+            checkOpen();
+            if (item == null || item.isDisposed() || item.isPollActive()) {
+                return;
+            }
+            if (items.get(item.getSsl().address()) != item) {
+                // The doc requires a member. Enforcing it also keeps pollCount
+                // bounded by the membership capacity, so writePollItems() cannot
+                // address beyond the native array.
+                throw new IllegalArgumentException(
+                        "Poll item is not a member of this set");
+            }
+            if (pollCount >= pollItems.length) {
+                // Unreachable under the current invariant: pollCount <= count <=
+                // capacity <= pollItems.length, and an already-selected item returns
+                // above. Fail rather than growing only the Java array, which would
+                // leave the native array too small for writePollItems().
+                throw new IllegalStateException(
+                        "Poll subset exceeds native array capacity");
+            }
+            pollItems[pollCount] = item;
+            pollCount++;
+            pollItemsHighWater = pollCount;
+            item.setPollActive(true);
         }
-        if (items.get(item.getSsl().address()) != item) {
-            // The doc requires a member. Enforcing it also keeps pollCount
-            // bounded by the membership capacity, so writePollItems() cannot
-            // address beyond the native array.
-            throw new IllegalArgumentException(
-                    "Poll item is not a member of this set");
-        }
-        if (pollCount == pollItems.length) {
-            // Unreachable defensive guard: pollCount <= count <= capacity <=
-            // pollItems.length always holds, and if every member were already
-            // selected each addPollItem() call would return early at the
-            // isPollActive() check above. Kept as belt-and-braces for a
-            // future invariant change; the grow below preserves the subset.
-            // Preserve the subset that was already selected.
-            QuicPollItem[] newPollItems =
-                    new QuicPollItem[Math.max(pollItems.length * 2, pollCount + 1)];
-            System.arraycopy(pollItems, 0, newPollItems, 0, pollCount);
-            pollItems = newPollItems;
-        }
-        pollItems[pollCount] = item;
-        pollCount++;
-        item.setPollActive(true);
     }
 
 
@@ -557,14 +644,48 @@ public class QuicPollSet {
     /**
      * Copies the current poll subset's structs into the beginning of the
      * native array. Every selected item is written because its slot in the
-     * native array no longer matches its membership slot.
+     * native array no longer matches its membership slot. Items disposed while
+     * the subset is being built are dropped rather than written, and the
+     * remaining items are compacted so a disposal race cannot leave a stale
+     * entry to fail the next poll pass.
      */
     public void writePollItems() {
-        checkOpen();
-        for (int i = 0; i < pollCount; i++) {
-            QuicPollItem item = pollItems[i];
-            item.resetRevents();
-            item.writeTo(nativeArray, (long) i * STRIDE);
+        confinementCheck.accept("QuicPollSet.writePollItems");
+        synchronized (nativePollLock) {
+            checkOpen();
+            checkPollSubsetCapacity();
+            int oldCount = pollCount;
+            int out = 0;
+            for (int i = 0; i < oldCount; i++) {
+                QuicPollItem item = pollItems[i];
+                if (item == null) {
+                    continue;
+                }
+                if (item.isDisposed()) {
+                    item.setPollActive(false);
+                    item.resetRevents();
+                    continue;
+                }
+                item.resetRevents();
+                try {
+                    item.writeTo(nativeArray, (long) out * STRIDE);
+                } catch (IllegalStateException e) {
+                    if (!item.isDisposed()) {
+                        throw e;
+                    }
+                    // dispose() won the race with writeTo(). Do not let that
+                    // lifecycle transition turn into a poll-loop failure.
+                    item.setPollActive(false);
+                    item.resetRevents();
+                    continue;
+                }
+                pollItems[out++] = item;
+            }
+            for (int i = out; i < oldCount; i++) {
+                pollItems[i] = null;
+            }
+            pollCount = out;
+            pollItemsHighWater = out;
         }
     }
 
@@ -574,12 +695,29 @@ public class QuicPollSet {
      * native array after {@code SSL_poll()} returns.
      */
     public void syncPollRevents() {
-        checkOpen();
-        long reventsOffset = QuicPoll.getReventsOffset();
-        for (int i = 0; i < pollCount; i++) {
-            long revents = nativeArray.get(ValueLayout.JAVA_LONG,
-                    (long) i * STRIDE + reventsOffset);
-            pollItems[i].setRevents(revents);
+        confinementCheck.accept("QuicPollSet.syncPollRevents");
+        synchronized (nativePollLock) {
+            checkOpen();
+            checkPollSubsetCapacity();
+            long reventsOffset = QuicPoll.getReventsOffset();
+            for (int i = 0; i < pollCount; i++) {
+                long revents = nativeArray.get(ValueLayout.JAVA_LONG,
+                        (long) i * STRIDE + reventsOffset);
+                pollItems[i].setRevents(revents);
+            }
+        }
+    }
+
+
+    /**
+     * Verifies that the compact subset fits in both its Java array and the
+     * native array before either is accessed.
+     */
+    private void checkPollSubsetCapacity() {
+        if (pollCount > pollItems.length ||
+                (long) pollCount * STRIDE > nativeArray.byteSize()) {
+            throw new IllegalStateException(
+                    "Poll subset exceeds native array capacity");
         }
     }
 
@@ -614,8 +752,11 @@ public class QuicPollSet {
      * @return The native array
      */
     public MemorySegment getNativeArray() {
-        checkOpen();
-        return nativeArray;
+        confinementCheck.accept("QuicPollSet.getNativeArray");
+        synchronized (nativePollLock) {
+            checkOpen();
+            return nativeArray;
+        }
     }
 
 
@@ -625,8 +766,11 @@ public class QuicPollSet {
      * @return The result count segment
      */
     public MemorySegment getResultCountSegment() {
-        checkOpen();
-        return resultCountSegment;
+        confinementCheck.accept("QuicPollSet.getResultCountSegment");
+        synchronized (nativePollLock) {
+            checkOpen();
+            return resultCountSegment;
+        }
     }
 
 
@@ -636,8 +780,11 @@ public class QuicPollSet {
      * @return The result count
      */
     public long getResultCount() {
-        checkOpen();
-        return ABI.getSizeT(resultCountSegment, 0);
+        confinementCheck.accept("QuicPollSet.getResultCount");
+        synchronized (nativePollLock) {
+            checkOpen();
+            return ABI.getSizeT(resultCountSegment, 0);
+        }
     }
 
 
@@ -645,8 +792,11 @@ public class QuicPollSet {
      * Resets the result count before the next poll.
      */
     public void resetResultCount() {
-        checkOpen();
-        ABI.setSizeT(resultCountSegment, 0, 0L);
+        confinementCheck.accept("QuicPollSet.resetResultCount");
+        synchronized (nativePollLock) {
+            checkOpen();
+            ABI.setSizeT(resultCountSegment, 0, 0L);
+        }
     }
 
 
@@ -656,56 +806,182 @@ public class QuicPollSet {
      */
     public void clear() {
         confinementCheck.accept("QuicPollSet.clear");
-        checkOpen();
-        for (int i = 0; i < pollCount; i++) {
-            pollItems[i].setPollActive(false);
-            // Release the references so a stopped endpoint does not retain
-            // wrappers, streams and read buffers through the poll subset array.
-            pollItems[i] = null;
+        synchronized (nativePollLock) {
+            checkOpen();
+            int highWater = Math.max(pollCount, pollItemsHighWater);
+            for (int i = 0; i < highWater; i++) {
+                QuicPollItem item = pollItems[i];
+                if (item != null) {
+                    item.setPollActive(false);
+                    item.resetRevents();
+                    // Release the references so a stopped endpoint does not retain
+                    // wrappers, streams and read buffers through the poll subset
+                    // array, including any unused high-water tail entries.
+                    pollItems[i] = null;
+                }
+            }
+            pollCount = 0;
+            pollItemsHighWater = 0;
+            for (int i = 0; i < count; i++) {
+                slots[i].resetRevents();
+                slots[i].dispose();
+                slots[i] = null;
+            }
+            count = 0;
+            items.clear();
+            changed = true;
+            trimHighWaterArrays();
         }
-        pollCount = 0;
-        for (int i = 0; i < count; i++) {
-            slots[i].dispose();
-            slots[i] = null;
-        }
-        count = 0;
-        items.clear();
-        changed = true;
     }
 
 
     /**
      * Releases the native resources held by this poll set (the native array
      * and the result_count segment). Call after the last SSL_poll() and
-     * after {@link #clear()}. Idempotent. Every entry point that touches the
-     * native array or mutates membership fails fast after close; the
-     * read-only accessors ({@link #get(long)}, {@link #size()},
-     * {@link #itemAt(int)}, {@link #getPollCount()}, {@link #pollItemAt(int)}),
+     * after {@link #clear()}. Idempotent and serialized with respect to other
+     * close calls. A failed arena close is retained for retry by a later call;
+     * every entry point that touches the native array or mutates membership
+     * fails fast after close. The confinement callback is also applied to
+     * close(), so an invalid off-thread cleanup is rejected before it waits for
+     * the native-poll monitor. The read-only Java-side accessors,
      * {@link #beginPoll()}, {@link #consumeChanged()} and the callback setters
-     * {@link #setEvictedItemListener(Consumer)} /
-     * {@link #setLiveItemTest(Predicate)} operate on the (already cleared)
-     * Java-side state and do not check {@code closed}.
+     * operate on the (already cleared) Java-side state and do not check
+     * {@code closed}.
      */
     public void close() {
-        if (closed) {
-            return;
-        }
-        closed = true;
-        nativeArray = null;
-        try {
-            arrayArena.close();
-        } catch (Throwable t) {
-            ExceptionUtils.handleThrowable(t);
-            if (log.isDebugEnabled()) {
-                log.debug(sm.getString("quicPollSet.closeArenaError", "native array"), t);
+        confinementCheck.accept("QuicPollSet.close");
+        synchronized (nativePollLock) {
+            if (isResourceCleanupComplete()) {
+                return;
+            }
+            closed = true;
+            nativeArray = null;
+            List<Throwable> failures = new ArrayList<>();
+            if (!arrayArenaClosed && closeArena(arrayArena, "native array",
+                    failures)) {
+                arrayArenaClosed = true;
+            }
+            if (!resultCountArenaClosed && closeArena(resultCountArena,
+                    "result_count", failures)) {
+                resultCountArenaClosed = true;
+            }
+            Iterator<Arena> iterator = retiredArenas.iterator();
+            while (iterator.hasNext()) {
+                Arena arena = iterator.next();
+                if (closeArena(arena, "retired native array", failures)) {
+                    iterator.remove();
+                }
+            }
+            // Preserve the package's fatal-error policy only after every arena
+            // has had a chance to close. A later VM error must not be hidden by an
+            // earlier ordinary close failure. Ordinary failures remain retryable
+            // through the per-arena state above.
+            for (Throwable t : failures) {
+                ExceptionUtils.handleThrowable(t);
             }
         }
+    }
+
+
+    /**
+     * Closes one arena, treating an arena that is already closed as successfully
+     * released. A real close failure is recorded and left for a later retry.
+     *
+     * @param arena      The arena to close
+     * @param description Resource description used in diagnostics
+     * @param failures   Accumulated close failures
+     * @return {@code true} if the arena is no longer alive
+     */
+    private boolean closeArena(Arena arena, String description,
+            List<Throwable> failures) {
+        if (!arena.scope().isAlive()) {
+            return true;
+        }
         try {
-            resultCountArena.close();
-        } catch (Throwable t) {
-            ExceptionUtils.handleThrowable(t);
+            arena.close();
+            if (!arena.scope().isAlive()) {
+                return true;
+            }
+            IllegalStateException failure = new IllegalStateException(
+                    "Arena remained alive after close: " + description);
+            failures.add(failure);
             if (log.isDebugEnabled()) {
-                log.debug(sm.getString("quicPollSet.closeArenaError", "result_count"), t);
+                log.debug(sm.getString("quicPollSet.closeArenaError",
+                        description), failure);
+            }
+            return false;
+        } catch (Throwable t) {
+            // Arena.close() throws IllegalStateException when it was already
+            // closed by another owner. Liveness, rather than that exception,
+            // determines whether the resource actually needs another retry.
+            if (!arena.scope().isAlive()) {
+                if (t instanceof VirtualMachineError) {
+                    failures.add(t);
+                }
+                return true;
+            }
+            failures.add(t);
+            if (log.isDebugEnabled()) {
+                log.debug(sm.getString("quicPollSet.closeArenaError",
+                        description), t);
+            }
+            return false;
+        }
+    }
+
+
+    /**
+     * Returns whether close() has prevented further native use.
+     *
+     * @return {@code true} after the first close attempt
+     */
+    public boolean isClosed() {
+        return closed;
+    }
+
+
+    /**
+     * Reports whether every native arena owned by this set has actually been
+     * closed. This is deliberately separate from {@link #isClosed()}: a failed
+     * close still marks the set closed to new users, but its owner must retain
+     * it and call {@link #close()} again.
+     *
+     * @return {@code true} when native cleanup is complete
+     */
+    public boolean isResourceCleanupComplete() {
+        synchronized (nativePollLock) {
+            if (!arrayArenaClosed && !arrayArena.scope().isAlive()) {
+                arrayArenaClosed = true;
+            } else if (arrayArenaClosed && arrayArena.scope().isAlive()) {
+                arrayArenaClosed = false;
+            }
+            if (!resultCountArenaClosed && !resultCountArena.scope().isAlive()) {
+                resultCountArenaClosed = true;
+            } else if (resultCountArenaClosed &&
+                    resultCountArena.scope().isAlive()) {
+                resultCountArenaClosed = false;
+            }
+            Iterator<Arena> iterator = retiredArenas.iterator();
+            while (iterator.hasNext()) {
+                if (!iterator.next().scope().isAlive()) {
+                    iterator.remove();
+                }
+            }
+            return closed && arrayArenaClosed && resultCountArenaClosed &&
+                    retiredArenas.isEmpty();
+        }
+    }
+
+
+    /**
+     * Drops high-water subset/native capacity once the current subset has been
+     * cleared. A resize during event dispatch must retain the old subset, but
+     * after beginPoll()/clear() there is no such reason to keep it.
+     */
+    private void trimHighWaterArrays() {
+        synchronized (nativePollLock) {
+            if (!closed && pollItems.length > capacity) {
+                resize(capacity);
             }
         }
     }
@@ -715,7 +991,13 @@ public class QuicPollSet {
      * Rejects access after {@link #close()}.
      */
     private void checkOpen() {
-        if (closed) {
+        if (closed || nativeArray == null ||
+                !nativeArray.scope().isAlive() ||
+                !resultCountSegment.scope().isAlive() ||
+                !nativeArray.isAccessibleBy(Thread.currentThread()) ||
+                !resultCountSegment.isAccessibleBy(Thread.currentThread())) {
+            closed = true;
+            nativeArray = null;
             throw new IllegalStateException(sm.getString("quicPollSet.closed"));
         }
     }
@@ -749,42 +1031,48 @@ public class QuicPollSet {
      * capacity. The new native array starts zeroed; writePollItems() writes
      * every selected item into it at the start of the next poll pass, so no
      * per-item re-copy marker is needed. The previous array's arena is closed
-     * once the new state is in place; a failed allocation leaves the old
-     * generation untouched.
+     * once the new state is in place, or retained for a later retry if closing
+     * it fails; a failed allocation leaves the old generation untouched.
      */
     private void resize(int newCapacity) {
-        Arena oldArena = arrayArena;
-        Arena newArena = Arena.ofShared();
-        MemorySegment newArray;
-        QuicPollItem[] newSlots;
-        QuicPollItem[] newPollItems;
-        int allocItems = Math.max(newCapacity, pollCount);
-        try {
-            newArray = newArena.allocate(STRIDE * allocItems);
-            newSlots = new QuicPollItem[newCapacity];
-            // A shrink during event handling can happen while the current
-            // poll subset still references more items than the new capacity.
-            newPollItems = new QuicPollItem[allocItems];
-        } catch (Throwable t) {
-            // Do not leave the new arena open or replace the current array
-            // when the allocation failed; keep the old generation intact.
-            closeQuietly(newArena);
-            throw t;
-        }
-        arrayArena = newArena;
-        nativeArray = newArray;
-        capacity = newCapacity;
-        System.arraycopy(slots, 0, newSlots, 0, count);
-        System.arraycopy(pollItems, 0, newPollItems, 0, pollCount);
-        slots = newSlots;
-        pollItems = newPollItems;
-        try {
-            oldArena.close();
-        } catch (Throwable t) {
-            ExceptionUtils.handleThrowable(t);
-            if (log.isDebugEnabled()) {
-                log.debug(sm.getString("quicPollSet.resizeArenaCloseError",
-                        "old native array"), t);
+        synchronized (nativePollLock) {
+            checkOpen();
+            Arena oldArena = arrayArena;
+            Arena newArena = Arena.ofShared();
+            MemorySegment newArray;
+            QuicPollItem[] newSlots;
+            QuicPollItem[] newPollItems;
+            int allocItems = Math.max(newCapacity, pollCount);
+            try {
+                newArray = newArena.allocate(STRIDE * allocItems);
+                newSlots = new QuicPollItem[newCapacity];
+                // A shrink during event handling can happen while the current
+                // poll subset still references more items than the new capacity.
+                newPollItems = new QuicPollItem[allocItems];
+            } catch (Throwable t) {
+                // Do not leave the new arena open or replace the current array
+                // when the allocation failed; keep the old generation intact.
+                closeQuietly(newArena);
+                throw t;
+            }
+            arrayArena = newArena;
+            arrayArenaClosed = false;
+            nativeArray = newArray;
+            capacity = newCapacity;
+            System.arraycopy(slots, 0, newSlots, 0, count);
+            System.arraycopy(pollItems, 0, newPollItems, 0, pollCount);
+            slots = newSlots;
+            pollItems = newPollItems;
+            pollItemsHighWater = pollCount;
+            List<Throwable> closeFailures = new ArrayList<>();
+            if (!closeArena(oldArena, "old native array", closeFailures)) {
+                // closeArena() also covers the unusual case where close()
+                // returns normally but the scope is still alive. Retain every
+                // genuinely live old generation for a later close() retry.
+                retiredArenas.add(oldArena);
+            }
+            for (Throwable t : closeFailures) {
+                ExceptionUtils.handleThrowable(t);
             }
         }
     }

@@ -159,11 +159,11 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
     private static final int STREAM_PRE_READ_BUFFER_SIZE = 1024;
     /**
      * Initial read buffer for client-initiated unidirectional streams while
-     * their stream type is still unknown. Unknown streams discard their
-     * payload, so allocating the full re-assembly window for every opened uni
-     * stream would let a peer amplify a small number of bytes into a large
-     * heap allocation. Identified control/QPACK streams grow to the effective
-     * read-buffer window only when the initial buffer fills.
+     * their stream type is still unknown. The full re-assembly window is grown
+     * only after protocol processing and only when the initial buffer was full
+     * before that processing. Growth is skipped for streams marked as
+     * discarded; an empty discarded buffer is shrunk back to this initial size,
+     * avoiding a full-window allocation for unknown streams.
      */
     private static final int UNI_INITIAL_READ_BUFFER_SIZE = 1024;
     /**
@@ -224,13 +224,13 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
 
 
     /**
-     * Receive-read budget per poll-loop iteration (fairness bound).
+     * Maximum number of datagrams delivered by one receive pass.
      * <p>
-     * The budget is checked before each {@code recvmsg}/{@code recvmmsg}
-     * call and the segments expanded from a GRO-coalesced read are charged
-     * after that read is delivered whole. One read's GRO expansion is capped
-     * at {@code RECV_BUDGET * 4} segments before delivery, and
-     * {@code exhaustedOut} still forces a timeout-0 retry if the budget is
+     * Both receive paths charge GRO-expanded segments against this budget.
+     * A coalesced read is truncated to the remaining budget before delivery;
+     * tail segments, and batch slots not processed after the budget is
+     * exhausted, are discarded and can be recovered by QUIC loss recovery.
+     * {@code exhaustedOut} forces a timeout-0 retry when the budget is
      * consumed.
      */
     private static final int RECV_BUDGET = 64;
@@ -240,9 +240,9 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
      * buffer (full size, because GRO coalescing happens inside the kernel
      * before the read lands in a slot), so the count trades syscalls
      * against buffer memory; eight covers the queue depth a busy poll
-     * iteration typically finds at half a megabyte per endpoint thread, or
-     * about 4 MiB when UDP GRO is enabled and every slot must hold a
-     * maximum-size coalesced read ({@link #MAX_GRO_RECV_SIZE}).
+     * iteration typically finds at half a megabyte per endpoint thread with
+     * 64 KiB slots, or about 4 MiB when UDP GRO is enabled and every slot must
+     * hold a maximum-size coalesced read ({@link #MAX_GRO_RECV_SIZE}).
      */
     private static final int RECV_BATCH = 8;
     /** Maximum sweep iterator steps per connection per iteration. */
@@ -559,9 +559,9 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
      * datagram delivered to the connection ({@link #sweepTouchedConns}), a
      * timer deadline expiring (the timer heap), a worker mailbox hop (named
      * via {@link #hopInterest}, or unattributed - which forces a full pass),
-     * a queued protocol-data flush (full pass), a pending handshake that was
-     * just fed ({@link #sweepPendingConns}) or a deferred dispatch replay
-     * ({@link #sweepRetryConns}). Iterations with none of these skip the
+     * a queued protocol-data flush (a named connection mark), a pending
+     * handshake that was just fed ({@link #sweepPendingConns}) or a deferred
+     * dispatch replay ({@link #sweepRetryConns}). Iterations with none of these skip the
      * connection sweep entirely, so the poll loop's per-iteration work is
      * O(work), not O(live connections).
      */
@@ -1559,10 +1559,9 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
         if (hasActiveRequestHandlers()) {
             // Previous-generation handlers still own connections whose
             // native state cannot be replaced or serviced by a new poll loop
-            // safely. Wait until they finish (the next bind/start recreates a
-            // consistent generation) instead of starting over live handlers.
-            // Close the mailbox again so a worker cannot submit work for a
-            // generation with no poll thread.
+            // safely. Refuse the start until they finish; the next bind/start
+            // recreates a consistent generation. Close the mailbox again so a
+            // worker cannot submit work for a generation with no poll thread.
             mailbox.close();
             throw new IllegalStateException(sm.getString(
                     "ngtcp2Endpoint.retainedHandlersRunning", getName()));
@@ -1590,16 +1589,17 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 // a retained handler that later writes cannot pass dangling
                 // pointers to ngtcp2.
                 if (!conn.isFreed()) {
-                    Ngtcp2Bindings.ngtcp2_conn_reset_path(conn.getConn());
+                    conn.resetPath();
                 }
                 if (conn.hasActiveHandlers()) {
                     continue;
                 }
-                // Balance the endpoint-wide protocol-data tally for this
-                // retained connection: a handler that outlived the stop's
-                // handler wait could still have marked it pending after the
-                // stop loop cleared it, and its queued data can never be
-                // flushed (stop already dropped the manager state).
+                // Clear this retained connection's protocol-data mark: a
+                // handler that outlived the stop's handler wait could still
+                // have marked it pending after the stop loop cleared it, and
+                // its queued data can never be flushed (stop already dropped
+                // the manager state). The mark is only a named sweep hint;
+                // there is no endpoint-wide pending-data tally.
                 setConnectionProtocolDataPending(conn, false);
                 conn.closeAllStreams();
                 conn.setClosed();
@@ -1790,9 +1790,13 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             // wrapper buffers. Push them into ngtcp2 before queueing the close,
             // otherwise the close discards them. This runs on the stop thread
             // after the handler waits, so wrapper operations execute their native
-            // calls directly (see isNativeCaller()).
-            flushStagedStreamWritesForShutdown();
-            queueConnectionClosesForShutdown();
+            // calls directly (see isNativeCaller()). Use one deadline for both
+            // passes so a congested connection cannot multiply the shutdown
+            // delay by the fleet size.
+            long shutdownDrainDeadline = saturatedAdd(System.nanoTime(),
+                    TimeUnit.MILLISECONDS.toNanos(GRACEFUL_SHUTDOWN_DRAIN_MS));
+            flushStagedStreamWritesForShutdown(shutdownDrainDeadline);
+            queueConnectionClosesForShutdown(shutdownDrainDeadline);
 
             // shutdownExecutor() uses shutdownNow() for the internal executor:
             // queued dispatch tasks are discarded without running their finally
@@ -1840,13 +1844,10 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             for (Ngtcp2ConnectionWrapper conn : connections.values()) {
                 // Protocol data still queued for this connection can never be
                 // flushed now (the manager state was dropped by the
-                // connectionClose() sweep above, so the flush finds no state),
-                // so clear the pending mark to keep the endpoint-wide tally
-                // balanced - the same balance teardownConnection() maintains.
-                // Without it, a connection stopped while its flush had not yet
-                // drained leaves the tally positive for the endpoint's (and any
-                // restart's) lifetime, holding every loop iteration in the
-                // protocol-data branch.
+                // connectionClose() sweep above, so the flush finds no state).
+                // Clear this connection's pending mark, as teardownConnection()
+                // does. The mark only targets sweep/flush work; there is no
+                // endpoint-wide pending-data tally to balance.
                 setConnectionProtocolDataPending(conn, false);
                 if (conn.hasActiveHandlers()) {
                     // Claim the free and retain the wrapper on
@@ -2175,14 +2176,14 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 break;
             }
         }
-        // The 500 ms flush-retry budget is shared by all connections in this
-        // shutdown pass: a congested connection can consume it before later
-        // connections get a retry, so a later CONNECTION_CLOSE may be dropped
-        // and the peer learns of the shutdown only via idle timeout. This is
-        // best effort: notifyConnectionsGoingAway() called flushSend() once per
-        // connection and ignored its retry result, so if that send hit the
-        // packet budget or EAGAIN the GOAWAY (and other queued output) may
-        // still be pending here.
+        // The final 500 ms budget is for mailbox work only. The connection
+        // flush passes below use a separate shared deadline; a congested
+        // connection can consume that deadline before later connections get a
+        // retry, so a later CONNECTION_CLOSE may be dropped and the peer learns
+        // of the shutdown only via idle timeout. This is best effort:
+        // notifyConnectionsGoingAway() called flushSend() once per connection
+        // and ignored its retry result, so if that send hit the packet budget
+        // or EAGAIN the GOAWAY (and other queued output) may still be pending.
         drainWhile(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500L), mailbox::hasPollTasks);
     }
 
@@ -2190,8 +2191,10 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
     /**
      * Queues a CONNECTION_CLOSE (application protocol graceful-shutdown code)
      * on every live connection and transmits it.
+     *
+     * @param deadlineNanos Shared deadline for all connection drain attempts
      */
-    private void queueConnectionClosesForShutdown() {
+    private void queueConnectionClosesForShutdown(long deadlineNanos) {
         long code = getGracefulShutdownErrorCode();
         for (Ngtcp2ConnectionWrapper conn : connections.values()) {
             try {
@@ -2203,10 +2206,10 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 // the stop path frees the connection. Keep flushing (each
                 // pass drains the parked queue first and then continues after
                 // the per-call packet budget) until the socket accepts it or
-                // this connection's drain budget is used up.
+                // the shared drain deadline is used up. flushSendDrain still
+                // makes one attempt per connection after that deadline.
                 if (!conn.isFreed()) {
-                    flushSendDrain(conn, System.nanoTime() +
-                            TimeUnit.MILLISECONDS.toNanos(GRACEFUL_SHUTDOWN_DRAIN_MS));
+                    flushSendDrain(conn, deadlineNanos);
                 }
             } catch (Throwable t) {
                 ExceptionUtils.handleThrowable(t);
@@ -2227,8 +2230,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                             "endpoint shutdown (pending handshake)");
                 }
                 if (!conn.isFreed()) {
-                    flushSendDrain(conn, System.nanoTime() +
-                            TimeUnit.MILLISECONDS.toNanos(GRACEFUL_SHUTDOWN_DRAIN_MS));
+                    flushSendDrain(conn, deadlineNanos);
                 }
             } catch (Throwable t) {
                 ExceptionUtils.handleThrowable(t);
@@ -2247,8 +2249,10 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
      * executor shutdown, while the stop thread is the only native caller.
      * Failures are logged at debug level: the connection is about to be
      * closed anyway.
+     *
+     * @param deadlineNanos Shared deadline for all connection drain attempts
      */
-    private void flushStagedStreamWritesForShutdown() {
+    private void flushStagedStreamWritesForShutdown(long deadlineNanos) {
         for (Ngtcp2ConnectionWrapper conn : connections.values()) {
             if (conn.isClosed() || conn.isFreed()) {
                 continue;
@@ -2266,14 +2270,12 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                         wrapper.flushForShutdown();
                     }
                 }
-                // Per-connection bounded window: a single EAGAIN-stalled peer
-                // must not consume a shared deadline and starve the remaining
-                // connections' staged-write flush. flushSendDrain keeps
-                // calling flushSend until no output remains or the deadline
-                // passes, so queued stream frames are transmitted before the
-                // CONNECTION_CLOSE is queued.
-                flushSendDrain(conn, System.nanoTime() +
-                        TimeUnit.MILLISECONDS.toNanos(GRACEFUL_SHUTDOWN_DRAIN_MS));
+                // Use the shared shutdown deadline rather than a fresh 500 ms
+                // window per connection. flushSendDrain keeps calling flushSend
+                // until no output remains or the deadline passes, and still
+                // makes one best-effort attempt per connection after it passes,
+                // so queued stream frames are transmitted before the close.
+                flushSendDrain(conn, deadlineNanos);
             } catch (Throwable t) {
                 ExceptionUtils.handleThrowable(t);
                 if (recordFatalBindingFailure("shutdown staged write flush", t) == null
@@ -2530,9 +2532,9 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 }
             }
             configured.removeAll(excluded);
-            if (!configured.isEmpty()) {
-                ciphers = configured.toArray(new String[0]);
-            }
+            // Preserve an explicitly filtered empty set. Falling back to the
+            // defaults here would publish suites the operator excluded.
+            ciphers = configured.toArray(new String[0]);
         }
         sslHostConfig.setEnabledCiphers(ciphers);
         for (SSLHostConfigCertificate certificate : sslHostConfig.getCertificates()) {
@@ -3239,9 +3241,10 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
     /**
      * Frees retained connections whose handler has completed. Entries whose
      * handler is still running stay retained (a native free under a live
-     * handler would be a use-after-free). Called by the stop/unbind path after
-     * the poll loop has stopped, and by the last handler worker if the mailbox
-     * has already been closed.
+     * handler would be a use-after-free). This method is called from
+     * {@link #releaseBindResources()} during bind/unbind cleanup. The last
+     * handler worker uses {@link #freeRetainedConnection(Ngtcp2ConnectionWrapper)}
+     * directly when it finishes, rather than calling this method.
      */
     private void reclaimRetainedConnections() {
         for (Ngtcp2ConnectionWrapper conn : stoppedBusyConnections) {
@@ -3269,10 +3272,11 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
      * The sweep is work-gated, not fleet-gated: a datagram delivered to a
      * connection marks it touched, timer expiries are collected from the
      * deadline heap ({@link #timerHeap}), worker hops name the connection
-     * they touch ({@link #hopInterest}), and deferred replays keep their own
-     * retry set; only unattributed hops, queued protocol data and wait
-     * failures sweep every connection. An iteration whose wait timed out
-     * with none of these pending skips the sweep entirely, so an idle fleet
+     * they touch ({@link #hopInterest}), queued protocol data names its
+     * connection, and deferred replays keep their own retry set; only
+     * unattributed hops and wait failures sweep every connection. An iteration
+     * whose wait timed out with none of these pending skips the sweep entirely,
+     * so an idle fleet
      * costs the poll thread O(events) per wake, not O(live connections) -
      * the property the kernel selector gives the NIO endpoint for TCP.
      */
@@ -3352,11 +3356,10 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
 
                 long nowMs = monotonicMillis();
                 collectDueTimers(monotonicMillis());
-                // Unattributed hops, queued protocol data (any connection
-                // may hold the flush) and wait failures can touch any
-                // connection: full pass. A mailbox drain that ran work not
-                // naming any connection also falls back to the full pass.
-                // Named hops and work sets sweep only what they name.
+                // Unattributed hops and wait failures can touch any connection:
+                // full pass. A mailbox drain that ran work not naming any
+                // connection also falls back to the full pass. Protocol-data
+                // marks name their connection, as do the other work sets.
                 boolean hopPass = unknownHops || events < 0;
                 boolean closedScanDue = nowMs - lastClosedScanMs >=
                         CLOSED_SCAN_INTERVAL_MS;
@@ -3908,11 +3911,11 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             // one read into hundreds of thousands of header parses.
             int segments = (seg > 0 && n > seg) ?
                     (int) ((n + seg - 1) / seg) : 1;
-            // Hard cap on one read's GRO expansion (same as the quiche
-            // transport). The whole coalesced batch was already copied out of
-            // the kernel, so the tail segments are dropped and recovered by
-            // QUIC loss recovery.
-            int maxSegments = RECV_BUDGET * 4;
+            // Cap one read's GRO expansion to both the per-read ceiling and
+            // the budget remaining in this pass. The whole coalesced batch was
+            // already copied out of the kernel, so the tail segments are
+            // dropped and recovered by QUIC loss recovery.
+            int maxSegments = Math.min(RECV_BUDGET * 4, RECV_BUDGET - delivered);
             if (segments > maxSegments) {
                 if (log.isDebugEnabled()) {
                     log.debug("GRO expansion capped: dropping " +
@@ -3964,13 +3967,15 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
 
 
     /**
-     * Reads datagrams with recvmmsg until EAGAIN or the per-iteration
-     * budget is used: the receive-side counterpart of the sendmmsg send
-     * path. One call takes up to RECV_BATCH messages; a message the kernel
-     * GRO-merged is split and delivered segment by segment exactly as the
-     * single-read path does. The per-datagram delivery code reads the
-     * "last received" state (saFrom/saTo/toLenOut/curPkt), so those point
-     * at the slot being delivered for the duration of the batch.
+     * Reads datagrams with recvmmsg until EAGAIN or the receive budget is used:
+     * the receive-side counterpart of the sendmmsg send path. One call takes up
+     * to RECV_BATCH messages; a message the kernel GRO-merged is split and
+     * delivered segment by segment exactly as the single-read path does. Each
+     * slot is capped to the budget remaining in this pass. Once the budget is
+     * exhausted, unprocessed slots are discarded and can be recovered by QUIC
+     * loss recovery. The per-datagram delivery code reads the "last received"
+     * state (saFrom/saTo/toLenOut/curPkt), so those point at the slot being
+     * delivered for the duration of the batch.
      */
     private boolean recvPassBatched(boolean[] exhaustedOut) {
         boolean any = false;
@@ -4016,7 +4021,10 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             MemorySegment savedTo = saTo;
             MemorySegment savedToLen = toLenOut;
             try {
-                for (int i = 0; i < got; i++) {
+                // recvmmsg has already copied the whole batch. Once the
+                // budget is exhausted, the remaining slots are discarded;
+                // QUIC loss recovery can recover those datagrams.
+                for (int i = 0; i < got && delivered < RECV_BUDGET; i++) {
                     MemorySegment hdr = recvBatchVec.asSlice(
                             (long) i * Ngtcp2Bindings.MMSGHDR_SIZE,
                             Ngtcp2Bindings.MMSGHDR_SIZE);
@@ -4047,8 +4055,10 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                     int seg = groReceive ? groSeg[0] : 0;
                     int segments = (seg > 0 && n > seg) ?
                             (int) ((n + seg - 1) / seg) : 1;
-                    // Hard cap on one read's GRO expansion (see recvPass).
-                    int maxSegments = RECV_BUDGET * 4;
+                    // Cap one read's GRO expansion to the per-read ceiling and
+                    // the budget remaining in this pass (see recvPass).
+                    int maxSegments = Math.min(RECV_BUDGET * 4,
+                            RECV_BUDGET - delivered);
                     if (segments > maxSegments) {
                         if (log.isDebugEnabled()) {
                             log.debug("GRO expansion capped: dropping " +
@@ -4146,6 +4156,18 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             negotiateVersionIfNeeded(len);
             return;
         }
+        if (typeByte != Ngtcp2Bindings.FACADE_PKT_SHORT) {
+            // Apply the endpoint's v1-only policy to every long-header
+            // packet, including packets whose DCID names an existing
+            // connection. Short headers have no version field and must not
+            // be rejected by this check. Version 0 is a Version Negotiation
+            // packet and is always discarded rather than fed to ngtcp2.
+            int version = hdrVersion.get(ValueLayout.JAVA_INT, 0);
+            if (version == 0 || !Ngtcp2Bindings.ngtcp2_version_is_supported(version)) {
+                negotiateVersionIfNeeded(len);
+                return;
+            }
+        }
         if (typeByte == Ngtcp2Bindings.FACADE_PKT_INITIAL &&
                 len < MIN_CLIENT_DATAGRAM_SIZE) {
             // RFC 9000 Section 14.1: a server MUST discard an Initial packet
@@ -4184,11 +4206,6 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 // Short-header packet with an unknown DCID: stale or
                 // spoofed. Drop. (Emitting a stateless reset for these is
                 // not implemented.)
-                return;
-            }
-            int version = hdrVersion.get(ValueLayout.JAVA_INT, 0);
-            if (!Ngtcp2Bindings.ngtcp2_version_is_supported(version)) {
-                negotiateVersionIfNeeded(len);
                 return;
             }
             boolean initial = typeByte == Ngtcp2Bindings.FACADE_PKT_INITIAL;
@@ -5656,16 +5673,11 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
             drainIntoStreamBuffer(conn, stream);
 
             ByteBuffer buffer = stream.getReadBuffer();
-            // Identified control/QPACK streams need the full configured
-            // re-assembly window before the protocol inspects a full buffer.
-            // Grow only when the current buffer is full; discarded unknown
-            // streams stay on the small initial buffer.
-            if (!connManager.isClientUniStreamDiscarded(conn, streamId) &&
-                    buffer.capacity() < effectiveReadBufferSize &&
-                    buffer.position() == buffer.capacity()) {
-                stream.growReadBuffer(effectiveReadBufferSize);
-                buffer = stream.getReadBuffer();
-            }
+            // Remember whether the drain filled the buffer before the
+            // protocol callback identifies the stream type. Growing before
+            // the callback would let an unknown stream force a full-window
+            // allocation before it is discarded.
+            boolean fullBeforeProcess = buffer.position() == buffer.capacity();
             int avail = buffer.position();
             if (avail > 0) {
                 buffer.flip();
@@ -5697,6 +5709,17 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                         buffer.position() == 0 &&
                         buffer.capacity() > UNI_INITIAL_READ_BUFFER_SIZE) {
                     stream.shrinkReadBuffer(UNI_INITIAL_READ_BUFFER_SIZE);
+                    buffer = stream.getReadBuffer();
+                }
+                // Identified control/QPACK streams need the full configured
+                // re-assembly window before the protocol inspects a full
+                // buffer. Grow only after identification and only when this
+                // round filled the buffer; discarded unknown streams stay on
+                // the small initial buffer.
+                if (!connManager.isClientUniStreamDiscarded(conn, streamId) &&
+                        fullBeforeProcess &&
+                        buffer.capacity() < effectiveReadBufferSize) {
+                    stream.growReadBuffer(effectiveReadBufferSize);
                     buffer = stream.getReadBuffer();
                 }
                 retainedPartial = buffer.position() > 0;
@@ -6543,8 +6566,10 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
      * the deadline passes. A single {@link #flushSend(Ngtcp2ConnectionWrapper)}
      * call stops after its per-connection packet budget even when the pending
      * queue is empty, so shutdown paths must keep calling it until sendLoop
-     * reports no pending output (or the deadline passes). Runs on the stop
-     * thread after the poll loop has stopped.
+     * reports no pending output (or the deadline passes). The first flush is
+     * always attempted, even when the deadline has already passed, allowing
+     * callers to share a deadline without starving later connections. Runs on
+     * the stop thread after the poll loop has stopped.
      *
      * @param conn         The connection to flush
      * @param deadlineNanos Absolute deadline from {@link System#nanoTime()}
@@ -7330,10 +7355,9 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
         }
         conn.getCids().clear();
         // Protocol data queued when the connection dies can never be
-        // flushed (the flush runs only for registered connections), so
-        // clear the mark here to keep the endpoint-wide pending tally
-        // balanced; otherwise the poll loop takes the protocol-data
-        // branch at the idle cadence for the endpoint's lifetime.
+        // flushed (the flush runs only for registered connections), so clear
+        // this connection's named mark. There is no endpoint-wide tally or
+        // untargeted protocol-data sweep to keep balanced.
         setConnectionProtocolDataPending(conn, false);
 
         QuicConnectionManager connManager = null;
@@ -7608,7 +7632,8 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
      */
     boolean resetStream(Ngtcp2StreamWrapper stream, long errorCode) {
         Ngtcp2ConnectionWrapper conn = stream.getConnection();
-        if (conn == null || conn.isClosed() || conn.isFreed()) {
+        if (stream.isFreed() || stream.isDeregistered() ||
+                conn == null || conn.isClosed() || conn.isFreed()) {
             return false;
         }
         int rc = Ngtcp2Bindings.ngtcp2_conn_stream_shutdown(conn.getConn(),
@@ -7641,7 +7666,8 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
      */
     boolean shutdownRead(Ngtcp2StreamWrapper stream, long errorCode) {
         Ngtcp2ConnectionWrapper conn = stream.getConnection();
-        if (conn == null || conn.isClosed() || conn.isFreed()) {
+        if (stream.isFreed() || stream.isDeregistered() ||
+                conn == null || conn.isClosed() || conn.isFreed()) {
             return false;
         }
         int rc = Ngtcp2Bindings.ngtcp2_conn_stream_shutdown(conn.getConn(),
@@ -7948,6 +7974,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                 }
             };
             if (!submitConnPollTask(conn, freeTask) &&
+                    mailbox.isStopped() &&
                     (pollThread == null || !pollThread.isAlive()) &&
                     !conn.hasActiveHandlers()) {
                 freeRetainedConnection(conn);
@@ -8241,7 +8268,7 @@ public class Ngtcp2Endpoint extends QuicEndpoint<Long> {
                         // not level-triggered, so re-queue it rather than
                         // dropping it.
                         scheduleStreamDispatch(
-                                (Ngtcp2SocketWrapper) socketWrapper, stream, event);
+                                (Ngtcp2SocketWrapper) socketWrapper, stream, event, true);
                         return;
                     }
                     if (stream.isFreed() || stream.isDeregistered()) {

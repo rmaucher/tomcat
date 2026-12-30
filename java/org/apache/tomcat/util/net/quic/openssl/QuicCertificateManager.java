@@ -34,6 +34,8 @@ import java.util.function.Function;
 import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 
+import javax.net.ssl.X509TrustManager;
+
 import org.apache.juli.logging.Log;
 import org.apache.juli.logging.LogFactory;
 import org.apache.tomcat.util.ExceptionUtils;
@@ -121,9 +123,33 @@ public class QuicCertificateManager {
      * callbacks must use the policy that was actually applied to the
      * connection instead of re-reading the current snapshot. Entries are
      * removed when the connection SSL is freed.
+     * <p>
+     * Only the small policy view needed by the callbacks is retained. Keeping
+     * a complete {@link QuicClientAuthConfig} here would retain the old
+     * snapshot's locator strings and native segment objects after a reload,
+     * even though its native store and CA-name stack have already been
+     * released or duplicated for the connection.
      */
-    private final Map<Long, QuicClientAuthConfig> connectionClientAuth =
+    private final Map<Long, ConnectionClientAuth> connectionClientAuth =
             new ConcurrentHashMap<>();
+
+
+    /**
+     * The callback-visible portion of a client-auth snapshot. In particular,
+     * this deliberately does not retain the snapshot itself: a trust manager
+     * may need to remain reachable for an in-flight Java verification, but the
+     * diagnostic locators and native ownership handles do not.
+     */
+    private static final class ConnectionClientAuth {
+
+        private final boolean optionalNoCa;
+        private final X509TrustManager trustManager;
+
+        private ConnectionClientAuth(QuicClientAuthConfig auth) {
+            this.optionalNoCa = auth.optionalNoCa;
+            this.trustManager = auth.trustManager;
+        }
+    }
 
     /**
      * Serving host key selected at the first SNI callback for each in-flight
@@ -231,9 +257,9 @@ public class QuicCertificateManager {
 
     /**
      * Set when the native context's {@code SSL_OP_ALLOW_NO_DHE_KEX} option
-     * could not be aligned with the current snapshot. In that state the
-     * endpoint must not offer pre-shared keys, because it cannot tell whether
-     * a PSK handshake would use the non-forward-secret no-DHE mode.
+     * could not be aligned with the current snapshot. This is context-level
+     * diagnostic state; the PSK callback checks the actual connection SSL
+     * option before deciding whether it is safe to offer a PSK identity.
      */
     private volatile boolean pskOptionMisaligned;
 
@@ -374,7 +400,7 @@ public class QuicCertificateManager {
                 try {
                     log.warn(sm.getString(
                             "quicEndpoint.fatalFailureHandlerError"),
-                            handlerFailure);
+                            QuicCertConfig.redactThrowable(handlerFailure));
                 } catch (Throwable ignored) {
                     // Best effort only.
                 }
@@ -476,10 +502,10 @@ public class QuicCertificateManager {
      * Reports whether the given snapshot is the manager's current (live)
      * certificate configuration. Used by reload callers to distinguish "the
      * manager took ownership and installed the snapshot" from "the caller
-     * still owns it" when an asynchronous VM error races the ownership-flag
-     * publication in {@link #swapConfig(QuicCertConfig, String, AtomicBoolean)}:
-     * a caller that sees the snapshot installed must not free it even when the
-     * ownership flag reads {@code false}.
+     * still owns it" when handling an asynchronous VM error during
+     * {@link #swapConfig(QuicCertConfig, String, AtomicBoolean)}: a caller that
+     * sees the snapshot installed must not free it even if the ownership flag
+     * could not be updated.
      *
      * @param config the snapshot to test (may be {@code null})
      * @return {@code true} if {@code config} is the installed configuration
@@ -649,11 +675,12 @@ public class QuicCertificateManager {
      * {@code psk_dhe_ke}.
      * <p>
      * On the regular TLS stack the option is applied to the context, so it
-     * governs connections created from now on; already handshaken connections
-     * keep the options they inherited at creation. Must be re-applied whenever
-     * the snapshot is swapped, not only at context creation, or a reload that
-     * turns the endpoint pre-shared-key-only (or restores certificates) is
-     * served inconsistently until restart.
+     * governs SSL objects created from now on. {@link #beginConnection(long)}
+     * also aligns each new SSL object before its ClientHello is processed.
+     * Existing SSL objects retain their inherited options; the read-only check
+     * in {@link #isPskOptionAligned(MemorySegment, QuicCertConfig)} rejects a
+     * PSK if an old object's option does not match the current snapshot.
+     * Already handshaken connections are unchanged.
      */
     private void applyPskOnlyOptions() {
         if (sslCtx == null || sslCtx.equals(MemorySegment.NULL)) {
@@ -691,10 +718,9 @@ public class QuicCertificateManager {
         pskOptionMisaligned = optionSet != wantOption;
         if (pskOptionMisaligned) {
             // Handled non-fatal native failure: drain the error queue entry so
-            // it cannot be mistaken for a later accept failure. PSK selection
-            // is disabled while the option state is unknown (see
-            // resolvePskSelector) so a certificate endpoint can never fall
-            // back to a non-forward-secret PSK handshake.
+            // it cannot be mistaken for a later accept failure. The PSK
+            // callback independently checks the connection SSL option and
+            // rejects the identity if that option cannot be shown to be safe.
             QuicDiagnostics.clearErrorQueue();
             if (!pskOptionWarned) {
                 pskOptionWarned = true;
@@ -706,10 +732,110 @@ public class QuicCertificateManager {
 
 
     /**
-     * Applies the TLS 1.3 cipher suites of the snapshot to the native
-     * SSL_CTX. The QUIC endpoint uses a single shared context; per-host
-     * cipher configurations that differ from the default host cannot be
-     * represented and are reported when the snapshot is built.
+     * Aligns {@code SSL_OP_ALLOW_NO_DHE_KEX} on a newly allocated connection
+     * SSL object before its ClientHello is processed. Existing SSL objects that
+     * predate a reload are checked again by {@link #isPskOptionAligned} and are
+     * rejected for PSK if their inherited option cannot be aligned safely.
+     * <p>
+     * On the QUIC method the option is masked and no-DHE is unsupported, so
+     * these methods leave the connection unchanged and rely on that mask;
+     * PSK-DHE remains the only supported exchange.
+     *
+     * @param ssl    The connection SSL object
+     * @param config The snapshot whose PSK-only state should be applied
+     *
+     * @return {@code true} when the connection's actual option state is safe
+     *         and aligned with {@code config}
+     */
+    private boolean alignPskOption(MemorySegment ssl, QuicCertConfig config) {
+        if (quicTlsMethod) {
+            // OpenSSL masks this option out of every QUIC connection TLS object.
+            return true;
+        }
+        boolean wantOption = config != null && config.pskOnly;
+        if (wantOption) {
+            openssl_h_Compatibility.SSL_set_options(ssl,
+                    QuicBindings.SSL_OP_ALLOW_NO_DHE_KEX);
+        } else {
+            clearSslOptions(ssl, QuicBindings.SSL_OP_ALLOW_NO_DHE_KEX);
+        }
+        return isPskOptionAligned(ssl, config);
+    }
+
+
+    /**
+     * Reads the option on the connection without changing it. This check is
+     * deliberately read-only: changing key-exchange options from the SNI or
+     * PSK callback would be too late for OpenSSL's already parsed
+     * {@code psk_kex_modes} processing.
+     *
+     * @param ssl    The connection SSL object
+     * @param config The snapshot whose PSK-only state should be applied
+     *
+     * @return {@code true} when the inherited option is safe and aligned
+     */
+    private boolean isPskOptionAligned(MemorySegment ssl, QuicCertConfig config) {
+        if (quicTlsMethod) {
+            return true;
+        }
+        boolean wantOption = config != null && config.pskOnly;
+        boolean optionSet = (openssl_h_Compatibility.SSL_get_options(ssl) &
+                QuicBindings.SSL_OP_ALLOW_NO_DHE_KEX) != 0;
+        if (optionSet == wantOption) {
+            return true;
+        }
+        QuicDiagnostics.clearErrorQueue();
+        if (!pskOptionWarned) {
+            pskOptionWarned = true;
+            log.warn(sm.getString("quicEndpoint.pskOnlyOptionRejected",
+                    Boolean.valueOf(wantOption)));
+        }
+        return false;
+    }
+
+
+    private static long clearSslOptions(MemorySegment ssl, long option) {
+        if (openssl_h_Compatibility.LIBRESSL) {
+            // LibreSSL exposes the operation through SSL_ctrl rather than the
+            // generated SSL_clear_options binding.
+            return openssl_h_Compatibility.SSL_ctrl(ssl,
+                    openssl_h_Compatibility.SSL_CTRL_CLEAR_OPTIONS, option,
+                    MemorySegment.NULL);
+        }
+        return SslClearOptionsHolder.clear(ssl, option);
+    }
+
+
+    /** Lazily binds {@code SSL_clear_options()} with its uint64_t ABI. */
+    private static final class SslClearOptionsHolder {
+
+        private static final MethodHandle HANDLE = createHandle();
+
+        private static MethodHandle createHandle() {
+            MemorySegment address = openssl_h.SYMBOL_LOOKUP.find(
+                    "SSL_clear_options").orElseThrow(
+                            () -> new UnsatisfiedLinkError("SSL_clear_options"));
+            return Linker.nativeLinker().downcallHandle(address,
+                    FunctionDescriptor.of(ValueLayout.JAVA_LONG,
+                            openssl_h.C_POINTER, ValueLayout.JAVA_LONG));
+        }
+
+        private static long clear(MemorySegment ssl, long option) {
+            try {
+                return (long) HANDLE.invokeExact(ssl, option);
+            } catch (RuntimeException | Error e) {
+                throw e;
+            } catch (Throwable t) {
+                throw new AssertionError(t);
+            }
+        }
+    }
+
+
+    /**
+     * Applies the default host's TLS 1.3 cipher suites to the native SSL_CTX.
+     * Different per-host cipher policies and explicit named-group restrictions
+     * are rejected by {@link QuicCertConfig} before a snapshot is published.
      *
      * @param config The certificate snapshot whose suite list to apply
      */
@@ -764,16 +890,17 @@ public class QuicCertificateManager {
     /**
      * Swaps in the new certificate configuration and frees the native objects
      * of the previous one, recording whether ownership of {@code newConfig}
-     * was transferred to the manager. The ownership flag is set immediately
-     * after the {@code certConfig} assignment and before any cleanup that can
-     * throw, so a failing caller can distinguish "still owns the snapshot and
-     * must discard it" from "the snapshot is installed and must not be
-     * double-freed". The two statements are not atomic against asynchronous VM
-     * errors: an {@code OutOfMemoryError}/{@code StackOverflowError} landing
-     * between them leaves the flag {@code false} while the snapshot is already
-     * live. Callers must therefore treat a {@code false} flag conservatively
-     * and check {@link #isInstalledConfig(QuicCertConfig)} (or leak, never
-     * double-free) before releasing a failed snapshot.
+     * was transferred to the manager. The ownership flag is reconciled in a
+     * {@code finally} block immediately after the {@code certConfig} write and
+     * before any cleanup that can throw. If an asynchronous VM error lands
+     * between the two writes, the finally block still marks an installed
+     * snapshot as owned by the manager; if the write did not happen, the flag
+     * remains false and the caller retains ownership. Callers should still
+     * check {@link #isInstalledConfig(QuicCertConfig)} when handling an
+     * asynchronous failure, but the flag no longer has the unguarded
+     * assignment/flag window. This does not make the native SSL_CTX and the
+     * Java snapshot one atomic generation; callers must retain the existing
+     * poll-thread/lifecycle serialization.
      *
      * @param newConfig           The configuration to install
      * @param reason              A short description of what triggered the
@@ -809,13 +936,19 @@ public class QuicCertificateManager {
         }
         // Validate and apply the new cipher policy before taking ownership of
         // the snapshot. On failure the caller still owns newConfig and the
-        // previous snapshot stays active; applyCipherSuites() does not change
-        // the context's cipher list when parsing fails.
+        // previous snapshot stays active.
         applyCipherSuites(newConfig);
         QuicCertConfig oldConfig = certConfig;
-        certConfig = newConfig;
-        if (ownershipTransferred != null) {
-            ownershipTransferred.set(true);
+        try {
+            certConfig = newConfig;
+        } finally {
+            // Reconcile the ownership flag even when an asynchronous VM error
+            // lands between the volatile write and the flag write. If the
+            // write did not happen, certConfig still names the old snapshot
+            // and the flag remains false (the caller retains ownership).
+            if (certConfig == newConfig && ownershipTransferred != null) {
+                ownershipTransferred.set(true);
+            }
         }
         if (oldConfig != null && oldConfig != newConfig) {
             // Installing the same snapshot again must not free the live
@@ -827,8 +960,7 @@ public class QuicCertificateManager {
             }
         }
         // The snapshot swap can change the endpoint's pre-shared-key-only
-        // state; the context option must follow it for the connections
-        // handshaked from now on.
+        // state; the context option must follow it for new connections.
         applyPskOnlyOptions();
         if (log.isInfoEnabled()) {
             log.info(sm.getString("quicEndpoint.certificateReloaded",
@@ -840,7 +972,8 @@ public class QuicCertificateManager {
     /**
      * Releases the native resources owned by this manager: the SSL_CTX, the
      * current certificate snapshot and the callback arenas. Idempotent
-     * and safe to call before {@link #initialize} has run. Called from the
+     * and safe to call before {@link #initialize} has run. Every cleanup phase
+     * is attempted before the first failure is rethrown. Called from the
      * endpoint's bind-resource cleanup after the poll thread has stopped, so
      * no handshake can be applying certificates concurrently.
      */
@@ -848,15 +981,32 @@ public class QuicCertificateManager {
         connectionClientAuth.clear();
         connectionHostKey.clear();
         javaTrustVerdicts.clear();
-        releaseNativeContext();
+        Throwable failure = null;
+        try {
+            releaseNativeContext();
+        } catch (Throwable t) {
+            failure = t;
+        }
         QuicCertConfig configToFree = certConfig;
         certConfig = null;
         if (configToFree != null) {
             try {
                 configToFree.free();
+            } catch (Throwable t) {
+                failure = mergeCleanupFailure(failure, t);
             } finally {
                 CertificateLoader.closeQuietly(configToFree.arena);
             }
+        }
+        if (failure != null) {
+            ExceptionUtils.handleThrowable(failure);
+            if (failure instanceof Error e) {
+                throw e;
+            }
+            if (failure instanceof RuntimeException e) {
+                throw e;
+            }
+            throw new IllegalStateException(failure);
         }
     }
 
@@ -864,73 +1014,120 @@ public class QuicCertificateManager {
     /*
      * Releases the native SSL_CTX and callback arenas (but not certConfig, so
      * a failed initialize() can clean its partial context while keeping the
-     * documented ownership of initialConfig). Idempotent.
+     * documented ownership of initialConfig). Handles are cleared before each
+     * native call: if a free or close throws after completing the native
+     * operation, a later lifecycle retry cannot free the same object twice.
+     * Every cleanup phase is attempted, and a fatal Error (with VM errors
+     * preferred) is propagated after the remaining phases have run.
      */
     private void releaseNativeContext() {
-        if (sslCtx != null && !sslCtx.equals(MemorySegment.NULL)) {
+        Throwable fatal = null;
+        MemorySegment context = sslCtx;
+        sslCtx = MemorySegment.NULL;
+        if (context != null && !context.equals(MemorySegment.NULL)) {
             try {
-                openssl_h.SSL_CTX_free(sslCtx);
+                openssl_h.SSL_CTX_free(context);
             } catch (Throwable t) {
-                // Bind-resource cleanup must still continue, but a generated
-                // binding failure has to mark the generation failed instead of
-                // being debug-logged and forgotten.
-                reportFatalFailure(t);
-                ExceptionUtils.handleThrowable(t);
-                if (log.isDebugEnabled()) {
-                    log.debug("Error freeing QUIC SSL_CTX during bind cleanup",
-                            t);
-                }
+                fatal = noteCleanupFailure(fatal, t,
+                        "Error freeing QUIC SSL_CTX during bind cleanup");
             }
-            sslCtx = MemorySegment.NULL;
         }
         optionalNoCaCallback = MemorySegment.NULL;
         javaTrustCallback = MemorySegment.NULL;
         nativeVerifyCallback = MemorySegment.NULL;
-        if (alpnCallbackArena != null) {
-            try {
-                alpnCallbackArena.close();
-            } catch (Throwable t) {
-                ExceptionUtils.handleThrowable(t);
-                if (log.isDebugEnabled()) {
-                    log.debug("Error closing ALPN arena during bind cleanup", t);
-                }
-            }
-            alpnCallbackArena = null;
+
+        Arena arena = alpnCallbackArena;
+        alpnCallbackArena = null;
+        fatal = closeCallbackArena(arena, "ALPN", fatal);
+        arena = sniCallbackArena;
+        sniCallbackArena = null;
+        fatal = closeCallbackArena(arena, "SNI", fatal);
+        arena = pskCallbackArena;
+        pskCallbackArena = null;
+        fatal = closeCallbackArena(arena, "PSK", fatal);
+        arena = verifyCallbackArena;
+        verifyCallbackArena = null;
+        fatal = closeCallbackArena(arena, "verify callback", fatal);
+
+        if (fatal != null) {
+            ExceptionUtils.handleThrowable(fatal);
+            throw (Error) fatal;
         }
-        if (sniCallbackArena != null) {
-            try {
-                sniCallbackArena.close();
-            } catch (Throwable t) {
-                ExceptionUtils.handleThrowable(t);
-                if (log.isDebugEnabled()) {
-                    log.debug("Error closing SNI arena during bind cleanup", t);
-                }
-            }
-            sniCallbackArena = null;
+    }
+
+
+    /**
+     * Closes one callback arena without allowing a failure to skip the other
+     * cleanup phases. The caller clears the arena field before invoking this
+     * method so a failed close is never blindly retried.
+     */
+    private Throwable closeCallbackArena(Arena arena, String name, Throwable fatal) {
+        if (arena == null) {
+            return fatal;
         }
-        if (pskCallbackArena != null) {
-            try {
-                pskCallbackArena.close();
-            } catch (Throwable t) {
-                ExceptionUtils.handleThrowable(t);
-                if (log.isDebugEnabled()) {
-                    log.debug("Error closing PSK arena during bind cleanup", t);
-                }
-            }
-            pskCallbackArena = null;
+        try {
+            arena.close();
+        } catch (Throwable t) {
+            fatal = noteCleanupFailure(fatal, t,
+                    "Error closing " + name + " arena during bind cleanup");
         }
-        if (verifyCallbackArena != null) {
-            try {
-                verifyCallbackArena.close();
-            } catch (Throwable t) {
-                ExceptionUtils.handleThrowable(t);
-                if (log.isDebugEnabled()) {
-                    log.debug("Error closing verify callback arena during bind cleanup",
-                            t);
-                }
-            }
-            verifyCallbackArena = null;
+        return fatal;
+    }
+
+
+    /**
+     * Records a cleanup failure while preserving a fatal Error (preferring a
+     * VM error over other binding errors). Ordinary failures retain the existing
+     * debug-only cleanup diagnostic behaviour.
+     */
+    private Throwable noteCleanupFailure(Throwable fatal, Throwable t, String message) {
+        reportFatalFailure(t);
+        if (t instanceof Error && !(t instanceof StackOverflowError)) {
+            return mergeCleanupFailure(fatal, t);
         }
+        try {
+            if (log.isDebugEnabled()) {
+                log.debug(message, QuicCertConfig.redactThrowable(t));
+            }
+        } catch (Throwable ignored) {
+            // Cleanup diagnostics are best effort and must not skip other frees.
+        }
+        return fatal;
+    }
+
+
+    private static Throwable mergeCleanupFailure(Throwable fatal, Throwable next) {
+        if (next == null) {
+            return fatal;
+        }
+        if (fatal == null) {
+            return next;
+        }
+        if (fatal == next) {
+            return fatal;
+        }
+        boolean nextFatal = next instanceof Error && !(next instanceof StackOverflowError);
+        boolean fatalIsFatal = fatal instanceof Error && !(fatal instanceof StackOverflowError);
+        boolean preferNext = nextFatal && !fatalIsFatal ||
+                next instanceof VirtualMachineError && !(fatal instanceof VirtualMachineError);
+        Throwable selected = preferNext ? next : fatal;
+        Throwable suppressed = preferNext ? fatal : next;
+        for (Throwable failure : selected.getSuppressed()) {
+            if (failure == suppressed) {
+                return selected;
+            }
+        }
+        Throwable toAdd = suppressed;
+        for (Throwable failure : suppressed.getSuppressed()) {
+            if (failure == selected) {
+                // Do not create a suppression cycle. A shallow copy retains
+                // the failure (including its error category) without the cycle.
+                toAdd = QuicCertConfig.shallowDiagnosticCopy(suppressed);
+                break;
+            }
+        }
+        selected.addSuppressed(toAdd);
+        return selected;
     }
 
 
@@ -1097,14 +1294,19 @@ public class QuicCertificateManager {
             // reject the handshake instead. (ExceptionUtils.handleThrowable()
             // would rethrow VirtualMachineError, so it is deliberately not
             // used inside this upcall.)
-            reportFatalFailure(t);
-            long count = ++alpnSelectErrorCount;
-            long now = System.currentTimeMillis();
-            if (now - lastAlpnSelectErrorLogMs >=
-                    CERT_APPLY_FAILURE_LOG_INTERVAL_MS) {
-                lastAlpnSelectErrorLogMs = now;
-                log.warn(sm.getString("quicEndpoint.alpnSelectError") +
-                        " (occurrence [" + count + "])", t);
+            try {
+                reportFatalFailure(t);
+                long count = ++alpnSelectErrorCount;
+                long now = System.currentTimeMillis();
+                if (now - lastAlpnSelectErrorLogMs >=
+                        CERT_APPLY_FAILURE_LOG_INTERVAL_MS) {
+                    lastAlpnSelectErrorLogMs = now;
+                    log.warn(sm.getString("quicEndpoint.alpnSelectError") +
+                            " (occurrence [" + count + "])", t);
+                }
+            } catch (Throwable ignored) {
+                // Reporting and logging are best effort; neither may escape
+                // through the FFM upcall boundary.
             }
         }
         // For an endpoint that only serves one application protocol family,
@@ -1268,10 +1470,10 @@ public class QuicCertificateManager {
      * SNI extension (in which case the host name is {@code null} and the
      * default host is used). A syntactically valid name is always accepted so
      * that unknown host names simply fall back to the default certificate.
-     * An invalid name (an empty name, a trailing-dot name, or one containing
-     * control/line-separator or Unicode format/bidi characters) is rejected
-     * with a fatal alert instead of silently falling back to the default
-     * identity.
+     * An invalid name (an empty name, a trailing-dot name, one containing any
+     * non-ASCII character, or ASCII control/line-separator characters) is
+     * rejected with a fatal alert instead of silently falling back to the
+     * default identity.
      * <p>
      * This runs on the poll thread during the handshake. The native
      * certificate objects applied here belong to the current
@@ -1308,7 +1510,8 @@ public class QuicCertificateManager {
             if (hostKey == null) {
                 // Invalid SNI (a present-but-empty name, a trailing period
                 // rejected by RFC 6066 like Tomcat's TLSClientHelloExtractor,
-                // or control/line-separator/Unicode format/bidi characters).
+                // any non-ASCII character, or ASCII control/line-separator
+                // characters).
                 // Fail the handshake rather than silently serving the default
                 // certificate.
                 long count = ++invalidSniNameCount;
@@ -1349,15 +1552,21 @@ public class QuicCertificateManager {
             applyClientAuth(ssl, config, hostKey);
             return QuicBindings.SSL_TLSEXT_ERR_OK;
         } catch (Throwable t) {
-            reportFatalFailure(t);
-            if (log.isErrorEnabled()) {
-                log.error(sm.getString("quicEndpoint.sniCallbackError"), t);
+            try {
+                reportFatalFailure(t);
+                if (log.isErrorEnabled()) {
+                    log.error(sm.getString("quicEndpoint.sniCallbackError"),
+                            QuicCertConfig.redactThrowable(t));
+                }
+                // A throwable escaping an FFM upcall ends the process, including
+                // a VirtualMachineError that ExceptionUtils.handleThrowable()
+                // would rethrow. Reject the handshake instead of letting anything
+                // cross the native boundary.
+                setSniAlert(al, QuicBindings.SSL_AD_INTERNAL_ERROR);
+            } catch (Throwable ignored) {
+                // Reporting, logging and alert writing are best effort; none may
+                // escape through the FFM upcall boundary.
             }
-            // A throwable escaping an FFM upcall ends the process, including a
-            // VirtualMachineError that ExceptionUtils.handleThrowable() would
-            // rethrow. Reject the handshake instead of letting anything cross
-            // the native boundary.
-            setSniAlert(al, QuicBindings.SSL_AD_INTERNAL_ERROR);
             return QuicBindings.SSL_TLSEXT_ERR_ALERT_FATAL;
         }
     }
@@ -1372,17 +1581,21 @@ public class QuicCertificateManager {
      * @param alert The TLS alert description
      */
     private static void setSniAlert(MemorySegment al, int alert) {
-        if (al == null || al.equals(MemorySegment.NULL)) {
-            return;
-        }
         try {
+            if (al == null || al.equals(MemorySegment.NULL)) {
+                return;
+            }
             al.reinterpret(ValueLayout.JAVA_INT.byteSize())
                     .set(ValueLayout.JAVA_INT, 0, alert);
         } catch (Throwable t) {
             // This helper runs inside the SNI upcall, so even fatal Errors must
             // not escape. Best-effort alert writing failure is only diagnosed.
-            if (log.isDebugEnabled()) {
-                log.debug("Could not set QUIC SNI alert", t);
+            try {
+                if (log.isDebugEnabled()) {
+                    log.debug("Could not set QUIC SNI alert", t);
+                }
+            } catch (Throwable ignored) {
+                // Logging must not escape through the FFM upcall boundary.
             }
         }
     }
@@ -1484,6 +1697,11 @@ public class QuicCertificateManager {
      * The selected {@link QuicClientAuthConfig} is also captured per connection
      * so the later verify callback uses the policy that was applied here rather
      * than a snapshot installed by a concurrent certificate reload.
+     * <p>
+     * Ordinary failures to copy the optional client CA names are logged and do
+     * not abort the handshake. Native binding failures may propagate as runtime
+     * exceptions or {@link Error}s rather than being converted to
+     * {@link IllegalStateException}.
      *
      * @param ssl     The connection SSL object
      * @param config  The current configuration snapshot
@@ -1536,7 +1754,7 @@ public class QuicCertificateManager {
         // flights may run in another engine tick, after a certificate reload
         // has replaced certConfig; the verify callbacks must continue with the
         // policy and trust source that were applied to this connection.
-        connectionClientAuth.put(key, auth);
+        connectionClientAuth.put(key, new ConnectionClientAuth(auth));
     }
 
 
@@ -1680,8 +1898,8 @@ public class QuicCertificateManager {
      *
      * @return The captured policy, or {@code null} if none can be resolved
      */
-    private QuicClientAuthConfig resolveConnectionClientAuth(MemorySegment ssl) {
-        QuicClientAuthConfig auth =
+    private ConnectionClientAuth resolveConnectionClientAuth(MemorySegment ssl) {
+        ConnectionClientAuth auth =
                 connectionClientAuth.get(Long.valueOf(ssl.address()));
         if (auth != null) {
             return auth;
@@ -1694,7 +1912,8 @@ public class QuicCertificateManager {
         if (hostKey == null) {
             return null;
         }
-        return resolveClientAuth(config, hostKey);
+        QuicClientAuthConfig snapshot = resolveClientAuth(config, hostKey);
+        return snapshot == null ? null : new ConnectionClientAuth(snapshot);
     }
 
 
@@ -1715,15 +1934,41 @@ public class QuicCertificateManager {
 
     /**
      * Clears any per-connection state recorded for a native {@code SSL*}
-     * address before that address is assigned to a newly accepted connection
-     * SSL. This defends against stale host bindings, client-auth policies and
-     * Java-trust verdicts if a transport misses {@code forgetConnection()}
-     * when the previous connection at that address is freed.
+     * address before any handshake callback runs for that connection SSL (the
+     * native SSL has already been accepted/allocated when the transport calls
+     * this method). This defends against stale host bindings, client-auth
+     * policies and Java-trust verdicts if a transport misses
+     * {@code forgetConnection()} when the previous connection at that address is
+     * freed. It also aligns the PSK key-exchange option on the new SSL object
+     * before any ClientHello processing. A native call failure is propagated;
+     * a read-back mismatch disables PSK in the find-session callback rather
+     * than risking an unsafe PSK exchange.
      *
      * @param sslAddress The native {@code SSL*} address of the new connection
      */
     public void beginConnection(long sslAddress) {
         forgetConnection(sslAddress);
+        QuicCertConfig config = certConfig;
+        if (config == null || sslAddress == 0 || sslCtx == null ||
+                sslCtx.equals(MemorySegment.NULL)) {
+            return;
+        }
+        try {
+            // This hook runs after SSL allocation but before any handshake
+            // callback. Align the option here, while OpenSSL has not yet
+            // latched the ClientHello key-exchange mode flags.
+            alignPskOption(MemorySegment.ofAddress(sslAddress), config);
+        } catch (Throwable t) {
+            reportFatalFailure(t);
+            ExceptionUtils.handleThrowable(t);
+            if (t instanceof Error error) {
+                throw error;
+            }
+            if (t instanceof RuntimeException runtimeException) {
+                throw runtimeException;
+            }
+            throw new IllegalStateException(t);
+        }
     }
 
 
@@ -1741,7 +1986,7 @@ public class QuicCertificateManager {
      * @return The map-only forget callback
      */
     public LongConsumer getForgetConnectionCallback() {
-        Map<Long, QuicClientAuthConfig> authMap = connectionClientAuth;
+        Map<Long, ConnectionClientAuth> authMap = connectionClientAuth;
         Map<Long, String> hostKeyMap = connectionHostKey;
         Map<Long, Boolean> verdictMap = javaTrustVerdicts;
         return sslAddress -> {
@@ -1793,7 +2038,7 @@ public class QuicCertificateManager {
             if (ssl.equals(MemorySegment.NULL)) {
                 return 0;
             }
-            QuicClientAuthConfig auth = resolveConnectionClientAuth(ssl);
+            ConnectionClientAuth auth = resolveConnectionClientAuth(ssl);
             if (auth == null || !auth.optionalNoCa) {
                 // The callback should only be installed for OPTIONAL_NO_CA
                 // hosts; reject rather than accidentally accepting an
@@ -1835,11 +2080,16 @@ public class QuicCertificateManager {
             // (an Error from the FFM downcall/upcall machinery) is fatal for
             // the endpoint generation; an ordinary data/configuration failure
             // simply rejects the certificate.
-            if (t instanceof Error) {
-                reportFatalFailure(t);
-            }
-            if (log.isDebugEnabled()) {
-                log.debug("Error in QUIC OPTIONAL_NO_CA verify callback", t);
+            try {
+                if (t instanceof Error) {
+                    reportFatalFailure(t);
+                }
+                if (log.isDebugEnabled()) {
+                    log.debug("Error in QUIC OPTIONAL_NO_CA verify callback", t);
+                }
+            } catch (Throwable ignored) {
+                // Reporting and logging are best effort and must not escape
+                // through the FFM upcall boundary.
             }
             return 0;
         }
@@ -1877,7 +2127,7 @@ public class QuicCertificateManager {
                 }
                 return 0;
             }
-            QuicClientAuthConfig auth = resolveConnectionClientAuth(ssl);
+            ConnectionClientAuth auth = resolveConnectionClientAuth(ssl);
             if (auth == null || auth.trustManager == null) {
                 return 0;
             }
@@ -1915,17 +2165,22 @@ public class QuicCertificateManager {
             // rejection (CertificateException) or any other ordinary failure
             // only fails this certificate verification; only an Error from
             // the FFM binding machinery fails the endpoint generation.
-            if (t instanceof java.security.cert.CertificateException &&
-                    verdictKey != null) {
-                // Cache the rejection: the callback runs again for the next
-                // failed check/depth, and the peer chain cannot change.
-                javaTrustVerdicts.put(verdictKey, Boolean.FALSE);
-            }
-            if (t instanceof Error) {
-                reportFatalFailure(t);
-            }
-            if (log.isDebugEnabled()) {
-                log.debug("Error in QUIC Java trust-manager verify callback", t);
+            try {
+                if (t instanceof java.security.cert.CertificateException &&
+                        verdictKey != null) {
+                    // Cache the rejection: the callback runs again for the next
+                    // failed check/depth, and the peer chain cannot change.
+                    javaTrustVerdicts.put(verdictKey, Boolean.FALSE);
+                }
+                if (t instanceof Error) {
+                    reportFatalFailure(t);
+                }
+                if (log.isDebugEnabled()) {
+                    log.debug("Error in QUIC Java trust-manager verify callback", t);
+                }
+            } catch (Throwable ignored) {
+                // Cache updates, reporting and logging are best effort and must
+                // not escape through the FFM upcall boundary.
             }
             return 0;
         }
@@ -2045,8 +2300,8 @@ public class QuicCertificateManager {
      * @return The lower-cased key of the serving host in the snapshot maps;
      *         {@link QuicCertConfig#defaultHostName} when no SNI was sent or
      *         the name resolved to no host at all; {@code null} for a malformed
-     *         SNI (empty name, trailing dot or invalid control/format
-     *         characters), which
+     *         SNI (empty name, trailing dot, any non-ASCII character or invalid
+     *         control characters), which
      *         callers treat as a failed handshake (SNI callback) or as "do not
      *         offer a PSK identity" (find-session callback)
      */
@@ -2059,9 +2314,9 @@ public class QuicCertificateManager {
             return config.defaultHostName;
         }
         if (QuicConnectionWrapper.INVALID_SNI.equals(name)) {
-            // Malformed SNI (control/line-separator or Unicode format/bidi
-            // characters): fail closed instead of treating it as no SNI and
-            // falling back to the default identity.
+            // Malformed SNI (any non-ASCII character or ASCII
+            // control/line-separator characters): fail closed instead of
+            // treating it as no SNI and falling back to the default identity.
             return null;
         }
         if (name.endsWith(".")) {
@@ -2233,10 +2488,12 @@ public class QuicCertificateManager {
                 if (now - lastCertApplyFailureLogMs >=
                         CERT_APPLY_FAILURE_LOG_INTERVAL_MS) {
                     lastCertApplyFailureLogMs = now;
-                    String message = t.getMessage();
+                    String message = QuicCertConfig.redactUriUserInfo(t.getMessage());
+                    if (message == null) {
+                        message = QuicCertConfig.redactUriUserInfo(t.toString());
+                    }
                     log.warn(sm.getString("quicEndpoint.certApplyFailure",
-                            Long.valueOf(count),
-                            message != null ? message : t.toString()), t);
+                            Long.valueOf(count), message), QuicCertConfig.redactThrowable(t));
                 }
             }
         }
@@ -2327,11 +2584,11 @@ public class QuicCertificateManager {
                 // parser before that callback if no certificate was applied here.
                 return null;
             }
-            if (pskOptionMisaligned) {
+            if (!isPskOptionAligned(ssl, config)) {
                 // The certificate entries were applied above, so a client that
                 // offered an unresolvable PSK identity can still fall back to the
-                // certificate handshake. Do not offer PSK identities: the endpoint
-                // cannot know whether a PSK handshake would be non-forward-secret.
+                // certificate handshake. Do not offer PSK identities when the
+                // connection's own option state cannot be aligned safely.
                 return null;
             }
             OpenSSLPreSharedKeySelector selector =

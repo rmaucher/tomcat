@@ -38,6 +38,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.LongUnaryOperator;
@@ -489,10 +490,11 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
     private static final QuicPlatformSupport.Abi ABI = PLATFORM.abi();
 
     /**
-     * Per-thread scratch for {@link #readStreamIdType(MemorySegment, long[])}
+     * Java-heap scratch for {@link #readStreamIdType(MemorySegment, long[])}
      * results, so the accept/new-stream hot paths do not allocate a two-long
-     * array per stream. The values are consumed before any callback can
-     * re-enter the same path.
+     * array per stream. This is not a native arena and is not released by
+     * {@link QuicPoll#releaseThreadScratch()}. Each result is copied to local
+     * variables before any protocol callback can re-enter the same path.
      */
     private static final ThreadLocal<long[]> STREAM_INFO_SCRATCH =
             ThreadLocal.withInitial(() -> new long[2]);
@@ -517,6 +519,15 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      * Poll set for SSL_poll.
      */
     private volatile QuicPollSet pollSet;
+
+    /**
+     * Monitor shared by this endpoint's poll set, poll items and native
+     * {@code SSL_poll()} section. Holding it across subset materialisation and
+     * the native call makes disposal atomic with respect to an in-flight poll;
+     * a disposal that wins the monitor is observed by the next materialisation
+     * before the SSL pointer can be polled again.
+     */
+    private final Object nativePollLock = new Object();
 
     /**
      * Map of connection SSL address to connection wrapper. The entries are
@@ -870,6 +881,17 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      */
     private final Set<QuicConnectionWrapper> pendingCloseFlushes =
             new HashSet<>();
+
+    /**
+     * Connections whose local close has already been initiated. The marker
+     * distinguishes an initiated close carrying error code zero from a
+     * connection with no local close. Weak keys avoid retaining connection
+     * wrappers after their endpoint maps and handlers release them; the map is
+     * synchronized because close initiation can be observed by the poll and
+     * stop threads.
+     */
+    private final Map<QuicConnectionWrapper, Boolean> localCloseInitiated =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
 
     /**
      * Returns the queue used by the {@link QuicStreamWrapper} Cleaner to
@@ -1497,6 +1519,17 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                         "quicEndpoint.retainedHandlersRunning", getName()));
             }
         }
+        if (pollSet != null && pollSet.isClosed()) {
+            // A previous cleanup retained a closed poll set because an arena
+            // close failed. Retry that close when no poller can still be using
+            // the native array, but never overwrite the retained generation.
+            // unbind() remains responsible for releasing the other resources.
+            if (pollThread == null || !pollThread.isAlive()) {
+                pollSet.close();
+            }
+            throw new IllegalStateException(sm.getString(
+                    "quicEndpoint.stopCleanupIncomplete"));
+        }
         synchronized (retainedCleanupLock) {
             // Complete deferred frees of connections whose handlers finished
             // after the last stop, and close sockets that no longer have a
@@ -1531,7 +1564,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
         listenerIdleTimeoutApplied = false;
         initialiseSsl();
 
-        pollSet = new QuicPollSet(this::assertNativeAccess);
+        pollSet = new QuicPollSet(this::assertNativeAccess, nativePollLock);
         // Keep the endpoint's stream-item/linger bookkeeping consistent when a
         // duplicate-address add evicts a stale item from the set, and preserve
         // a live item instead of evicting it for an erroneous duplicate add.
@@ -1659,7 +1692,33 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
     }
 
 
+    /**
+     * Records a bind-cleanup failure and retains the first {@link Error} so
+     * independent native resources can still be released. The failure is
+     * propagated by the caller after the cleanup sequence.
+     *
+     * @param deferredFailure The accumulated cleanup failure
+     * @param operation Short description of the failing operation
+     * @param t         The caught failure
+     */
+    private void recordBindCleanupFailure(AtomicReference<Error> deferredFailure,
+            String operation, Throwable t) {
+        Throwable fatal = recordFatalBindingFailure(operation, t);
+        Throwable failure = fatal != null ? fatal : t;
+        if (failure instanceof Error error) {
+            Error previous = deferredFailure.getAndSet(error);
+            if (previous != null && previous != error) {
+                error.addSuppressed(previous);
+            }
+        } else {
+            ExceptionUtils.handleThrowable(t);
+        }
+    }
+
+
     private void releaseBindResourcesLocked() {
+        AtomicReference<Error> deferredCleanupError = new AtomicReference<>();
+        boolean pollSetCleanupIncomplete = false;
         // No poll thread is running on this path. Close (and drain) the
         // mailbox before taking retainedCleanupLock so a late worker or
         // Cleaner enqueue cannot leave deferred stream/connection frees in the
@@ -1680,7 +1739,13 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             // worker (or the start-time sweep if the endpoint is restarted)
             // completes the free.
             reclaimRetainedConnections();
-            closeDeferredSocketsIfSafe();
+            Error deferredSocketFailure = closeDeferredSocketsIfSafeWithFailure();
+            if (deferredSocketFailure != null) {
+                Error previous = deferredCleanupError.getAndSet(deferredSocketFailure);
+                if (previous != null && previous != deferredSocketFailure) {
+                    deferredSocketFailure.addSuppressed(previous);
+                }
+            }
             // Free the listener first, then detach the socket FD explicitly:
             // SSL_set_fd() attaches the datagram BIO with BIO_NOCLOSE
             // (openssl/ssl/ssl_lib.c), so SSL_free() does not close the FD.
@@ -1690,8 +1755,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 try {
                     openssl_h.SSL_free(listener);
                 } catch (Throwable t) {
-                    recordFatalBindingFailure("listener SSL free", t);
-                    ExceptionUtils.handleThrowable(t);
+                    recordBindCleanupFailure(deferredCleanupError, "listener SSL free", t);
                     if (log.isDebugEnabled()) {
                         log.debug("Error freeing QUIC listener during bind cleanup", t);
                     }
@@ -1705,7 +1769,15 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             socketHandle = null;
             if (socket != null && socket.isValid()) {
                 if (stoppedBusyConnections.isEmpty()) {
-                    PLATFORM.close(socket);
+                    try {
+                        PLATFORM.close(socket);
+                    } catch (Throwable t) {
+                        recordBindCleanupFailure(deferredCleanupError,
+                                "socket close during bind cleanup", t);
+                        if (log.isDebugEnabled()) {
+                            log.debug("Error closing QUIC socket during bind cleanup", t);
+                        }
+                    }
                 } else {
                     deferredSocketCloses.add(socket);
                     if (log.isDebugEnabled()) {
@@ -1724,45 +1796,55 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             try {
                 certManager.release();
             } catch (Throwable t) {
-                recordFatalBindingFailure("certificate manager release", t);
-                ExceptionUtils.handleThrowable(t);
+                recordBindCleanupFailure(deferredCleanupError,
+                        "certificate manager release", t);
                 if (log.isDebugEnabled()) {
                     log.debug(sm.getString(
                             "quicEndpoint.certificateManagerReleaseError"), t);
                 }
             }
             if (pollSet != null) {
+                QuicPollSet currentPollSet = pollSet;
                 try {
                     // Dispose any item structs still in the set (the listener
                     // item added in createListener(), and any that a partial
-                    // bind left behind) before releasing the array arenas.
-                    pollSet.clear();
+                    // bind left behind) before releasing the array arenas. A
+                    // previous failed close already prevented further use; its
+                    // remaining work is the arena close retry below.
+                    if (!currentPollSet.isClosed()) {
+                        currentPollSet.clear();
+                    }
                 } catch (Throwable t) {
-                    recordFatalBindingFailure("poll set clear during bind cleanup",
-                            t);
-                    ExceptionUtils.handleThrowable(t);
+                    recordBindCleanupFailure(deferredCleanupError,
+                            "poll set clear during bind cleanup", t);
                     if (log.isDebugEnabled()) {
                         log.debug("Error clearing QUIC poll set during bind cleanup", t);
                     }
                 } finally {
                     // close() is the only place the native array arenas are
-                    // released. It must run even when clear() threw: pollSet
-                    // is nulled below, so a skipped close would leak the
-                    // arenas with no later retry path.
+                    // released. It must run even when clear() threw. Keep the
+                    // set when any arena remains alive so a later unbind can
+                    // retry instead of losing the only cleanup path.
                     streamPollItems.clear();
                     lingeringStreamItems.clear();
                     try {
-                        pollSet.close();
+                        currentPollSet.close();
                     } catch (Throwable t) {
-                        recordFatalBindingFailure("poll set close during bind cleanup",
-                                t);
-                        ExceptionUtils.handleThrowable(t);
+                        recordBindCleanupFailure(deferredCleanupError,
+                                "poll set close during bind cleanup", t);
                         if (log.isDebugEnabled()) {
                             log.debug("Error closing QUIC poll set during bind cleanup", t);
                         }
+                    } finally {
+                        if (currentPollSet.isResourceCleanupComplete()) {
+                            pollSet = null;
+                            listenerPollItem = null;
+                        } else {
+                            pollSetCleanupIncomplete = true;
+                            // Deliberately retain currentPollSet in the
+                            // endpoint field for the next cleanup attempt.
+                        }
                     }
-                    pollSet = null;
-                    listenerPollItem = null;
                 }
             }
         }
@@ -1780,8 +1862,8 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             try {
                 wakeup.close();
             } catch (Throwable t) {
-                recordFatalBindingFailure("wakeup close during bind cleanup", t);
-                ExceptionUtils.handleThrowable(t);
+                recordBindCleanupFailure(deferredCleanupError,
+                        "wakeup close during bind cleanup", t);
                 if (log.isDebugEnabled()) {
                     log.debug("Error closing QUIC wakeup during bind cleanup", t);
                 }
@@ -1802,6 +1884,19 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             protocolDataConns.clear();
             protocolDataRetry.clear();
         }
+        Error cleanupFailure = deferredCleanupError.get();
+        if (cleanupFailure != null) {
+            ExceptionUtils.handleThrowable(cleanupFailure);
+            if (!(cleanupFailure instanceof StackOverflowError)) {
+                throw cleanupFailure;
+            }
+        }
+        if (pollSetCleanupIncomplete) {
+            // Do not let the lifecycle caller commit UNBOUND while the retained
+            // poll set still owns native arenas. The next unbind retries close().
+            throw new IllegalStateException(sm.getString(
+                    "quicEndpoint.stopCleanupIncomplete"));
+        }
     }
 
 
@@ -1811,21 +1906,50 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      * {@link #retainedCleanupLock} held.
      */
     private void closeDeferredSocketsIfSafe() {
+        Error failure = closeDeferredSocketsIfSafeWithFailure();
+        if (failure != null) {
+            ExceptionUtils.handleThrowable(failure);
+            if (!(failure instanceof StackOverflowError)) {
+                throw failure;
+            }
+        }
+    }
+
+
+    /**
+     * Closes deferred sockets and returns an {@link Error} after every
+     * deferred socket has had a cleanup attempt. Ordinary cleanup failures are
+     * logged and do not prevent the remaining sockets from being attempted.
+     *
+     * @return The first cleanup {@link Error}, or {@code null}
+     */
+    private Error closeDeferredSocketsIfSafeWithFailure() {
+        Error deferredFailure = null;
         if (stoppedBusyConnections.isEmpty() && !deferredSocketCloses.isEmpty()) {
             for (QuicPlatformSupport.SocketHandle socket : deferredSocketCloses) {
                 try {
                     PLATFORM.close(socket);
                 } catch (Throwable t) {
-                    recordFatalBindingFailure(
+                    Throwable fatal = recordFatalBindingFailure(
                             "deferred socket close during bind cleanup", t);
-                    ExceptionUtils.handleThrowable(t);
-                    if (log.isDebugEnabled()) {
-                        log.debug("Error closing deferred QUIC socket", t);
+                    Throwable failure = fatal != null ? fatal : t;
+                    if (failure instanceof Error error) {
+                        if (deferredFailure == null) {
+                            deferredFailure = error;
+                        } else if (deferredFailure != error) {
+                            deferredFailure.addSuppressed(error);
+                        }
+                    } else {
+                        ExceptionUtils.handleThrowable(t);
+                        if (log.isDebugEnabled()) {
+                            log.debug("Error closing deferred QUIC socket", t);
+                        }
                     }
                 }
             }
             deferredSocketCloses.clear();
         }
+        return deferredFailure;
     }
 
 
@@ -2218,8 +2342,60 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 log.warn(sm.getString(
                         "quicEndpoint.certificateTlsInfoRefreshFailed",
                         sslHostConfig.getHostName()), e);
+            } catch (Error error) {
+                // The native snapshot swap is already committed. Record a
+                // binding failure, if any, but carry the failure in a marker
+                // that the management callers use to suppress only the map
+                // rollback. The original Error is still propagated.
+                Throwable fatal = recordFatalBindingFailure(
+                        "certificate TLS info refresh", error);
+                Error failure = fatal != null ? (Error) fatal : error;
+                log.error(sm.getString(
+                        "quicEndpoint.certificateTlsInfoRefreshFailed",
+                        sslHostConfig.getHostName()), failure);
+                throw new CommittedCertificateReloadError(failure);
             }
         }
+    }
+
+
+    /**
+     * Finds the original failure carried by a committed-reload marker in a
+     * throwable chain.
+     *
+     * @param t The throwable to inspect
+     *
+     * @return The original {@link Error}, or {@code null} if there is no marker
+     */
+    private static Error findCommittedCertificateReloadFailure(Throwable t) {
+        for (Throwable cause = t; cause != null; cause = cause.getCause()) {
+            if (cause instanceof CommittedCertificateReloadError committed) {
+                return committed.failure;
+            }
+        }
+        return null;
+    }
+
+
+    /**
+     * Wraps an error raised after the native certificate snapshot was
+     * committed, preserving fatal-binding classification and the original
+     * failure for the management caller.
+     *
+     * @param operation Short description of the failing operation
+     * @param t         The caught failure
+     *
+     * @return A committed marker for an {@link Error}, or {@code null} for an
+     *         ordinary exception
+     */
+    private CommittedCertificateReloadError committedCertificateReloadError(
+            String operation, Throwable t) {
+        Throwable fatal = recordFatalBindingFailure(operation, t);
+        Throwable failure = fatal != null ? fatal : t;
+        if (failure instanceof Error error) {
+            return new CommittedCertificateReloadError(error);
+        }
+        return null;
     }
 
 
@@ -2256,6 +2432,11 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                         () -> clearSslHostConfigGeneration(hostName, generation));
                 clearSslHostConfigGeneration(hostName, generation);
             } catch (CertificateReloadException e) {
+                Error committedFailure = findCommittedCertificateReloadFailure(e);
+                if (committedFailure != null) {
+                    clearSslHostConfigGeneration(hostName, generation);
+                    throw committedFailure;
+                }
                 if (e.isRollbackManagementState() && hostName != null &&
                         sslHostConfigs.get(hostName) == sslHostConfig) {
                     // Only roll back when the base map was actually mutated by
@@ -2276,6 +2457,11 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 }
                 throw e;
             } catch (RuntimeException e) {
+                Error committedFailure = findCommittedCertificateReloadFailure(e);
+                if (committedFailure != null) {
+                    clearSslHostConfigGeneration(hostName, generation);
+                    throw committedFailure;
+                }
                 if (hostName != null &&
                         sslHostConfigs.get(hostName) == sslHostConfig) {
                     rollbackSslHostConfigAdd(hostName, previous);
@@ -2283,6 +2469,11 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 clearSslHostConfigGeneration(hostName, generation);
                 throw e;
             } catch (Throwable t) {
+                Error committedFailure = findCommittedCertificateReloadFailure(t);
+                if (committedFailure != null) {
+                    clearSslHostConfigGeneration(hostName, generation);
+                    throw committedFailure;
+                }
                 if (hostName != null &&
                         sslHostConfigs.get(hostName) == sslHostConfig) {
                     rollbackSslHostConfigAdd(hostName, previous);
@@ -2337,6 +2528,11 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 }
                 return removed;
             } catch (CertificateReloadException e) {
+                Error committedFailure = findCommittedCertificateReloadFailure(e);
+                if (committedFailure != null) {
+                    clearSslHostConfigGeneration(key, generation);
+                    throw committedFailure;
+                }
                 if (e.isRollbackManagementState() && key != null &&
                         previous != null && sslHostConfigs.get(key) != previous) {
                     restoreSslHostConfig(key, previous);
@@ -2350,6 +2546,11 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 }
                 throw e;
             } catch (RuntimeException e) {
+                Error committedFailure = findCommittedCertificateReloadFailure(e);
+                if (committedFailure != null) {
+                    clearSslHostConfigGeneration(key, generation);
+                    throw committedFailure;
+                }
                 if (key != null && previous != null &&
                         sslHostConfigs.get(key) != previous) {
                     // Only restore when the remove actually mutated the base
@@ -2361,6 +2562,11 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 clearSslHostConfigGeneration(key, generation);
                 throw e;
             } catch (Throwable t) {
+                Error committedFailure = findCommittedCertificateReloadFailure(t);
+                if (committedFailure != null) {
+                    clearSslHostConfigGeneration(key, generation);
+                    throw committedFailure;
+                }
                 if (key != null && previous != null &&
                         sslHostConfigs.get(key) != previous) {
                     restoreSslHostConfig(key, previous);
@@ -2724,7 +2930,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                     try {
                         certManager.swapConfig(newConfig, reason, snapshotOwned);
                     } catch (Throwable t) {
-                        if (snapshotOwned.get()) {
+                        if (snapshotOwned.get() || certManager.isInstalledConfig(newConfig)) {
                             // The new snapshot was installed before a later
                             // failure (for example freeing the previous
                             // snapshot or applying the PSK options). It is now
@@ -2736,8 +2942,15 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                             if (tokenCleanup != null) {
                                 tokenCleanup.run();
                             }
+                            CommittedCertificateReloadError committed =
+                                    committedCertificateReloadError("certificate reload", t);
+                            if (committed != null) {
+                                throw committed;
+                            }
                             ExceptionUtils.handleThrowable(t);
-                            throw t;
+                            throw new CertificateReloadException(sm.getString(
+                                    "quicEndpoint.certificateReloadFailed", reason), t,
+                                    false);
                         }
                         // The snapshot was not installed. Record the
                         // deterministic pre-swap failure before releasing it,
@@ -2767,6 +2980,12 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                     return null;
                 }, discardedBeforeSwap);
             } catch (IllegalArgumentException e) {
+                if (e instanceof CertificateReloadException reload &&
+                        !reload.isRollbackManagementState()) {
+                    // A post-commit or otherwise indeterminate outcome must
+                    // retain its no-rollback classification through the hop.
+                    throw reload;
+                }
                 // The task either released the snapshot before throwing or,
                 // for an inline invocation, did so in the same task body.
                 throw new CertificateReloadException(sm.getString(
@@ -2945,7 +3164,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 try {
                     certManager.swapConfig(newConfig, reason, snapshotOwned);
                 } catch (Throwable t) {
-                    if (snapshotOwned.get()) {
+                    if (snapshotOwned.get() || certManager.isInstalledConfig(newConfig)) {
                         // The new snapshot was installed before a later
                         // failure (for example freeing the previous snapshot
                         // or applying the PSK options). It is now the live
@@ -2955,13 +3174,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                         if (tokenCleanup != null) {
                             tokenCleanup.run();
                         }
-                        if (t instanceof Error error) {
-                            // Generated-binding AssertionError/LinkageError or
-                            // VM error: keep the installed snapshot and
-                            // propagate the error instead of downgrading it to
-                            // a management failure.
-                            recordFatalBindingFailure("certificate reload", error);
-                            throw error;
+                        CommittedCertificateReloadError committed =
+                                committedCertificateReloadError("certificate reload", t);
+                        if (committed != null) {
+                            throw committed;
                         }
                         ExceptionUtils.handleThrowable(t);
                         throw new CertificateReloadException(sm.getString(
@@ -3042,6 +3258,25 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
     }
 
 
+    /**
+     * Marks a failure raised after a certificate snapshot has been committed.
+     * Management callers must not roll back their map change, but must still
+     * propagate the original failure. The cause chain is retained for fatal
+     * binding classification and diagnostics.
+     */
+    private static final class CommittedCertificateReloadError extends Error {
+
+        private static final long serialVersionUID = 1L;
+
+        private final Error failure;
+
+        private CommittedCertificateReloadError(Error failure) {
+            super(failure);
+            this.failure = failure;
+        }
+    }
+
+
     private void createListener() throws Exception {
         // Create QUIC listener SSL object from the manager's native SSL_CTX
         listener = QuicBindings.SSL_new_listener(certManager.getSslCtx(), 0L);
@@ -3079,7 +3314,8 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
 
         // Set up listener poll item
         QuicPollItem listenerItem = new QuicPollItem(listener,
-                LISTENER_POLL_EVENTS, null, this::markPollInterestChanged);
+                LISTENER_POLL_EVENTS, null, this::markPollInterestChanged,
+                nativePollLock, this::assertNativeAccess);
         listenerPollItem = listenerItem;
         if (!pollSet.add(listenerItem)) {
             throw new IOException(sm.getString(
@@ -3273,6 +3509,16 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 throw new IllegalStateException(sm.getString(
                         "quicEndpoint.failedStopRecoveryFailed", getName()));
             }
+        }
+        if (pollSet != null && pollSet.isClosed()) {
+            // Never start a new poller over a closed poll set. Retry its arena
+            // close if the old poller has exited, but leave the retained
+            // generation for unbind() to release; starting over it is unsafe.
+            if (pollThread == null || !pollThread.isAlive()) {
+                pollSet.close();
+            }
+            throw new IllegalStateException(sm.getString(
+                    "quicEndpoint.stopCleanupIncomplete"));
         }
         if (hasActiveRetainedHandlers()) {
             // Previous-generation handlers still own streams whose poll items
@@ -3745,6 +3991,13 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
 
             streamWrappers.clear();
             synchronized (writeInterestRegistrationLock) {
+                // Clear both sides of the registration. The wrapper latch is
+                // invalidated without taking its lock: a registering worker may
+                // hold that lock while waiting for this registration lock, and
+                // registration re-checks running before publishing its latch.
+                for (QuicOpenSSLSocketWrapper wrapper : writeInterestedWrappers) {
+                    wrapper.invalidateWriteInterest();
+                }
                 writeInterestedWrappers.clear();
             }
 
@@ -3862,7 +4115,8 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             // a restart of an endpoint bound on init (stop() does not unbind a
             // BOUND_ON_INIT endpoint), so leaving items whose SSLs were freed above
             // would make the next poll loop call SSL_poll() on freed pointers.
-            if (pollSet != null && listenerPollItem != null) {
+            if (pollSet != null && listenerPollItem != null &&
+                    !pollSet.isClosed()) {
                 pollSet.clear();
                 streamPollItems.clear();
                 lingeringStreamItems.clear();
@@ -3871,7 +4125,8 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 // object, so the lifecycle marker stays truthful.
                 listenerPollItem = new QuicPollItem(listener,
                         LISTENER_POLL_EVENTS, null,
-                        this::markPollInterestChanged);
+                        this::markPollInterestChanged, nativePollLock,
+                        this::assertNativeAccess);
                 if (!pollSet.add(listenerPollItem)) {
                     throw new IOException(sm.getString(
                             "quicEndpoint.listenerPollItemError"));
@@ -3939,8 +4194,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             synchronized (certificateManagementLock) {
                 stopThread = null;
             }
-            // The stop thread is not the poll thread: release the confined
-            // native scratch the shutdown drains may have allocated.
+            // Native argument arenas are call-scoped, and the poll loop's timer
+            // arena is closed by try-with-resources. This compatibility call is
+            // a no-op. The Java-heap STREAM_INFO_SCRATCH ThreadLocal is unrelated
+            // and remains reusable.
             QuicPoll.releaseThreadScratch();
         }
     }
@@ -4530,25 +4787,45 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
 
 
     /**
-     * Debug-only guard for the endpoint's poll-thread confinement discipline.
-     * All native QUIC state (connections, streams, the poll set and the
-     * deferred-free queues) is owned by the poll thread; executor workers hop
-     * every native operation onto it through {@link #callOnPollThread}, and the
-     * single protocol executor hops its completions back through
-     * {@link #submitPollTask}. The only other thread that legitimately touches
-     * that state is the stop thread, and only once the poll loop has stopped
-     * ({@link #stopInternal()} joins the poll thread before it drains), when the
-     * poll thread can no longer run concurrently. An off-thread access while
-     * the poll loop is live is a use-after-free waiting to happen. Assertions
-     * are compiled but only enforced with {@code -ea}.
+     * Enforces the endpoint's poll-thread confinement discipline in both
+     * assertion-enabled and production runs. All native QUIC state (connections,
+     * streams, the poll set and the deferred-free queues) is owned by the poll
+     * thread; executor workers hop every native operation onto it through
+     * {@link #callOnPollThread}, and the single protocol executor hops its
+     * completions back through {@link #submitPollTask}. The only other threads
+     * that legitimately touch that state are lifecycle/cleanup threads after
+     * the poll loop has stopped ({@link #stopInternal()} joins the poll thread
+     * before it drains). An off-thread access while the poll loop is live is a
+     * use-after-free waiting to happen, so it is rejected explicitly rather
+     * than relying on Java assertions being enabled.
      *
      * @param operation a short name for the guarded operation, reported if the
      *                  confinement check fails
+     * @throws IllegalStateException if a live poll thread owns native access
+     *         and the calling thread is not that thread, or if an off-thread
+     *         caller attempts native access while failed-generation cleanup is
+     *         required outside the stop/recovery path
      */
     private void assertNativeAccess(String operation) {
-        assert isPollThread() || pollThread == null || !pollThread.isAlive()
-                : "Native QUIC access (" + operation + ") reached off the poll thread from "
-                        + Thread.currentThread().getName();
+        Thread currentThread = Thread.currentThread();
+        Thread currentPollThread = pollThread;
+        if (currentThread != currentPollThread) {
+            if (currentPollThread != null && currentPollThread.isAlive()) {
+                throw new IllegalStateException("Native QUIC access (" + operation +
+                        ") reached off the poll thread from " +
+                        currentThread.getName());
+            }
+            if (failedStopCleanupRequired && currentThread != stopThread &&
+                    !Thread.holdsLock(certificateManagementLock)) {
+                // A dead poll thread does not make arbitrary worker access
+                // safe after an unexpected loop failure. Only the stop thread
+                // or a certificate/lifecycle cleanup holding its serialization
+                // lock may recover the old native generation.
+                throw new IllegalStateException("Native QUIC access (" + operation +
+                        ") requires stop/recovery confinement from " +
+                        currentThread.getName());
+            }
+        }
     }
 
 
@@ -4581,6 +4858,24 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             }
         }
         return null;
+    }
+
+
+    /**
+     * Rethrows a {@link VirtualMachineError} found anywhere in a throwable
+     * chain. Poll tasks can wrap the original failure in a future or in a
+     * committed-certificate marker; the wrapper must not hide a VM failure
+     * from the mailbox's abort-on-failure policy.
+     *
+     * @param t The throwable to inspect
+     */
+    private static void rethrowVirtualMachineError(Throwable t) {
+        for (Throwable cause = t; cause != null; cause = cause.getCause()) {
+            if (cause instanceof VirtualMachineError) {
+                ExceptionUtils.handleThrowable(cause);
+                return;
+            }
+        }
     }
 
 
@@ -4828,6 +5123,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                     if (fatal != null) {
                         throw (Error) fatal;
                     }
+                    rethrowVirtualMachineError(t);
                 }
             }
 
@@ -5001,11 +5297,12 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      * left retained.
      *
      * @param conn            The retained connection
-     * @param allowDuringStart {@code true} when called from the start-time
-     *                         retention sweep, which runs before the new poll
-     *                         thread is created; otherwise the endpoint must
-     *                         not be running (a worker finishing during a
-     *                         restart leaves the cleanup to that sweep)
+     * @param allowDuringStart {@code true} when called from the start-time or
+     *                         bind-time retention reconciliation, which runs
+     *                         before the new poll thread is created; otherwise
+     *                         the endpoint must not be running (a worker
+     *                         finishing during a restart leaves the cleanup to
+     *                         that sweep)
      *
      * @return {@code true} if the retention entry was removed because the
      *         connection is freed (or was already freed) and has no remaining
@@ -5046,9 +5343,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                         log.warn(sm.getString("quicEndpoint.connectionSslFreeError",
                                 conn.getConnectionId()), t);
                     } finally {
-                        // The stat queries above may have allocated this
-                        // (off-poll) thread's confined native scratch; release
-                        // it so the arena does not outlive the drain.
+                        // Stat-query native arguments are call-scoped and have
+                        // already been closed. releaseThreadScratch() is only a
+                        // compatibility no-op; the Java-heap stream-info
+                        // ThreadLocal is unrelated to native arena lifetime.
                         QuicPoll.releaseThreadScratch();
                     }
                     // The drains above can set the sticky stream-free-failure
@@ -5122,10 +5420,11 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                         conn.getConnectionId()), t);
                 return false;
             } finally {
-                // Freeing the idle streams and the connection drains can query
-                // the stream write-buffer statistic and allocate this
-                // (off-poll) thread's confined native scratch; release it so
-                // the arena does not outlive the reclaim.
+                // Freeing idle streams and draining connections can query the
+                // stream write-buffer statistic, but its native argument arena
+                // is call-scoped and already closed. No thread-local native
+                // arena remains; the Java-heap stream-info ThreadLocal is
+                // unrelated, and the compatibility release is a no-op.
                 QuicPoll.releaseThreadScratch();
             }
         }
@@ -5387,14 +5686,17 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
     // ------------------------------------- Poll Loop
 
     /**
-     * Reports whether the endpoint has no connections and no queued deferred
-     * stream frees, so the poll loop can drop to its idle cadence. Callers
-     * must also check {@link QuicNativeMailbox#hasPollTasks()}: a worker can
-     * only hop work for a connection that is in the connections map (or a
-     * stream free deferred from its close path), so this check combined with
-     * an empty task queue means the next iteration can only be woken by an
-     * incoming packet or a native timer - both handled by {@code SSL_poll()}
-     * regardless of the caller-chosen timeout.
+     * Reports whether the endpoint has no connections or queued work that
+     * requires an immediate poll iteration: no protocol-data connections, no
+     * write-interested wrappers, no registered or lingering stream poll items,
+     * no pending connection-close flushes and no deferred stream frees. The
+     * poll loop can then drop to its idle cadence. Callers must also check
+     * {@link QuicNativeMailbox#hasPollTasks()}: a worker can only hop work for
+     * a connection that is in the connections map (or a stream free deferred
+     * from its close path), so this check combined with an empty task queue
+     * means the next iteration can only be woken by an incoming packet or a
+     * native timer - both handled by {@code SSL_poll()} regardless of the
+     * caller-chosen timeout.
      *
      * @return {@code true} if the endpoint is idle
      */
@@ -5486,17 +5788,47 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             boolean flushProgress;
             try {
                 flushProgress = wrapper.flushNonBlockingWithProgress();
-            } catch (IOException ioe) {
-                log.debug(sm.getString("quicEndpoint.writeEventDispatchError"), ioe);
-                try {
-                    failConnection(conn, getDefaultStreamErrorCode(),
-                            "Write-interest sweep flush failed on stream " +
-                                    stream.getStreamId());
-                } catch (Throwable t) {
+            } catch (Throwable t) {
+                Throwable fatal = recordFatalBindingFailure(
+                        "write-interest sweep", t);
+                if (fatal != null) {
                     ExceptionUtils.handleThrowable(t);
-                    log.warn(sm.getString("quicEndpoint.connectionTeardownError"), t);
+                    throw (Error) fatal;
                 }
+                if (t instanceof Error error) {
+                    ExceptionUtils.handleThrowable(t);
+                    throw error;
+                }
+                ExceptionUtils.handleThrowable(t);
+                IOException ioe = t instanceof IOException ? (IOException) t :
+                        new IOException(t);
+                log.debug(sm.getString("quicEndpoint.writeEventDispatchError"), ioe);
                 wrapper.clearWriteInterest();
+                if (wrapper.getError() == null) {
+                    wrapper.setError(ioe);
+                }
+                if (isConnectionLive(conn) && !conn.isClosing() &&
+                        !stream.isFreed() && !stream.isDeregistered()) {
+                    // A pending-write flush failure is stream-scoped. Deliver
+                    // a terminal ERROR to this stream without tearing down
+                    // unrelated streams on the connection.
+                    try {
+                        scheduleStreamDispatch(wrapper, stream,
+                                SocketEvent.ERROR, true, ioe);
+                    } catch (Throwable dispatchFailure) {
+                        Throwable dispatchFatal = recordFatalBindingFailure(
+                                "write-interest sweep dispatch", dispatchFailure);
+                        ExceptionUtils.handleThrowable(dispatchFailure);
+                        if (dispatchFatal != null) {
+                            throw (Error) dispatchFatal;
+                        }
+                        if (dispatchFailure instanceof Error error) {
+                            throw error;
+                        }
+                        log.warn(sm.getString("quicEndpoint.connectionTeardownError"),
+                                dispatchFailure);
+                    }
+                }
                 continue;
             }
             if (stagedData && !flushProgress) {
@@ -5860,7 +6192,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      * <p>
      * OpenSSL manages all I/O through the datagram BIO created by SSL_set_fd().
      * The application calls SSL_accept_connection(), SSL_accept_stream(),
-     * SSL_read_ex(), and SSL_write_ex() which all operate through the internal BIO.
+     * SSL_read_ex(), and SSL_write_ex2() which all operate through the internal BIO.
      * <p>
      * Event dispatch follows the strict OpenSSL reference priority:
      * ERROR → IN → OUT.
@@ -6045,47 +6377,50 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                     // connection slot without ever serving a protocol.
                     validateCompletedHandshakes(nowMs);
 
-                    buildPollSubset(readyChannels, READY_CHANNEL_BATCH);
-                    pollSet.writePollItems();
-                    pollSet.resetResultCount();
+                    int sslPollResult;
+                    long resultCount;
+                    boolean hasPollFailure = false;
+                    String pollFailureErrors = null;
+                    synchronized (nativePollLock) {
+                        buildPollSubset(readyChannels, READY_CHANNEL_BATCH);
+                        pollSet.writePollItems();
+                        pollSet.resetResultCount();
 
-                      // SSL_poll() in non-blocking mode (timeout zero), with
-                      // SSL_POLL_FLAG_NO_HANDLE_EVENTS: readiness of the current
-                      // poll subset is tested and reported against the state the
-                      // tick above just produced, without OpenSSL ticking the
-                      // engine again per item. With the ready-channel API the
-                      // subset is O(work) instead of the whole idle fleet.
-                    int sslPollResult = QuicPoll.poll(
+                        // SSL_poll() in non-blocking mode (timeout zero), with
+                        // SSL_POLL_FLAG_NO_HANDLE_EVENTS: readiness of the current
+                        // poll subset is tested and reported against the state the
+                        // tick above just produced, without OpenSSL ticking the
+                        // engine again per item. With the ready-channel API the
+                        // subset is O(work) instead of the whole idle fleet.
+                        sslPollResult = QuicPoll.poll(
                                 pollSet.getNativeArray(),
                                 pollSet.getPollCount(),
                                 0,
                                 QuicPoll.SSL_POLL_FLAG_NO_HANDLE_EVENTS,
-                                pollSet.getResultCountSegment()
-                        );
+                                pollSet.getResultCountSegment(), nativePollLock);
 
-                    // Capture the OpenSSL error queue that explains an F item
-                    // immediately after SSL_poll(), before any accept or other
-                    // native call in this iteration. The item scan runs in
-                    // poll-subset order, so an earlier IS/IC item can call
-                    // acceptStreams()/handleIncomingConnection(), both of which
-                    // clear the per-thread queue before their accept call; that
-                    // would erase the root cause before handlePollFailure()
-                    // reaches a later F item. The dump also clears the queue, so
-                    // the accepts below cannot confuse residual entries with
-                    // their own failures.
-                    long resultCount = pollSet.getResultCount();
-                    boolean hasPollFailure = false;
-                    String pollFailureErrors = null;
-                    if (resultCount > 0) {
-                        pollSet.syncPollRevents();
-                        for (int slot = 0; slot < pollSet.getPollCount(); slot++) {
-                            if (pollSet.pollItemAt(slot).hasPollFailure()) {
-                                hasPollFailure = true;
-                                break;
+                        // Capture the OpenSSL error queue that explains an F item
+                        // immediately after SSL_poll(), before any accept or other
+                        // native call in this iteration. The item scan runs in
+                        // poll-subset order, so an earlier IS/IC item can call
+                        // acceptStreams()/handleIncomingConnection(), both of which
+                        // clear the per-thread queue before their accept call; that
+                        // would erase the root cause before handlePollFailure()
+                        // reaches a later F item. The dump also clears the queue, so
+                        // the accepts below cannot confuse residual entries with
+                        // their own failures.
+                        resultCount = pollSet.getResultCount();
+                        if (resultCount > 0) {
+                            pollSet.syncPollRevents();
+                            for (int slot = 0; slot < pollSet.getPollCount(); slot++) {
+                                if (pollSet.pollItemAt(slot).hasPollFailure()) {
+                                    hasPollFailure = true;
+                                    break;
+                                }
                             }
-                        }
-                        if (hasPollFailure) {
-                            pollFailureErrors = QuicDiagnostics.dumpErrorQueue();
+                            if (hasPollFailure) {
+                                pollFailureErrors = QuicDiagnostics.dumpErrorQueue();
+                            }
                         }
                     }
 
@@ -6162,7 +6497,8 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                             // may have removed the item from the poll set (and
                             // freed the SSL it refers to). Skip items that are
                             // no longer members of the set.
-                            if (pollSet.get(item.getSsl().address()) != item) {
+                            if (item.isDisposed() ||
+                                    pollSet.get(item.getSsl().address()) != item) {
                                 continue;
                             }
                             long revents = item.getRevents();
@@ -6349,9 +6685,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 log.warn(sm.getString(
                         "quicEndpoint.connectionTeardownError"), t);
             }
-            // Release the thread-confined SSL_poll() timeval scratch; the
-            // poll thread is the owner of this ThreadLocal arena for the
-            // duration of the loop.
+            // timerArena and the call-scoped SSL_poll() timeval arenas have
+            // already been closed by try-with-resources. releaseThreadScratch()
+            // is a compatibility no-op; the Java-heap stream-info ThreadLocal
+            // is unrelated to native arena lifetime.
             QuicPoll.releaseThreadScratch();
         }
 
@@ -6912,23 +7249,34 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                     setStreamErrorIfAbsent(stream, "quicEndpoint.streamPollFailure");
                     closeStream(stream, false);
                 } catch (Throwable t) {
-                    recordFatalBindingFailure("poll failure stream close", t);
-                    ExceptionUtils.handleThrowable(t);
-                    log.warn(sm.getString("quicEndpoint.streamCloseAfterPollFailure"), t);
-                    // The normal close path failed before deregistering. Remove
-                    // the failing item from the poll set and queue the stream
-                    // for deferred release so the F flag cannot re-fire forever.
+                    Throwable fatal = recordFatalBindingFailure(
+                            "poll failure stream close", t);
                     try {
-                        deregisterStream(stream);
-                        mailbox.queueStreamDrain(stream);
-                    } catch (Throwable cleanupError) {
-                        recordFatalBindingFailure("poll failure stream cleanup", cleanupError);
-                        ExceptionUtils.handleThrowable(cleanupError);
-                        log.warn(sm.getString("quicEndpoint.streamSslFreeError",
-                                Long.toHexString(stream.getStreamId())),
-                                cleanupError);
+                        log.warn(sm.getString("quicEndpoint.streamCloseAfterPollFailure"), t);
+                        // The normal close path failed before deregistering. Remove
+                        // the failing item from the poll set and queue the stream
+                        // for deferred release so the F flag cannot re-fire forever.
+                        try {
+                            deregisterStream(stream);
+                            mailbox.queueStreamDrain(stream);
+                        } catch (Throwable cleanupError) {
+                            Throwable cleanupFatal = recordFatalBindingFailure(
+                                    "poll failure stream cleanup", cleanupError);
+                            ExceptionUtils.handleThrowable(cleanupError);
+                            if (cleanupFatal != null) {
+                                throw (Error) cleanupFatal;
+                            }
+                            log.warn(sm.getString("quicEndpoint.streamSslFreeError",
+                                    Long.toHexString(stream.getStreamId())),
+                                    cleanupError);
+                        }
+                    } finally {
+                        forceRemovePollItem(item);
+                        ExceptionUtils.handleThrowable(t);
+                        if (fatal != null) {
+                            throw (Error) fatal;
+                        }
                     }
-                    forceRemovePollItem(item);
                 }
             } catch (Throwable t) {
                 // A protocol callback (for example the client-unidirectional
@@ -6937,22 +7285,33 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 // cannot evict the F item, so SSL_poll() would report the same
                 // failure forever. Force-evict the item and defer the stream
                 // SSL release exactly like the close-failure fallback above.
-                recordFatalBindingFailure("poll failure stream dispatch", t);
-                ExceptionUtils.handleThrowable(t);
-                log.warn(sm.getString("quicEndpoint.streamPollFailureDispatchError"), t);
+                Throwable fatal = recordFatalBindingFailure(
+                        "poll failure stream dispatch", t);
                 try {
-                    if (isStreamLive(stream)) {
-                        deregisterStream(stream);
-                        mailbox.queueStreamDrain(stream);
+                    log.warn(sm.getString("quicEndpoint.streamPollFailureDispatchError"), t);
+                    try {
+                        if (isStreamLive(stream)) {
+                            deregisterStream(stream);
+                            mailbox.queueStreamDrain(stream);
+                        }
+                    } catch (Throwable cleanupError) {
+                        Throwable cleanupFatal = recordFatalBindingFailure(
+                                "poll failure stream cleanup", cleanupError);
+                        ExceptionUtils.handleThrowable(cleanupError);
+                        if (cleanupFatal != null) {
+                            throw (Error) cleanupFatal;
+                        }
+                        log.warn(sm.getString("quicEndpoint.streamSslFreeError",
+                                Long.toHexString(stream.getStreamId())),
+                                cleanupError);
                     }
-                } catch (Throwable cleanupError) {
-                    recordFatalBindingFailure("poll failure stream cleanup", cleanupError);
-                    ExceptionUtils.handleThrowable(cleanupError);
-                    log.warn(sm.getString("quicEndpoint.streamSslFreeError",
-                            Long.toHexString(stream.getStreamId())),
-                            cleanupError);
+                } finally {
+                    forceRemovePollItem(item);
+                    ExceptionUtils.handleThrowable(t);
+                    if (fatal != null) {
+                        throw (Error) fatal;
+                    }
                 }
-                forceRemovePollItem(item);
             }
             return true;
         } else if (appData instanceof QuicConnectionWrapper conn) {
@@ -6976,8 +7335,12 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                     try {
                         freeConnectionOrDefer(conn);
                     } catch (Throwable t) {
-                        recordFatalBindingFailure("poll failure connection free", t);
+                        Throwable fatal = recordFatalBindingFailure(
+                                "poll failure connection free", t);
                         ExceptionUtils.handleThrowable(t);
+                        if (fatal != null) {
+                            throw (Error) fatal;
+                        }
                         log.warn(sm.getString(
                                 "quicEndpoint.connectionTeardownError"), t);
                     }
@@ -7005,20 +7368,34 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                     try {
                         freeConnectionOrDefer(conn);
                     } catch (Throwable t) {
-                        recordFatalBindingFailure("poll failure connection free", t);
+                        Throwable fatal = recordFatalBindingFailure(
+                                "poll failure connection free", t);
                         ExceptionUtils.handleThrowable(t);
+                        if (fatal != null) {
+                            throw (Error) fatal;
+                        }
                         log.warn(sm.getString(
                                 "quicEndpoint.connectionTeardownError"), t);
                     }
                 }
             } catch (Throwable t) {
-                recordFatalBindingFailure("poll failure connection teardown", t);
-                ExceptionUtils.handleThrowable(t);
-                log.warn(sm.getString("quicEndpoint.connectionTeardownAfterPollFailure"), t);
-                // Teardown failed before removing the item. Drop the failing
-                // item so its F flag does not starve the rest of the poll set;
-                // the connection is left for the stop/retention cleanup paths.
-                forceRemovePollItem(item);
+                Throwable fatal = recordFatalBindingFailure(
+                        "poll failure connection teardown", t);
+                try {
+                    ExceptionUtils.handleThrowable(t);
+                    log.warn(sm.getString("quicEndpoint.connectionTeardownAfterPollFailure"), t);
+                } finally {
+                    // Teardown failed before removing the item. Drop the failing
+                    // item so its F flag does not starve the rest of the poll set;
+                    // the connection is left for the stop/retention cleanup paths.
+                    try {
+                        forceRemovePollItem(item);
+                    } finally {
+                        if (fatal != null) {
+                            throw (Error) fatal;
+                        }
+                    }
+                }
             }
             return true;
         }
@@ -7201,10 +7578,21 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             // be delivered after the failed hop. The normal open path below
             // runs both steps; this branch must do the same or blocked stream
             // waiters and asynchronous ReadListeners are left without a
-            // terminal wake/error event. A close frame queued before the
-            // closing transition is flushed by the teardown callback while
-            // the connection SSL is still alive.
+            // terminal wake/error event. A peer-initiated close has not queued
+            // a local close frame, so queue the requested close before teardown
+            // when no teardown has claimed the connection. The initiation marker
+            // preserves an earlier local close (including error code zero), and
+            // a claimed teardown remains authoritative.
             if (!conn.isTeardownStarted()) {
+                if (!localCloseInitiated.containsKey(conn)) {
+                    try {
+                        sendConnectionCloseWithError(conn, protocolErrorCode);
+                    } catch (Throwable t) {
+                        // Sending the close frame is best effort; teardown must
+                        // still run.
+                        logTeardownError(conn, t);
+                    }
+                }
                 // The first teardown already scheduled/will schedule the
                 // terminal events. Avoid a second dispatch to the same handler
                 // when another poll-handler failure reaches this branch while
@@ -7228,15 +7616,19 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                     + " protocolErrorCode=0x" + Long.toHexString(protocolErrorCode));
         }
         if (!conn.isTeardownStarted()) {
-            try {
-                // A zero code means "no application error code", not "no close
-                // frame": SSL_shutdown_ex() accepts zero and the peer must still
-                // learn that the connection is terminating.
-                sendConnectionCloseWithError(conn, protocolErrorCode);
-            } catch (Throwable t) {
-                // Sending the close frame is best effort; teardown must still
-                // run.
-                logTeardownError(conn, t);
+            // A graceful-shutdown or earlier failure may already have queued
+            // a close. Preserve its code instead of sending a second close.
+            if (!localCloseInitiated.containsKey(conn)) {
+                try {
+                    // A zero code means "no application error code", not "no
+                    // close frame": SSL_shutdown_ex() accepts zero and the peer
+                    // must still learn that the connection is terminating.
+                    sendConnectionCloseWithError(conn, protocolErrorCode);
+                } catch (Throwable t) {
+                    // Sending the close frame is best effort; teardown must still
+                    // run.
+                    logTeardownError(conn, t);
+                }
             }
             try {
                 wakeAndScheduleTerminalStreamEvents(conn);
@@ -7288,6 +7680,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      */
     private void sendConnectionCloseWithError(QuicConnectionWrapper conn, long protocolErrorCode) {
         conn.setConnectionCloseErrorCode(protocolErrorCode);
+        // Record initiation before the native call, including when OpenSSL
+        // returns with shutdown still in progress. A later failure must not
+        // replace the code supplied to the completing SSL_shutdown_ex() call.
+        localCloseInitiated.put(conn, Boolean.TRUE);
         sendConnectionCloseFrame(conn.getSsl(), protocolErrorCode);
         // Deliberately no per-connection engine tick here: a tick walks the
         // whole shared engine, so ticking once per connection made a
@@ -7916,15 +8312,17 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             // is raised regardless of want_events and is handled by eviction
             // in the poll loop.
             connItem = new QuicPollItem(connSsl, CONNECTION_POLL_EVENTS, conn,
-                    this::markPollInterestChanged);
+                    this::markPollInterestChanged, nativePollLock,
+                    this::assertNativeAccess);
             conn.setPollItem(connItem);
             conn.setEndpoint(this);
 
-            // Record the ALPN negotiated protocol (e.g. "h3") so the connection
-            // handler can route this connection's streams through the upgrade
-            // protocol's getProcessor(). The value may not be available until
-            // the handshake completes, so the served-protocol check is deferred
-            // to ensureServedProtocol() before stream dispatch.
+            // Record the ALPN negotiated protocol (e.g. "h3") for the
+            // endpoint's served-protocol gate and protocol state checks. The
+            // value may not be available until the handshake completes, so the
+            // served-protocol check is deferred to ensureServedProtocol()
+            // before stream dispatch. HTTP/3 is not an ALPN upgrade and does
+            // not route streams through UpgradeProtocol.getProcessor().
             String alpn = readAlpnProtocol(connSsl);
             if (alpn != null) {
                 conn.setNegotiatedProtocol(alpn);
@@ -7978,8 +8376,9 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 return;
             }
 
-            // Now add connection to poll set. SSL_handle_events on the connection
-            // is safe now because BIDI stream data has already been pre-read.
+            // Now add connection to poll set. BIDI request data remains
+            // readable in OpenSSL and is read lazily by stream dispatch; no
+            // per-request read buffer is allocated on the accept path.
             if (!pollSet.add(connItem)) {
                 throw new IOException(sm.getString(
                         "quicEndpoint.connectionPollItemConflict",
@@ -8002,10 +8401,14 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 try {
                     openssl_h.SSL_free(connSsl);
                 } catch (Throwable freeFailure) {
-                    recordFatalBindingFailure(
+                    Throwable fatal = recordFatalBindingFailure(
                             "connection setup SSL free", freeFailure);
                     if (log.isDebugEnabled()) {
                         log.debug("Error freeing QUIC connection SSL after setup failure", freeFailure);
+                    }
+                    ExceptionUtils.handleThrowable(freeFailure);
+                    if (fatal != null) {
+                        throw (Error) fatal;
                     }
                 }
             } else {
@@ -8075,7 +8478,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      * event-handling mode.
      * <p>
      * In the default mode every API call on a QUIC SSL object
-     * ({@code SSL_read_ex()}, {@code SSL_write_ex()},
+     * ({@code SSL_read_ex()}, {@code SSL_write_ex2()},
      * {@code SSL_stream_conclude()}, {@code SSL_shutdown()},
      * {@code SSL_accept_stream()}) drives event handling implicitly, which
      * for these objects means ticking the whole shared QUIC engine reactor:
@@ -8389,11 +8792,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      *     encoder/decoder streams).</li>
      * <li>Drive the state machine to flush SETTINGS and other control data, then
      *     retry any buffered server UNI writes.</li>
-     * <li>Accept BIDI streams and pre-read their data before any further
-     *     state-machine pump, so the request bytes are staged for the handler
-     *     dispatch. This is a latency/ordering choice, not a correctness
-     *     requirement: OpenSSL keeps received stream data readable until the
-     *     application consumes it, including after FIN has been processed.</li>
+     * <li>Accept BIDI streams without pre-reading their data. Request bytes
+     *     remain readable in OpenSSL until the first actual stream read, which
+     *     allocates the read buffer lazily; readable events then dispatch the
+     *     handler.</li>
      * <li>Add the pending streams to the poll set.</li>
      * </ol>
      *
@@ -9590,10 +9992,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
 
    /**
     * Accepts incoming streams. Accepts UNI streams first, then BIDI streams.
-    * BIDI stream data is pre-read immediately so the request bytes are staged
-    * before the next engine tick; OpenSSL would keep the data readable after
-    * FIN in any case, so this is an ordering/performance choice rather than a
-    * correctness requirement.
+    * Client UNI stream data is pre-read immediately so control/QPACK input is
+    * processed before the next engine tick. BIDI request data is not pre-read:
+    * it remains readable in OpenSSL and the first actual read allocates the
+    * stream buffer lazily.
     */
     private void handleIncomingStream(QuicPollItem connItem) throws Exception {
         QuicConnectionWrapper conn = (QuicConnectionWrapper) connItem.getAppData();
@@ -9675,11 +10077,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             return;
         }
 
-        // Accept BIDI streams and pre-read their data immediately after
-        // SSL_accept_stream so the request bytes are staged before the next
-        // poll iteration's engine tick and handler dispatch. OpenSSL keeps
-        // received data readable after FIN, so this is an ordering/performance
-        // choice, not a correctness requirement.
+        // Accept BIDI streams without pre-reading their data. Request bytes
+        // remain readable in OpenSSL until the first actual stream read, which
+        // allocates the read buffer lazily; readable events then dispatch the
+        // handler.
         accepted = acceptStreams(connItem.getSsl(), QuicPoll.SSL_ACCEPT_STREAM_BIDI,
                 conn, "handleIncomingStream: accepted BIDI", true);
         uniAccepted += accepted[0];
@@ -10197,11 +10598,11 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
     /**
      * Accepts up to {@link #MAX_ACCEPT_PER_EVENT} pending incoming streams of
      * one direction from a connection, registering each via
-     * {@link #processAcceptedStream}. When {@code readImmediately} is set the
-     * stream data is pre-read right after acceptance, before any further
-     * {@code SSL_handle_events()} tick, so the bytes are staged before the
-     * handler dispatch. This is a latency/ordering choice, not a correctness
-     * requirement: OpenSSL keeps received data readable after FIN.
+     * {@link #processAcceptedStream}. When {@code readImmediately} is set,
+     * client UNI stream data is pre-read right after acceptance, before any
+     * further {@code SSL_handle_events()} tick, so control/QPACK input is
+     * processed before the handler dispatch. BIDI request data is not
+     * pre-read: it remains readable in OpenSSL until the first actual read.
      *
      * @param connSsl         The connection SSL
      * @param acceptFlag      {@code SSL_ACCEPT_STREAM_UNI} or {@code
@@ -10213,9 +10614,10 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      * @param conn            The connection wrapper
      * @param logPrefix       Prefix for the per-stream debug log
      * @param readImmediately Whether to immediately read client UNI stream
-     *                        data; BIDI streams are pre-read by
-     *                        {@link #processAcceptedStream()} when promoted
-     *                        regardless of this flag
+     *                        data. BIDI streams are not pre-read here or by
+     *                        {@link #processAcceptedStream()} when promoted;
+     *                        their read buffers are allocated lazily on the
+     *                        first actual read
      *
      * @return a two element array {uniAccepted, bidiAccepted} counted by the
      *         observed {@code SSL_get_stream_type()}, not by the requested
@@ -10777,7 +11179,8 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             long events = QuicPoll.SSL_POLL_EVENT_ER |
                       QuicPoll.SSL_POLL_EVENT_EW;
             QuicPollItem streamItem = new QuicPollItem(streamSsl, events, stream,
-                    this::markPollInterestChanged);
+                    this::markPollInterestChanged, nativePollLock,
+                    this::assertNativeAccess);
             stream.setPollItem(streamItem);
 
             if (streamType == QuicPoll.SSL_STREAM_TYPE_BIDI && state != null) {
@@ -10977,7 +11380,12 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 // refusals must not append duplicate frames. Queue it only
                 // after the untracked stream SSL is released: this call can
                 // fail the connection inline through the protocol callback.
-                if (!conn.isStreamLimitGoawaySent() &&
+                // noteStreamRejected() may also have failed the connection
+                // inline, so re-check both the connection and its manager
+                // before invoking another protocol callback or native write.
+                if (isConnectionLive(conn) && !conn.isClosing() &&
+                        conn.getQuicConnectionManager() == connManager &&
+                        !conn.isStreamLimitGoawaySent() &&
                         sendStreamLimitNotification(connManager, state)) {
                     conn.setStreamLimitGoawaySent(true);
                 }
@@ -11487,7 +11895,8 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                     QuicPoll.SSL_POLL_EVENT_EW |
                     QuicPoll.SSL_POLL_EVENT_W;
             QuicPollItem streamItem = new QuicPollItem(streamSsl, events, stream,
-                    this::markPollInterestChanged);
+                    this::markPollInterestChanged, nativePollLock,
+                    this::assertNativeAccess);
             stream.setPollItem(streamItem);
             conn.getStreams().put(streamId, stream);
             if (!pollSet.add(streamItem)) {
@@ -11921,7 +12330,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
      * running (see the gating discussion there).
      * <p>
      * Byte order across the two buffers is preserved: bytes left in the
-     * stream's own pre-read buffer (filled on the accept path) are handed
+     * stream's own staging buffer (if populated by a wrapper read) are handed
      * over first, fresh native data is drained behind them. Both buffers use
      * the put-mode protocol ({@code [0, position)} occupied, limit ==
      * capacity); the socket buffer is left in write mode so the wrapper's
@@ -12384,6 +12793,7 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             throw (Error) fatal;
         }
         ExceptionUtils.handleThrowable(t);
+        rethrowVirtualMachineError(t);
         log.warn(sm.getString("quicEndpoint.pollTaskError"), t);
     }
 
@@ -12471,10 +12881,17 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
                 wrapper.close();
             }
         } catch (Throwable t) {
-            recordFatalBindingFailure("handler process", t);
+            Throwable fatal = recordFatalBindingFailure("handler process", t);
+            try {
+                log.error(sm.getString("quicEndpoint.handlerProcessError"), t);
+            } finally {
+                // The handler failure must not skip wrapper/stream cleanup.
+                wrapper.close();
+            }
             ExceptionUtils.handleThrowable(t);
-            log.error(sm.getString("quicEndpoint.handlerProcessError"), t);
-            wrapper.close();
+            if (fatal != null) {
+                throw (Error) fatal;
+            }
             state = AbstractEndpoint.Handler.SocketState.CLOSED;
         }
         return state;
@@ -12500,6 +12917,11 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             QuicConnectionManager.ConnectionState state) {
         long previousGoawayId = state.getLastSentGoawayId();
         QuicConnectionWrapper conn = (QuicConnectionWrapper) state.getConnection();
+        if (conn == null || !isConnectionLive(conn) || conn.isClosing() ||
+                conn.getQuicConnectionManager() != connManager) {
+            state.setLastSentGoawayId(previousGoawayId);
+            return false;
+        }
         if (!queueStreamLimitNotification(connManager, state)) {
             // queueStreamLimitNotification() restores its own captured
             // identifier, but restore here as well so a failure before that
@@ -12507,7 +12929,19 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             state.setLastSentGoawayId(previousGoawayId);
             return false;
         }
+        // Queueing invokes a protocol callback, which is allowed to fail the
+        // connection inline. Do not use the connection or its control stream
+        // after such a callback if teardown has started.
+        if (!isConnectionLive(conn) || conn.isClosing() ||
+                conn.getQuicConnectionManager() != connManager) {
+            state.setLastSentGoawayId(previousGoawayId);
+            return false;
+        }
         QuicStreamWrapper primaryStream = conn.getServerUniStream(0);
+        if (primaryStream == null || !isStreamLive(primaryStream)) {
+            state.setLastSentGoawayId(previousGoawayId);
+            return false;
+        }
         UniStreamWriteResult writeResult =
                 writeBufferedUniStream(conn.getSsl(), primaryStream);
         if (writeResult == UniStreamWriteResult.FAILED) {
@@ -12558,6 +12992,14 @@ public class QuicOpenSSLEndpoint extends QuicEndpoint<Long> {
             // connection.
             ByteBuffer limitFrame = connManager.getStreamLimitFrame(
                     state, state.getLastProcessedStreamId());
+            // This callback may fail the connection inline. Re-check the
+            // connection and the captured stream before touching either one.
+            if (!isConnectionLive(conn) || conn.isClosing() ||
+                    conn.getQuicConnectionManager() != connManager ||
+                    !isStreamLive(primaryStream)) {
+                state.setLastSentGoawayId(previousGoawayId);
+                return false;
+            }
             byte[] data = new byte[limitFrame.remaining()];
             limitFrame.get(data);
 

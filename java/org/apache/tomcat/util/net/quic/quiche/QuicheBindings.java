@@ -30,6 +30,9 @@ import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.UnknownHostException;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Set;
@@ -104,11 +107,12 @@ public final class QuicheBindings {
      * exactly like the OpenSSL probe rejects a libssl without QUIC APIs.
      * The optional {@code recvmmsg} symbol is deliberately excluded: it has a
      * plain-{@code recvmsg} fallback and is gated by {@link #RECV_MMSG}.
-     * Computed (at the end of this class's static initialisation, below)
-     * from the symbol failures recorded while the downcall handles were
-     * created: every required symbol this class binds is probed by the very
-     * call that binds it, so the availability check and the bound-symbol set
-     * can never drift apart.
+     * Computed by the static initialiser after all handle fields above have
+     * been created, from the symbol failures recorded while those downcall
+     * handles were bound: every required symbol this class binds is probed by
+     * the very call that binds it, so the availability check and the
+     * bound-symbol set can never drift apart. Later capability probes do not
+     * change this verdict.
      */
     private static final boolean SYMBOLS_AVAILABLE;
 
@@ -123,8 +127,8 @@ public final class QuicheBindings {
     /**
      * Whether the loaded library's {@code quiche_version()} matched the
      * {@link #QUICHE_ABI_SERIES} / {@link #QUICHE_MIN_VERSION} gate.
-     * Assigned by the version static initialiser below; combined with
-     * {@code SYMBOLS_AVAILABLE} by the final one.
+     * Assigned by the version static initialiser; combined with
+     * {@code SYMBOLS_AVAILABLE} by the later availability static initialiser.
      */
     private static final boolean ABI_COMPATIBLE;
 
@@ -161,7 +165,7 @@ public final class QuicheBindings {
             System.loadLibrary("quiche");
             lookup = Linker.nativeLinker().defaultLookup().or(
                     SymbolLookup.loaderLookup());
-        } catch (Throwable e) {
+        } catch (LinkageError | RuntimeException e) {
             lookup = null;
         }
         QUICHE_LOOKUP = lookup;
@@ -178,6 +182,9 @@ public final class QuicheBindings {
 
     /** The maximum length of a connection ID. */
     static final int QUICHE_MAX_CONN_ID_LEN = 20;
+
+    /** Maximum connection-ID length representable by the QUIC wire format. */
+    private static final int MAX_WIRE_CID_LEN = 255;
 
     // Error codes (quiche_error), negative range -1..-23. Values per
     // quiche.h (the full enum; only the codes the transport branches on
@@ -206,10 +213,11 @@ public final class QuicheBindings {
     static final int QUICHE_ERR_OPTIMISTIC_ACK_DETECTED = -22;
     static final int QUICHE_ERR_INVALID_DCID_INITIALIZATION = -23;
 
-    // quiche_header_info() packet-type values (quiche_ffi Type mapping:
-    // Initial=1, Retry=2, Handshake=3, ZeroRTT=4, Short=5,
+    // quiche_header_info() packet-type values (quiche_ffi Type mapping in
+    // quiche/src/ffi.rs: Initial=1, Retry=2, Handshake=3, ZeroRTT=4, Short=5,
     // VersionNegotiation=6). Only the types the demultiplexer inspects are
-    // bound; the full enum lives in quiche.h.
+    // bound; these values are the quiche_header_info() output contract, not an
+    // enum declared in quiche.h.
     static final int QUICHE_PACKET_TYPE_INITIAL = 1;
     static final int QUICHE_PACKET_TYPE_SHORT = 5;
 
@@ -239,7 +247,7 @@ public final class QuicheBindings {
      */
     static MemorySegment quiche_version() {
         try {
-            return (MemorySegment) quiche_version$handle.invokeExact();
+            return canonicalPointer((MemorySegment) quiche_version$handle.invokeExact());
         } catch (Throwable t) {
             throw new AssertionError("should not reach here", t);
         }
@@ -345,8 +353,8 @@ public final class QuicheBindings {
                 // it would fault the JVM (an uncatchable SIGSEGV, so the catch
                 // below would not help), so skip it and fail closed instead.
                 MemorySegment p = quiche_version();
-                if (!p.equals(MemorySegment.NULL)) {
-                    version = p.reinterpret(64).getString(0);
+                if (!isNull(p)) {
+                    version = readCString(p, 64);
                 }
             } catch (Throwable t) {
                 // Fail closed: an unreadable version cannot be confirmed
@@ -377,7 +385,8 @@ public final class QuicheBindings {
      */
     static MemorySegment quiche_config_new(int version) {
         try {
-            return (MemorySegment) quiche_config_new$handle.invokeExact(version);
+            return canonicalPointer(
+                    (MemorySegment) quiche_config_new$handle.invokeExact(version));
         } catch (Throwable t) {
             throw new AssertionError("should not reach here", t);
         }
@@ -393,6 +402,9 @@ public final class QuicheBindings {
      * {@code void quiche_config_free(quiche_config *config)}
      */
     static void quiche_config_free(MemorySegment config) {
+        if (config == null) {
+            config = MemorySegment.NULL;
+        }
         try {
             quiche_config_free$handle.invokeExact(config);
         } catch (Throwable t) {
@@ -414,6 +426,8 @@ public final class QuicheBindings {
      */
     static int quiche_config_load_cert_chain_from_pem_file(MemorySegment config,
             MemorySegment path) {
+        checkNonNullPointer(config, "config");
+        checkCString(path, "path");
         try {
             return (int) quiche_config_load_cert_chain_from_pem_file$handle.invokeExact(config, path);
         } catch (Throwable t) {
@@ -435,6 +449,8 @@ public final class QuicheBindings {
      */
     static int quiche_config_load_priv_key_from_pem_file(MemorySegment config,
             MemorySegment path) {
+        checkNonNullPointer(config, "config");
+        checkCString(path, "path");
         try {
             return (int) quiche_config_load_priv_key_from_pem_file$handle.invokeExact(config, path);
         } catch (Throwable t) {
@@ -456,6 +472,8 @@ public final class QuicheBindings {
      */
     static int quiche_config_load_verify_locations_from_file(
             MemorySegment config, MemorySegment path) {
+        checkNonNullPointer(config, "config");
+        checkCString(path, "path");
         try {
             return (int) quiche_config_load_verify_locations_from_file$handle
                     .invokeExact(config, path);
@@ -478,6 +496,8 @@ public final class QuicheBindings {
      */
     static int quiche_config_load_verify_locations_from_directory(
             MemorySegment config, MemorySegment path) {
+        checkNonNullPointer(config, "config");
+        checkCString(path, "path");
         try {
             return (int) quiche_config_load_verify_locations_from_directory$handle
                     .invokeExact(config, path);
@@ -501,6 +521,7 @@ public final class QuicheBindings {
      * {@code SSL_VERIFY_PEER} semantics).
      */
     static void quiche_config_verify_peer(MemorySegment config, boolean verify) {
+        checkNonNullPointer(config, "config");
         try {
             quiche_config_verify_peer$handle.invokeExact(config, verify);
         } catch (Throwable t) {
@@ -545,6 +566,8 @@ public final class QuicheBindings {
      * uint64_t v)}
      */
     static void quiche_config_set_max_idle_timeout(MemorySegment config, long v) {
+        checkNonNullPointer(config, "config");
+        checkNonNegative(v, "maxIdleTimeout");
         try {
             quiche_config_set_max_idle_timeout$handle.invokeExact(config, v);
         } catch (Throwable t) {
@@ -571,6 +594,8 @@ public final class QuicheBindings {
      */
     static void quiche_config_set_max_outstanding_sent_packets(MemorySegment config,
             long maxPackets) {
+        checkNonNullPointer(config, "config");
+        checkNonNegative(maxPackets, "maxPackets");
         try {
             quiche_config_set_max_outstanding_sent_packets$handle.invokeExact(config,
                     maxPackets);
@@ -599,6 +624,8 @@ public final class QuicheBindings {
      * uint64_t v)}
      */
     static void quiche_config_set_initial_max_data(MemorySegment config, long v) {
+        checkNonNullPointer(config, "config");
+        checkNonNegative(v, "initialMaxData");
         try {
             quiche_config_set_initial_max_data$handle.invokeExact(config, v);
         } catch (Throwable t) {
@@ -620,6 +647,8 @@ public final class QuicheBindings {
      */
     static void quiche_config_set_initial_max_stream_data_bidi_local(
             MemorySegment config, long v) {
+        checkNonNullPointer(config, "config");
+        checkNonNegative(v, "initialMaxStreamDataBidiLocal");
         try {
             quiche_config_set_initial_max_stream_data_bidi_local$handle.invokeExact(config, v);
         } catch (Throwable t) {
@@ -641,6 +670,8 @@ public final class QuicheBindings {
      */
     static void quiche_config_set_initial_max_stream_data_bidi_remote(
             MemorySegment config, long v) {
+        checkNonNullPointer(config, "config");
+        checkNonNegative(v, "initialMaxStreamDataBidiRemote");
         try {
             quiche_config_set_initial_max_stream_data_bidi_remote$handle.invokeExact(config, v);
         } catch (Throwable t) {
@@ -662,6 +693,8 @@ public final class QuicheBindings {
      */
     static void quiche_config_set_initial_max_stream_data_uni(MemorySegment config,
             long v) {
+        checkNonNullPointer(config, "config");
+        checkNonNegative(v, "initialMaxStreamDataUni");
         try {
             quiche_config_set_initial_max_stream_data_uni$handle.invokeExact(config, v);
         } catch (Throwable t) {
@@ -682,6 +715,8 @@ public final class QuicheBindings {
      * *config, uint64_t v)}
      */
     static void quiche_config_set_initial_max_streams_bidi(MemorySegment config, long v) {
+        checkNonNullPointer(config, "config");
+        checkNonNegative(v, "initialMaxStreamsBidi");
         try {
             quiche_config_set_initial_max_streams_bidi$handle.invokeExact(config, v);
         } catch (Throwable t) {
@@ -702,6 +737,8 @@ public final class QuicheBindings {
      * *config, uint64_t v)}
      */
     static void quiche_config_set_initial_max_streams_uni(MemorySegment config, long v) {
+        checkNonNullPointer(config, "config");
+        checkNonNegative(v, "initialMaxStreamsUni");
         try {
             quiche_config_set_initial_max_streams_uni$handle.invokeExact(config, v);
         } catch (Throwable t) {
@@ -730,6 +767,35 @@ public final class QuicheBindings {
 
 
     /**
+     * Returns whether a segment is Java {@code null} or has a native address of
+     * zero. Checking the address directly keeps the test independent of the
+     * segment's span and of FFM implementation equality details.
+     *
+     * @param segment The segment, possibly {@code null}
+     *
+     * @return {@code true} if the segment must not be dereferenced
+     */
+    private static boolean isNull(MemorySegment segment) {
+        return segment == null || segment.address() == 0;
+    }
+
+
+    /**
+     * Canonicalizes a pointer returned by a downcall to the standard NULL
+     * segment. This keeps pointer results consistent for callers and avoids
+     * propagating implementation-specific span representations.
+     *
+     * @param pointer The returned pointer
+     *
+     * @return {@code MemorySegment.NULL} for a null address, otherwise the
+     *         original segment
+     */
+    private static MemorySegment canonicalPointer(MemorySegment pointer) {
+        return isNull(pointer) ? MemorySegment.NULL : pointer;
+    }
+
+
+    /**
      * Validates that a Java segment is non-null, non-NULL and at least
      * {@code minBytes} long.
      *
@@ -740,7 +806,7 @@ public final class QuicheBindings {
      */
     private static void requireSegment(MemorySegment segment, long minBytes,
             String name) {
-        if (segment == null || segment.equals(MemorySegment.NULL) ||
+        if (isNull(segment) ||
                 segment.byteSize() < minBytes) {
             throw new IllegalArgumentException(name +
                     " must be a non-null segment of at least " + minBytes +
@@ -752,7 +818,9 @@ public final class QuicheBindings {
     /**
      * Validates the leading msghdr fields of a raw recvmsg/sendmsg call:
      * non-negative lengths and non-NULL pointers whenever a name, iovec array
-     * or control buffer is referenced.
+     * or control buffer is referenced. Each iovec is checked as well: a
+     * negative length or a NULL base with a positive length must not reach the
+     * kernel, where it would become an out-of-bounds native access.
      *
      * @param msg  The msghdr segment
      * @param name The parameter name for diagnostics
@@ -762,31 +830,73 @@ public final class QuicheBindings {
     private static void validateMsghdr(MemorySegment msg, String name) {
         requireSegment(msg, MSGHDR_LAYOUT.byteSize(), name);
         long iovlen = msg.get(ValueLayout.JAVA_LONG, MSGHDR_IOVLEN);
-        if (iovlen < 0) {
+        if (iovlen < 0 || iovlen > GSO_MAX_BATCH) {
             throw new IllegalArgumentException(name + " msg_iovlen " +
-                    iovlen + " is negative");
+                    iovlen + " is outside the binding's 0.." + GSO_MAX_BATCH +
+                    " iovec capacity");
         }
         if (iovlen > 0) {
-            checkNonNullPointer(msg.get(ValueLayout.ADDRESS, MSGHDR_IOV),
-                    name + ".msg_iov");
+            long iovBytes = iovlen * IOVEC_LAYOUT.byteSize();
+            MemorySegment iov = msg.get(ValueLayout.ADDRESS, MSGHDR_IOV);
+            checkPointerCapacity(iov, iovBytes, name + ".msg_iov");
+            if (iov.byteSize() == 0) {
+                // ADDRESS fields read from a struct are native pointers and
+                // therefore have no Java span. Give the iovec array a bounded
+                // view so its entries can be validated before the syscall.
+                iov = iov.reinterpret(iovBytes);
+            }
+            for (long i = 0; i < iovlen; i++) {
+                long offset = i * IOVEC_LAYOUT.byteSize();
+                long len = iov.get(ValueLayout.JAVA_LONG,
+                        offset + IOVEC_LEN);
+                if (len < 0) {
+                    throw new IllegalArgumentException(name + ".msg_iov[" + i +
+                            "].iov_len must be non-negative: " + len);
+                }
+                if (len > 0) {
+                    checkPointerCapacity(iov.get(ValueLayout.ADDRESS,
+                            offset + IOVEC_BASE), len,
+                            name + ".msg_iov[" + i + "].iov_base");
+                }
+            }
         }
         long controllen = msg.get(ValueLayout.JAVA_LONG, MSGHDR_CONTROLLEN);
-        if (controllen < 0) {
+        if (controllen < 0 || controllen > CMSG_SPACE) {
             throw new IllegalArgumentException(name + " msg_controllen " +
-                    controllen + " is negative");
+                    controllen + " is outside the binding's control-buffer capacity");
         }
         if (controllen > 0) {
-            checkNonNullPointer(msg.get(ValueLayout.ADDRESS, MSGHDR_CONTROL),
-                    name + ".msg_control");
+            checkPointerCapacity(msg.get(ValueLayout.ADDRESS, MSGHDR_CONTROL),
+                    controllen, name + ".msg_control");
         }
         int namelen = msg.get(ValueLayout.JAVA_INT, MSGHDR_NAMELEN);
-        if (namelen < 0) {
+        if (namelen < 0 || namelen > SOCKADDR_STORAGE_SIZE) {
             throw new IllegalArgumentException(name + " msg_namelen " +
-                    namelen + " is negative");
+                    namelen + " is outside the sockaddr storage capacity");
         }
         if (namelen > 0) {
-            checkNonNullPointer(msg.get(ValueLayout.ADDRESS, MSGHDR_NAME),
-                    name + ".msg_name");
+            checkPointerCapacity(msg.get(ValueLayout.ADDRESS, MSGHDR_NAME),
+                    namelen, name + ".msg_name");
+        }
+    }
+
+
+    /**
+     * Validates a native pointer and, when the FFM segment retains a Java
+     * span, the capacity needed by the native operation. Downcall-produced
+     * pointers have a zero Java span; their allocation is the caller's native
+     * contract and cannot be measured here.
+     *
+     * @param pointer  The native pointer
+     * @param required Required byte capacity
+     * @param name     The parameter name for the diagnostic
+     */
+    private static void checkPointerCapacity(MemorySegment pointer, long required,
+            String name) {
+        checkNonNullPointer(pointer, name);
+        if (pointer.byteSize() > 0 && required > pointer.byteSize()) {
+            throw new IllegalArgumentException(name + " requires " + required +
+                    " bytes but the segment holds " + pointer.byteSize());
         }
     }
 
@@ -801,8 +911,25 @@ public final class QuicheBindings {
      * @throws IllegalArgumentException If the pointer is null/NULL
      */
     private static void checkNonNullPointer(MemorySegment pointer, String name) {
-        if (pointer == null || pointer.equals(MemorySegment.NULL)) {
+        if (isNull(pointer)) {
             throw new IllegalArgumentException(name + " must be non-NULL");
+        }
+    }
+
+
+    /**
+     * Validates a Java signed value that is passed to a native unsigned
+     * parameter. A negative value would otherwise be sign-extended into a very
+     * large native value instead of being rejected by the binding.
+     *
+     * @param value The value to validate
+     * @param name  The parameter name for the diagnostic
+     * @throws IllegalArgumentException If the value is negative
+     */
+    private static void checkNonNegative(long value, String name) {
+        if (value < 0) {
+            throw new IllegalArgumentException(name + " must be non-negative: " +
+                    value);
         }
     }
 
@@ -818,13 +945,83 @@ public final class QuicheBindings {
      */
     private static void checkBuffer(MemorySegment segment, long length,
             String name) {
-        if (segment == null || segment.equals(MemorySegment.NULL)) {
+        if (isNull(segment)) {
             throw new IllegalArgumentException(name + " must be non-NULL");
         }
         if (length < 0 || length > segment.byteSize()) {
             throw new IllegalArgumentException(name + " length " + length +
                     " is outside the buffer size " + segment.byteSize());
         }
+    }
+
+
+    /**
+     * Validates a C string supplied to a native API. The segment must contain
+     * exactly one NUL terminator, as the final byte; an embedded NUL could make
+     * Java and native code operate on different pathnames.
+     *
+     * @param value The string segment
+     * @param name  The parameter name for the diagnostic
+     *
+     * @throws IllegalArgumentException If the segment is null, empty, or does
+     *                                  not have exactly one trailing NUL
+     */
+    private static void checkCString(MemorySegment value, String name) {
+        checkNonNullPointer(value, name);
+        long size = value.byteSize();
+        if (size == 0) {
+            throw new IllegalArgumentException(name +
+                    " must be a non-empty NUL-terminated string");
+        }
+        for (long i = 0; i < size; i++) {
+            if (value.get(ValueLayout.JAVA_BYTE, i) == 0) {
+                if (i != size - 1) {
+                    throw new IllegalArgumentException(name +
+                            " contains an embedded NUL");
+                }
+                validateUtf8(value, name);
+                return;
+            }
+        }
+        throw new IllegalArgumentException(name +
+                " is not NUL-terminated within its segment");
+    }
+
+
+    private static void validateUtf8(MemorySegment value, String name) {
+        try {
+            StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(value.asByteBuffer());
+        } catch (CharacterCodingException e) {
+            throw new IllegalArgumentException(name + " is not valid UTF-8", e);
+        }
+    }
+
+
+    /**
+     * Reads a native C string without allowing the scan to pass {@code maxBytes}.
+     * Native downcall results have no Java span, so the bounded reinterpretation
+     * is only a read bound; callers must still provide a valid native string.
+     *
+     * @param pointer  The native string pointer
+     * @param maxBytes Maximum number of bytes to inspect, including the NUL
+     *
+     * @return The string, or {@code null} for a NULL pointer or an unterminated
+     *         string within the bound
+     */
+    private static String readCString(MemorySegment pointer, long maxBytes) {
+        if (isNull(pointer) || maxBytes <= 0) {
+            return null;
+        }
+        MemorySegment bounded = pointer.reinterpret(maxBytes);
+        for (long i = 0; i < maxBytes; i++) {
+            if (bounded.get(ValueLayout.JAVA_BYTE, i) == 0) {
+                return bounded.getString(0);
+            }
+        }
+        return null;
     }
 
 
@@ -840,7 +1037,7 @@ public final class QuicheBindings {
      */
     private static void checkHeaderOutputBuffer(MemorySegment outBuf,
             MemorySegment capSeg, String name) {
-        if (outBuf == null || outBuf.equals(MemorySegment.NULL)) {
+        if (isNull(outBuf)) {
             throw new IllegalArgumentException(
                     name + " must be a non-NULL buffer");
         }
@@ -888,6 +1085,10 @@ public final class QuicheBindings {
         checkOutParam(dcidLen, 8, "dcidLen");
         checkOutParam(tokenLen, 8, "tokenLen");
         checkBuffer(buf, bufLen, "buf");
+        if (dcil < 0 || dcil > bufLen || dcil > MAX_WIRE_CID_LEN) {
+            throw new IllegalArgumentException("dcil " + dcil +
+                    " is outside the packet buffer or wire CID range");
+        }
         checkHeaderOutputBuffer(scid, scidLen, "scid");
         checkHeaderOutputBuffer(dcid, dcidLen, "dcid");
         checkHeaderOutputBuffer(token, tokenLen, "token");
@@ -937,6 +1138,10 @@ public final class QuicheBindings {
         checkBuffer(scid, scidLen, "scid");
         checkBuffer(dcid, dcidLen, "dcid");
         checkBuffer(out, outLen, "out");
+        if (scidLen > MAX_WIRE_CID_LEN || dcidLen > MAX_WIRE_CID_LEN) {
+            throw new IllegalArgumentException(
+                    "Connection IDs must fit the one-byte wire length");
+        }
         try {
             return (long) quiche_negotiate_version$handle.invokeExact(scid, scidLen,
                     dcid, dcidLen, out, outLen);
@@ -968,23 +1173,33 @@ public final class QuicheBindings {
             MemorySegment odcid, long odcidLen, MemorySegment local, int localLen,
             MemorySegment peer, int peerLen, MemorySegment config) {
         checkBuffer(scid, scidLen, "scid");
+        if (scidLen > QUICHE_MAX_CONN_ID_LEN) {
+            throw new IllegalArgumentException(
+                    "scid must not exceed " + QUICHE_MAX_CONN_ID_LEN + " bytes");
+        }
         if (odcid == null) {
             odcid = MemorySegment.NULL;
         }
-        if (odcid.equals(MemorySegment.NULL)) {
+        if (isNull(odcid)) {
             if (odcidLen != 0) {
                 throw new IllegalArgumentException(
                         "odcid is NULL but odcidLen is " + odcidLen);
             }
         } else {
             checkBuffer(odcid, odcidLen, "odcid");
+            if (odcidLen > QUICHE_MAX_CONN_ID_LEN) {
+                throw new IllegalArgumentException(
+                        "odcid must not exceed " + QUICHE_MAX_CONN_ID_LEN +
+                        " bytes");
+            }
         }
         requireSockaddrContract(local, localLen);
         requireSockaddrContract(peer, peerLen);
         checkNonNullPointer(config, "config");
         try {
-            return (MemorySegment) quiche_accept$handle.invokeExact(scid, scidLen,
-                    odcid, odcidLen, local, localLen, peer, peerLen, config);
+            return canonicalPointer((MemorySegment) quiche_accept$handle.invokeExact(
+                    scid, scidLen, odcid, odcidLen, local, localLen, peer, peerLen,
+                    config));
         } catch (Throwable t) {
             throw new AssertionError("should not reach here", t);
         }
@@ -1000,6 +1215,9 @@ public final class QuicheBindings {
      * {@code void quiche_conn_free(quiche_conn *conn)}
      */
     static void quiche_conn_free(MemorySegment conn) {
+        if (conn == null) {
+            conn = MemorySegment.NULL;
+        }
         try {
             quiche_conn_free$handle.invokeExact(conn);
         } catch (Throwable t) {
@@ -1021,8 +1239,11 @@ public final class QuicheBindings {
      */
     static long quiche_conn_recv(MemorySegment conn, MemorySegment buf, long bufLen,
             MemorySegment info) {
+        checkNonNullPointer(conn, "conn");
         checkBuffer(buf, bufLen, "buf");
         checkOutParam(info, RECV_INFO_SIZE, "info");
+        validateRecvInfoSockaddr(info, RECV_INFO_FROM, RECV_INFO_FROM_LEN, "from");
+        validateRecvInfoSockaddr(info, RECV_INFO_TO, RECV_INFO_TO_LEN, "to");
         try {
             return (long) quiche_conn_recv$handle.invokeExact(conn, buf, bufLen, info);
         } catch (Throwable t) {
@@ -1044,6 +1265,7 @@ public final class QuicheBindings {
      */
     static long quiche_conn_send(MemorySegment conn, MemorySegment out, long outLen,
             MemorySegment outInfo) {
+        checkNonNullPointer(conn, "conn");
         checkBuffer(out, outLen, "out");
         checkOutParam(outInfo, SEND_INFO_SIZE, "outInfo");
         try {
@@ -1066,6 +1288,7 @@ public final class QuicheBindings {
      * *conn)}
      */
     static long quiche_conn_max_send_udp_payload_size(MemorySegment conn) {
+        checkNonNullPointer(conn, "conn");
         try {
             return (long) quiche_conn_max_send_udp_payload_size$handle.invokeExact(conn);
         } catch (Throwable t) {
@@ -1086,6 +1309,7 @@ public final class QuicheBindings {
      * {@code bool quiche_conn_is_established(const quiche_conn *conn)}
      */
     static boolean quiche_conn_is_established(MemorySegment conn) {
+        checkNonNullPointer(conn, "conn");
         try {
             return (boolean) quiche_conn_is_established$handle.invokeExact(conn);
         } catch (Throwable t) {
@@ -1104,6 +1328,7 @@ public final class QuicheBindings {
      * {@code bool quiche_conn_is_closed(const quiche_conn *conn)}
      */
     static boolean quiche_conn_is_closed(MemorySegment conn) {
+        checkNonNullPointer(conn, "conn");
         try {
             return (boolean) quiche_conn_is_closed$handle.invokeExact(conn);
         } catch (Throwable t) {
@@ -1122,6 +1347,7 @@ public final class QuicheBindings {
      * {@code bool quiche_conn_is_draining(const quiche_conn *conn)}
      */
     static boolean quiche_conn_is_draining(MemorySegment conn) {
+        checkNonNullPointer(conn, "conn");
         try {
             return (boolean) quiche_conn_is_draining$handle.invokeExact(conn);
         } catch (Throwable t) {
@@ -1149,6 +1375,7 @@ public final class QuicheBindings {
      * timer, not an error.
      */
     static long quiche_conn_timeout_as_millis(MemorySegment conn) {
+        checkNonNullPointer(conn, "conn");
         try {
             return (long) quiche_conn_timeout_as_millis$handle.invokeExact(conn);
         } catch (Throwable t) {
@@ -1166,6 +1393,7 @@ public final class QuicheBindings {
      * {@code void quiche_conn_on_timeout(quiche_conn *conn)}
      */
     static void quiche_conn_on_timeout(MemorySegment conn) {
+        checkNonNullPointer(conn, "conn");
         try {
             quiche_conn_on_timeout$handle.invokeExact(conn);
         } catch (Throwable t) {
@@ -1192,7 +1420,7 @@ public final class QuicheBindings {
         if (reason == null) {
             reason = MemorySegment.NULL;
         }
-        if (reason.equals(MemorySegment.NULL)) {
+        if (isNull(reason)) {
             if (reasonLen != 0) {
                 throw new IllegalArgumentException(
                         "NULL reason requires reasonLen == 0, got " + reasonLen);
@@ -1225,6 +1453,7 @@ public final class QuicheBindings {
      */
     static boolean quiche_conn_peer_error(MemorySegment conn, MemorySegment isApp,
             MemorySegment errorCode, MemorySegment reason, MemorySegment reasonLen) {
+        checkNonNullPointer(conn, "conn");
         checkOutParam(isApp, 1, "isApp");
         checkOutParam(errorCode, 8, "errorCode");
         checkOutParam(reason, 8, "reason");
@@ -1254,6 +1483,7 @@ public final class QuicheBindings {
      */
     static boolean quiche_conn_local_error(MemorySegment conn, MemorySegment isApp,
             MemorySegment errorCode, MemorySegment reason, MemorySegment reasonLen) {
+        checkNonNullPointer(conn, "conn");
         checkOutParam(isApp, 1, "isApp");
         checkOutParam(errorCode, 8, "errorCode");
         checkOutParam(reason, 8, "reason");
@@ -1280,6 +1510,7 @@ public final class QuicheBindings {
      */
     static void quiche_conn_application_proto(MemorySegment conn, MemorySegment out,
             MemorySegment outLen) {
+        checkNonNullPointer(conn, "conn");
         checkOutParam(out, 8, "out");
         checkOutParam(outLen, 8, "outLen");
         try {
@@ -1303,6 +1534,7 @@ public final class QuicheBindings {
      */
     static void quiche_conn_server_name(MemorySegment conn, MemorySegment out,
             MemorySegment outLen) {
+        checkNonNullPointer(conn, "conn");
         checkOutParam(out, 8, "out");
         checkOutParam(outLen, 8, "outLen");
         try {
@@ -1331,6 +1563,7 @@ public final class QuicheBindings {
      */
     static void quiche_conn_peer_cert(MemorySegment conn, MemorySegment out,
             MemorySegment outLen) {
+        checkNonNullPointer(conn, "conn");
         checkOutParam(out, 8, "out");
         checkOutParam(outLen, 8, "outLen");
         try {
@@ -1357,28 +1590,32 @@ public final class QuicheBindings {
      * uint64_t *scid_seq)}
      * <p>
      * quiche reads exactly 16 bytes from {@code resetToken} (the C API exposes
-     * no length parameter), so it must point to a 16-byte buffer and never be
-     * {@code NULL}; a shorter buffer is an out-of-bounds native read.
+     * no length parameter), so it must point to a buffer of at least 16 bytes
+     * and never be {@code NULL}; a shorter buffer is an out-of-bounds native
+     * read. {@code scidLen} must be positive and {@code scid} must be non-NULL
+     * with at least {@code scidLen} bytes. {@code scidSeqOut} must be a non-NULL
+     * buffer of at least 8 bytes for quiche's {@code uint64_t} result.
      */
     static int quiche_conn_new_scid(MemorySegment conn, MemorySegment scid,
             long scidLen, MemorySegment resetToken, boolean retireIfNeeded,
             MemorySegment scidSeqOut) {
-        if (resetToken == null || resetToken.equals(MemorySegment.NULL) ||
+        checkNonNullPointer(conn, "conn");
+        if (isNull(resetToken) ||
                 resetToken.byteSize() < 16) {
             throw new IllegalArgumentException(
-                    "resetToken must be a 16-byte buffer");
+                    "resetToken must be a non-NULL buffer of at least 16 bytes");
         }
         // quiche reads scid_len bytes from scid (slice::from_raw_parts), so a
         // shorter buffer would be an out-of-bounds native read.
-        if (scid == null || scid.equals(MemorySegment.NULL) ||
-                scidLen <= 0 || scid.byteSize() < scidLen) {
-            throw new IllegalArgumentException(
-                    "scid must be a non-NULL buffer of at least scid_len bytes");
+        if (isNull(scid) || scidLen <= 0 ||
+                scidLen > QUICHE_MAX_CONN_ID_LEN || scid.byteSize() < scidLen) {
+            throw new IllegalArgumentException("scid must be a non-NULL buffer " +
+                    "containing 1.." + QUICHE_MAX_CONN_ID_LEN + " bytes");
         }
         // quiche writes a uint64_t through scidSeqOut without a length; a
         // shorter or NULL buffer is an out-of-bounds native write. Validate the
         // write target like the two read inputs above.
-        if (scidSeqOut == null || scidSeqOut.equals(MemorySegment.NULL) ||
+        if (isNull(scidSeqOut) ||
                 scidSeqOut.byteSize() < 8) {
             throw new IllegalArgumentException(
                     "scidSeqOut must be a non-NULL 8-byte buffer");
@@ -1402,6 +1639,7 @@ public final class QuicheBindings {
      * {@code size_t quiche_conn_retired_scids(const quiche_conn *conn)}
      */
     static long quiche_conn_retired_scids(MemorySegment conn) {
+        checkNonNullPointer(conn, "conn");
         try {
             return (long) quiche_conn_retired_scids$handle.invokeExact(conn);
         } catch (Throwable t) {
@@ -1422,8 +1660,10 @@ public final class QuicheBindings {
      * quiche_conn *conn)}
      */
     static MemorySegment quiche_conn_retired_scid_iter(MemorySegment conn) {
+        checkNonNullPointer(conn, "conn");
         try {
-            return (MemorySegment) quiche_conn_retired_scid_iter$handle.invokeExact(conn);
+            return canonicalPointer(
+                    (MemorySegment) quiche_conn_retired_scid_iter$handle.invokeExact(conn));
         } catch (Throwable t) {
             throw new AssertionError("should not reach here", t);
         }
@@ -1444,6 +1684,7 @@ public final class QuicheBindings {
      */
     static boolean quiche_connection_id_iter_next(MemorySegment iter,
             MemorySegment out, MemorySegment outLen) {
+        checkNonNullPointer(iter, "iter");
         checkOutParam(out, 8, "out");
         checkOutParam(outLen, 8, "outLen");
         try {
@@ -1467,6 +1708,9 @@ public final class QuicheBindings {
      * quiche_connection_id_iter *iter)}
      */
     static void quiche_connection_id_iter_free(MemorySegment iter) {
+        if (iter == null) {
+            iter = MemorySegment.NULL;
+        }
         try {
             quiche_connection_id_iter_free$handle.invokeExact(iter);
         } catch (Throwable t) {
@@ -1493,6 +1737,7 @@ public final class QuicheBindings {
      */
     static long quiche_conn_stream_recv(MemorySegment conn, long streamId,
             MemorySegment out, long bufLen, MemorySegment fin, MemorySegment errorCode) {
+        checkNonNullPointer(conn, "conn");
         checkBuffer(out, bufLen, "out");
         checkOutParam(fin, 1, "fin");
         checkOutParam(errorCode, 8, "errorCode");
@@ -1518,15 +1763,24 @@ public final class QuicheBindings {
      * {@code ssize_t quiche_conn_stream_send(quiche_conn *conn, uint64_t
      * stream_id, const uint8_t *buf, size_t buf_len, bool fin, uint64_t
      * *out_error_code)}
+     * <p>
+     * A NULL buffer is accepted only with {@code bufLen == 0}; a non-NULL
+     * buffer must cover the complete {@code bufLen}.
      */
     static long quiche_conn_stream_send(MemorySegment conn, long streamId,
             MemorySegment buf, long bufLen, boolean fin, MemorySegment errorCode) {
+        checkNonNullPointer(conn, "conn");
         if (buf == null) {
             buf = MemorySegment.NULL;
         }
-        if (bufLen < 0 || bufLen > buf.byteSize()) {
-            throw new IllegalArgumentException("bufLen " + bufLen +
-                    " is outside the buffer size " + buf.byteSize());
+        if (isNull(buf)) {
+            if (bufLen != 0) {
+                throw new IllegalArgumentException(
+                        "buf is NULL but bufLen is " + bufLen);
+            }
+            buf = MemorySegment.NULL;
+        } else {
+            checkBuffer(buf, bufLen, "buf");
         }
         checkOutParam(errorCode, 8, "errorCode");
         try {
@@ -1552,6 +1806,13 @@ public final class QuicheBindings {
      */
     static int quiche_conn_stream_shutdown(MemorySegment conn, long streamId,
             int direction, long err) {
+        checkNonNullPointer(conn, "conn");
+        if (direction != QUICHE_SHUTDOWN_READ &&
+                direction != QUICHE_SHUTDOWN_WRITE) {
+            throw new IllegalArgumentException(
+                    "direction must be QUICHE_SHUTDOWN_READ or QUICHE_SHUTDOWN_WRITE: " +
+                    direction);
+        }
         try {
             return (int) quiche_conn_stream_shutdown$handle.invokeExact(conn, streamId,
                     direction, err);
@@ -1573,6 +1834,7 @@ public final class QuicheBindings {
      * stream_id)}
      */
     static long quiche_conn_stream_capacity(MemorySegment conn, long streamId) {
+        checkNonNullPointer(conn, "conn");
         try {
             return (long) quiche_conn_stream_capacity$handle.invokeExact(conn, streamId);
         } catch (Throwable t) {
@@ -1593,6 +1855,7 @@ public final class QuicheBindings {
      * uint64_t stream_id)}
      */
     static boolean quiche_conn_stream_readable(MemorySegment conn, long streamId) {
+        checkNonNullPointer(conn, "conn");
         try {
             return (boolean) quiche_conn_stream_readable$handle.invokeExact(conn, streamId);
         } catch (Throwable t) {
@@ -1611,6 +1874,7 @@ public final class QuicheBindings {
      * {@code int64_t quiche_conn_stream_readable_next(quiche_conn *conn)}
      */
     static long quiche_conn_stream_readable_next(MemorySegment conn) {
+        checkNonNullPointer(conn, "conn");
         try {
             return (long) quiche_conn_stream_readable_next$handle.invokeExact(conn);
         } catch (Throwable t) {
@@ -1629,6 +1893,7 @@ public final class QuicheBindings {
      * {@code int64_t quiche_conn_stream_writable_next(quiche_conn *conn)}
      */
     static long quiche_conn_stream_writable_next(MemorySegment conn) {
+        checkNonNullPointer(conn, "conn");
         try {
             return (long) quiche_conn_stream_writable_next$handle.invokeExact(conn);
         } catch (Throwable t) {
@@ -1649,6 +1914,7 @@ public final class QuicheBindings {
      * uint64_t stream_id)}
      */
     static boolean quiche_conn_stream_finished(MemorySegment conn, long streamId) {
+        checkNonNullPointer(conn, "conn");
         try {
             return (boolean) quiche_conn_stream_finished$handle.invokeExact(conn, streamId);
         } catch (Throwable t) {
@@ -1664,10 +1930,10 @@ public final class QuicheBindings {
      * alignment padding after each socklen_t.
      */
     static final MemoryLayout RECV_INFO_LAYOUT = MemoryLayout.structLayout(
-            ValueLayout.ADDRESS.withName("from"),
+            addressLayout(ValueLayout.ADDRESS.byteSize()).withName("from"),
             ValueLayout.JAVA_INT.withName("from_len"),
             MemoryLayout.paddingLayout(4),
-            ValueLayout.ADDRESS.withName("to"),
+            addressLayout(ValueLayout.ADDRESS.byteSize()).withName("to"),
             ValueLayout.JAVA_INT.withName("to_len"),
             MemoryLayout.paddingLayout(4)).withName("quiche_recv_info");
 
@@ -1736,8 +2002,9 @@ public final class QuicheBindings {
     /**
      * {@code struct mmsghdr} (Linux LP64): a {@code struct msghdr} followed
      * by an {@code unsigned int msg_len}, into which {@code recvmmsg} stores
-     * the received byte count of the slot's message, and padding to a
-     * 64-byte boundary. A slot's message is the same content a single
+     * the received byte count of the slot's message, and four bytes of padding
+     * to satisfy 8-byte alignment and give the slot a 64-byte stride. A slot's
+     * message is the same content a single
      * {@code recvmsg} would deliver, GRO coalescing included, so the
      * {@code MSGHDR_*} offsets apply unchanged to a slot's leading bytes.
      */
@@ -1847,6 +2114,10 @@ public final class QuicheBindings {
      * @return The total space required, including alignment padding
      */
     static long cmsgSpace(long dataLen) {
+        if (dataLen < 0 || dataLen > Long.MAX_VALUE - CMSG_HEADER_SIZE - 7) {
+            throw new IllegalArgumentException("Invalid control-message payload length: " +
+                    dataLen);
+        }
         return (CMSG_HEADER_SIZE + dataLen + 7) & ~7L;
     }
 
@@ -1952,7 +2223,7 @@ public final class QuicheBindings {
      * *addrlen)}
      */
     static int getsockname(int sockfd, MemorySegment addr, MemorySegment addrlen) {
-        if (addr == null || addr.equals(MemorySegment.NULL)) {
+        if (isNull(addr)) {
             throw new IllegalArgumentException("addr must be non-NULL");
         }
         requireSegment(addrlen, 4, "addrlen");
@@ -2019,7 +2290,8 @@ public final class QuicheBindings {
      */
     static MemorySegment errno_location() {
         try {
-            return (MemorySegment) errno_location$handle.invokeExact();
+            return canonicalPointer(
+                    (MemorySegment) errno_location$handle.invokeExact());
         } catch (Throwable t) {
             throw new AssertionError("should not reach here", t);
         }
@@ -2031,7 +2303,9 @@ public final class QuicheBindings {
      * @return The errno value
      */
     static int errno() {
-        return errno_location().reinterpret(4).get(ValueLayout.JAVA_INT, 0);
+        MemorySegment pointer = errno_location();
+        checkNonNullPointer(pointer, "errno location");
+        return pointer.reinterpret(4).get(ValueLayout.JAVA_INT, 0);
     }
 
     /**
@@ -2046,7 +2320,7 @@ public final class QuicheBindings {
     static String strerror(int errnum) {
         try {
             MemorySegment s = (MemorySegment) strerror$handle.invokeExact(errnum);
-            return s.equals(MemorySegment.NULL) ? null : s.reinterpret(4096).getString(0);
+            return readCString(s, 4096);
         } catch (Throwable t) {
             throw new AssertionError("should not reach here", t);
         }
@@ -2066,7 +2340,7 @@ public final class QuicheBindings {
             throw new IllegalArgumentException(
                     "nfds must be non-negative: " + nfds);
         }
-        if (fds == null || fds.equals(MemorySegment.NULL)) {
+        if (isNull(fds)) {
             throw new IllegalArgumentException("fds must be non-NULL");
         }
         if (nfds > fds.byteSize() / 8L) {
@@ -2192,7 +2466,7 @@ public final class QuicheBindings {
      * non-blocking socket the call takes what is queued (at least one
      * message, or {@code EAGAIN} when nothing is).
      *
-     * @return Message count (1 to {@code vlen}), or -1 with errno set
+     * @return Message count (0 to {@code vlen}), or -1 with errno set
      */
     static int recvmmsg(int sockfd, MemorySegment msgvec, int vlen, int flags) {
         if (vlen < 0) {
@@ -2200,6 +2474,11 @@ public final class QuicheBindings {
                     "vlen must be non-negative: " + vlen);
         }
         requireSegment(msgvec, (long) vlen * MMSGHDR_SIZE, "msgvec");
+        for (int i = 0; i < vlen; i++) {
+            MemorySegment hdr = msgvec.asSlice((long) i * MMSGHDR_SIZE,
+                    MSGHDR_LAYOUT.byteSize());
+            validateMsghdr(hdr, "msgvec[" + i + "]");
+        }
         try {
             return (int) recvmmsg$handle.invokeExact(sockfd, msgvec, vlen, flags,
                     MemorySegment.NULL);
@@ -2296,6 +2575,7 @@ public final class QuicheBindings {
      * @param operation The receive call name for the diagnostic
      */
     static void checkReceiveFlags(MemorySegment msg, String operation) {
+        requireSegment(msg, MSGHDR_LAYOUT.byteSize(), "msg");
         int flags = msg.get(ValueLayout.JAVA_INT, MSGHDR_FLAGS);
         if ((flags & (MSG_CTRUNC | MSG_TRUNC)) != 0) {
             if (log.isDebugEnabled()) {
@@ -2325,7 +2605,7 @@ public final class QuicheBindings {
      */
     static void parseRecvCmsgs(MemorySegment cbuf, long controllen,
             MemorySegment to, MemorySegment toLenOut, int[] groSegOut) {
-        if (cbuf == null || cbuf.equals(MemorySegment.NULL)) {
+        if (isNull(cbuf)) {
             throw new IllegalArgumentException("cbuf must be non-NULL");
         }
         if (controllen < 0 || controllen > cbuf.byteSize()) {
@@ -2341,7 +2621,7 @@ public final class QuicheBindings {
         groSegOut[0] = 0;
         toLenOut.set(ValueLayout.JAVA_INT, 0, 0);
         long off = 0;
-        while (off + CMSG_HEADER_SIZE <= controllen) {
+        while (off <= controllen && controllen - off >= CMSG_HEADER_SIZE) {
             long cmsgLen = cbuf.get(ValueLayout.JAVA_LONG, off);
             // Validate against the remaining space without adding: cmsgLen is
             // signed kernel data, and 'off + cmsgLen' can wrap negative for a
@@ -2396,7 +2676,14 @@ public final class QuicheBindings {
                             off + CMSG_DATA_OFFSET) & 0xFFFF;
                 }
             }
-            off += (cmsgLen + 7) & ~7L;
+            if (cmsgLen > Long.MAX_VALUE - 7) {
+                break;
+            }
+            long aligned = (cmsgLen + 7) & ~7L;
+            if (aligned > controllen - off) {
+                break;
+            }
+            off += aligned;
         }
     }
 
@@ -2410,7 +2697,8 @@ public final class QuicheBindings {
      * @param bufLen  The number of bytes to send
      * @param to      Destination sockaddr
      * @param toLen   Destination sockaddr length
-     * @param from    Source sockaddr, or {@code null} / NULL to let the
+     * @param from    Source sockaddr storage (at least 16 bytes for IPv4 or
+     *                28 bytes for IPv6), or {@code null} / NULL to let the
      *                kernel choose
      * @param scratch Poll-thread-confined scratch block (SCRATCH_SIZE bytes);
      *                may come from a shared arena and must only be accessed
@@ -2426,8 +2714,8 @@ public final class QuicheBindings {
         checkBuffer(buf, bufLen, "buf");
         requireSegment(scratch, SCRATCH_SIZE, "scratch");
         requireSendSockaddr(to, toLen, "to");
-        if (from != null && !from.equals(MemorySegment.NULL)) {
-            requireSegment(from, 28, "from");
+        if (!isNull(from)) {
+            requirePktinfoSockaddr(from);
         }
         MemorySegment msg = scratch.asSlice(SCRATCH_MSGHDR, MSGHDR_LAYOUT.byteSize());
         MemorySegment iov = scratch.asSlice(SCRATCH_IOV, IOVEC_LAYOUT.byteSize());
@@ -2445,7 +2733,7 @@ public final class QuicheBindings {
         msg.set(ValueLayout.JAVA_LONG, MSGHDR_CONTROLLEN, 0);
         msg.set(ValueLayout.JAVA_INT, MSGHDR_FLAGS, 0);
 
-        if (from != null && !from.equals(MemorySegment.NULL)) {
+        if (!isNull(from)) {
             long ctl = writePktinfoCmsg(cbuf, 0, from);
             if (ctl > 0) {
                 msg.set(ValueLayout.ADDRESS, MSGHDR_CONTROL, cbuf);
@@ -2453,6 +2741,22 @@ public final class QuicheBindings {
             }
         }
         return sendmsg(fd, msg, 0);
+    }
+
+
+    /**
+     * Validates the storage needed by {@link #writePktinfoCmsg}. IPv4 needs
+     * the 16-byte {@code sockaddr_in}, IPv6 needs the 28-byte
+     * {@code sockaddr_in6}; an unknown family is left for the writer to ignore.
+     */
+    private static void requirePktinfoSockaddr(MemorySegment from) {
+        requireSegment(from, 2, "from");
+        short family = from.get(ValueLayout.JAVA_SHORT, 0);
+        if (family == AF_INET) {
+            requireSegment(from, 16, "from");
+        } else if (family == AF_INET6) {
+            requireSegment(from, 28, "from");
+        }
     }
 
 
@@ -2515,7 +2819,8 @@ public final class QuicheBindings {
      * @param segSize  The shared segment size (packet 0's length)
      * @param to       Destination sockaddr
      * @param toLen    Destination sockaddr length
-     * @param from     Source sockaddr to pin, or {@code null}
+     * @param from     Source sockaddr storage to pin (at least 16 bytes for
+     *                 IPv4 or 28 bytes for IPv6), or {@code null}
      * @param scratch  Poll-thread-confined batch scratch block
      *                 (BATCH_SCRATCH_SIZE bytes); may come from a shared arena
      *                 and must only be accessed under the endpoint's
@@ -2526,13 +2831,13 @@ public final class QuicheBindings {
     static long sendSegmentedDatagram(int fd, MemorySegment base, int[] lens,
             int count, int stride, int segSize, MemorySegment to, int toLen,
             MemorySegment from, MemorySegment scratch) {
-        if (base == null || base.equals(MemorySegment.NULL)) {
+        if (isNull(base)) {
             throw new IllegalArgumentException("base must be non-NULL");
         }
         requireSegment(scratch, BATCH_SCRATCH_SIZE, "scratch");
         requireSendSockaddr(to, toLen, "to");
-        if (from != null && !from.equals(MemorySegment.NULL)) {
-            requireSegment(from, 28, "from");
+        if (!isNull(from)) {
+            requirePktinfoSockaddr(from);
         }
         // Defend the documented batch preconditions: an over-large count would
         // write iovecs past the batch scratch, and a zero count would issue a
@@ -2567,7 +2872,7 @@ public final class QuicheBindings {
             // The kernel dereferences len bytes from each iov_base, so the
             // packet must fit inside the staging region; otherwise a caller
             // regression becomes a native over-read on the wire.
-            if (len < 0 || slot + len > baseSize) {
+            if (len < 0 || slot > baseSize || len > baseSize - slot) {
                 throw new IllegalArgumentException("packet " + i +
                         " length " + len + " does not fit the staging region");
             }
@@ -2588,9 +2893,9 @@ public final class QuicheBindings {
                         segSize + " for a segmented batch");
             }
             iovs.set(ValueLayout.ADDRESS, i * IOVEC_LAYOUT.byteSize() + IOVEC_BASE,
-                    base.asSlice(slot));
+                    base.asSlice(slot, len));
             iovs.set(ValueLayout.JAVA_LONG, i * IOVEC_LAYOUT.byteSize() + IOVEC_LEN,
-                    lens[i]);
+                    len);
         }
 
         msg.fill((byte) 0);
@@ -2600,7 +2905,7 @@ public final class QuicheBindings {
         msg.set(ValueLayout.JAVA_LONG, MSGHDR_IOVLEN, count);
 
         long ctl = 0;
-        if (from != null && !from.equals(MemorySegment.NULL)) {
+        if (!isNull(from)) {
             ctl += writePktinfoCmsg(cbuf, ctl, from);
         }
         // UDP_SEGMENT cmsg: the kernel wants the segment size as a __u16 in
@@ -2629,6 +2934,10 @@ public final class QuicheBindings {
      * @return The written sockaddr length (16 or 28)
      */
     static int fillSockaddr(MemorySegment sa, InetSocketAddress addr) {
+        requireSegment(sa, 28, "sa");
+        if (addr == null) {
+            throw new IllegalArgumentException("addr must be non-null");
+        }
         InetAddress a = addr.getAddress();
         if (a == null) {
             throw new IllegalArgumentException(
@@ -2672,15 +2981,18 @@ public final class QuicheBindings {
      * @param len The sockaddr length
      *
      * @return The address, or {@code null} if the sockaddr is null/NULL, the
-     *         length is below the 4-byte family/port prefix, the family is
+     *         segment or length is below the 4-byte family/port prefix, the
+     *         segment is shorter than the advertised length, the family is
      *         unknown, or the length is below the family's exact minimum
      *         (16 bytes for AF_INET, 28 for AF_INET6)
      */
     static InetSocketAddress readSockaddr(MemorySegment sa, int len) {
-        if (sa == null || sa.equals(MemorySegment.NULL) || len < 4) {
+        if (isNull(sa) || len < 4 ||
+                sa.byteSize() < 4 || sa.byteSize() < len) {
             // Both sockaddr_in family/port fields and sockaddr_in6 require at
             // least the 4-byte family/port prefix; shorter values cannot be
-            // parsed safely.
+            // parsed safely. The segment must also contain the advertised
+            // length so a malformed length cannot make the reads out of bounds.
             return null;
         }
         short family = sa.get(ValueLayout.JAVA_SHORT, 0);
@@ -2752,14 +3064,17 @@ public final class QuicheBindings {
      *
      * @param sa The sockaddr
      *
-     * @return 16 (IPv4), 28 (IPv6) or 0 (unknown)
+     * @return 16 (IPv4), 28 (IPv6) or 0 (null, too short or unknown)
      */
     static int sockaddrLength(MemorySegment sa) {
+        if (isNull(sa) || sa.byteSize() < 2) {
+            return 0;
+        }
         short family = sa.get(ValueLayout.JAVA_SHORT, 0);
-        if (family == AF_INET) {
+        if (family == AF_INET && sa.byteSize() >= 16) {
             return 16;
         }
-        if (family == AF_INET6) {
+        if (family == AF_INET6 && sa.byteSize() >= 28) {
             return 28;
         }
         return 0;
@@ -2780,7 +3095,7 @@ public final class QuicheBindings {
      */
     private static void requireSendSockaddr(MemorySegment sa, int len,
             String name) {
-        if (sa == null || sa.equals(MemorySegment.NULL)) {
+        if (isNull(sa)) {
             throw new IllegalArgumentException(
                     name + " sockaddr must be non-NULL");
         }
@@ -2803,13 +3118,15 @@ public final class QuicheBindings {
      * length (16 for {@code sockaddr_in}, 28 for {@code sockaddr_in6}) and
      * reaches {@code unimplemented!()} for any other family (quiche 0.30.1
      * src/ffi.rs) - a violation never returns from the native call, it
-     * panics and aborts the JVM from the poll thread. Every sockaddr/length
-     * pair crossing into a quiche call is checked here first so a future
-     * producer regression (a partial length, a foreign family, a length
+     * panics and aborts the JVM from the poll thread. Direct sockaddr
+     * parameters and the sockaddr/length pairs embedded in
+     * {@code quiche_recv_info} are checked here before the native call, so a
+     * future producer regression (a partial length, a foreign family, a length
      * that no longer matches the stored family) surfaces as an ordinary
-     * catchable Java exception instead of a dead process. The expected
-     * length is re-derived from the stored family here - deliberately not
-     * via {@link #sockaddrLength(MemorySegment)} - so a regression in that
+     * catchable Java exception instead of a dead process. For {@code recv_info},
+     * the native pointer is reinterpreted for the stored length first. The
+     * expected length is re-derived from the stored family here - deliberately
+     * not via {@link #sockaddrLength(MemorySegment)} - so a regression in that
      * helper cannot certify its own mistake.
      *
      * @param sa  The sockaddr about to be passed to quiche
@@ -2821,7 +3138,7 @@ public final class QuicheBindings {
      */
     static void requireSockaddrContract(MemorySegment sa, int len) {
         int expected;
-        if (sa == null || sa.equals(MemorySegment.NULL)) {
+        if (isNull(sa)) {
             // No bound quiche entry point tolerates a NULL sockaddr:
             // quiche_accept and quiche_conn_recv convert both addresses with
             // the non-optional std_addr_from_c, which dereferences the stored
@@ -2859,6 +3176,27 @@ public final class QuicheBindings {
         }
     }
 
+
+    /**
+     * Validates one sockaddr/length pair stored in a {@code quiche_recv_info}.
+     * The pointer read from the struct has no Java span, so it is reinterpreted
+     * for the stored length before applying the same contract used by the
+     * direct sockaddr parameters.
+     */
+    private static void validateRecvInfoSockaddr(MemorySegment info,
+            long pointerOffset, long lengthOffset, String name) {
+        int len = info.get(ValueLayout.JAVA_INT, lengthOffset);
+        MemorySegment sa = info.get(ValueLayout.ADDRESS, pointerOffset);
+        if (isNull(sa)) {
+            throw new IllegalArgumentException(name + " sockaddr must be non-NULL");
+        }
+        if (len != 16 && len != 28) {
+            throw new IllegalArgumentException(name +
+                    " sockaddr length must be 16 or 28: " + len);
+        }
+        requireSockaddrContract(sa.reinterpret(len), len);
+    }
+
     // -------------------------------------------------- Helpers
 
     private static MethodHandle createHandle(String symbol, FunctionDescriptor desc) {
@@ -2867,11 +3205,13 @@ public final class QuicheBindings {
                     .orElseThrow(() -> new UnsatisfiedLinkError(
                             "unresolved quiche symbol: " + symbol));
             return Linker.nativeLinker().downcallHandle(addr, desc);
-        } catch (Throwable e) {
+        } catch (LinkageError | RuntimeException e) {
             // The bind attempt itself is the availability probe: record the
-            // failure so SYMBOLS_AVAILABLE turns false at the end of static
-            // initialisation (see the field's javadoc). A failed library
-            // load surfaces here too (QUICHE_LOOKUP is null).
+            // failure so SYMBOLS_AVAILABLE turns false when the availability
+            // static initialiser runs after all handles have been bound (see
+            // the field's javadoc). A failed library load surfaces here too
+            // (QUICHE_LOOKUP is null). VM errors are not converted into a
+            // missing-symbol verdict.
             MISSING_SYMBOLS.add(symbol);
             return null;
         }
@@ -2900,7 +3240,7 @@ public final class QuicheBindings {
                     .orElseThrow(() -> new UnsatisfiedLinkError(
                             "unresolved libc symbol: " + symbol));
             return Linker.nativeLinker().downcallHandle(addr, desc);
-        } catch (Throwable e) {
+        } catch (LinkageError | RuntimeException e) {
             // See createHandle(): the bind attempt is the availability probe.
             if (required) {
                 MISSING_SYMBOLS.add(symbol);

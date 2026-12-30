@@ -28,6 +28,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 import org.apache.juli.logging.Log;
@@ -51,8 +52,9 @@ import org.apache.tomcat.util.res.StringManager;
  * only by {@link #free()}. The collection structure is immutable, but the
  * {@link CertificateEntry#chain} array is a mutable Java-side view (see its
  * documentation). The pre-shared-key selectors are not deep snapshots: they
- * copy the identity-to-object map but read the key/digest live from the
- * {@code SSLHostConfigPreSharedKey} at handshake time. There is no JMX write
+ * build an identity-to-object map referencing the live
+ * {@code SSLHostConfigPreSharedKey} objects and read the key/digest live from
+ * those objects at handshake time. There is no JMX write
  * path for the PSK objects and their fields are not volatile, so a PSK
  * changed at runtime is not guaranteed to be visible to the poll thread: a
  * PSK change requires a certificate/configuration reload to rebuild the
@@ -66,6 +68,12 @@ import org.apache.tomcat.util.res.StringManager;
  * shutdown). The endpoint's SNI callback applies the certificates of the host
  * matching the negotiated server name to each incoming connection from the
  * current snapshot.
+ * <p>
+ * The native {@code SSL_CTX} is shared by all hosts and applies the default
+ * host's TLS 1.3 cipher suites. A different per-host cipher-suite policy or an
+ * explicitly configured named-group restriction is rejected while building
+ * the snapshot; the transport does not silently substitute another host's
+ * policy or OpenSSL's default groups.
  * <p>
  * A host that configures both certificates and pre-shared keys is rejected if
  * none of its certificates can be loaded, so its authentication mode cannot
@@ -154,7 +162,8 @@ public class QuicCertConfig {
     /**
      * Arena owning the DER staging allocations of this snapshot. The native
      * X.509 and private-key objects are allocated on the OpenSSL heap and are
-     * released by {@link #free()}, not by closing this arena.
+     * released by {@link #free()}, which also closes this arena when the
+     * snapshot is discarded.
      */
     public final Arena arena;
 
@@ -233,16 +242,20 @@ public class QuicCertConfig {
      * <p>
      * Individual certificate <em>load</em> failures are logged and skipped,
      * while a certificate/key pair validation failure rejects the entry and
-     * therefore fails the build. A host without certificates is accepted when
-     * it is pre-shared-key-only. A host that configures both certificates and
+     * therefore fails the build. A different per-host TLS 1.3 cipher-suite
+     * policy or an explicit named-group restriction also fails the build,
+     * because the shared native context cannot honour it. A host without
+     * certificates is accepted when it is pre-shared-key-only. A host that
+     * configures both certificates and
      * pre-shared keys but whose certificates all fail to load is rejected (the
      * build fails), because serving it would silently change its authentication
      * mode to pre-shared-key-only. A host that configures neither a loadable
      * certificate nor pre-shared keys also rejects the whole build. The method
      * returns {@code null} (after logging the specific error) when the build
-     * cannot produce a usable snapshot; fatal {@link Error}s (for example
-     * generated-binding AssertionError/LinkageError or VirtualMachineError)
-     * propagate even when the return-null path is selected.
+     * cannot produce a usable snapshot. Fatal {@link Error}s from certificate
+     * loading or snapshot construction (for example generated-binding
+     * AssertionError/LinkageError or VirtualMachineError) propagate even when
+     * the return-null path is selected.
      * {@link #buildCertConfigOrThrow(SSLHostConfig, SSLHostConfig[])} is the
      * variant that propagates ordinary configuration failures as an exception
      * instead.
@@ -269,8 +282,9 @@ public class QuicCertConfig {
      * returning {@code null}. Used by the OpenSSL endpoint so a bind/reload
      * error names the real failure (for example unsupported required client
      * authentication) instead of a generic "no certificate" message. Fatal
-     * {@link Error}s (for example generated-binding AssertionError/LinkageError
-     * or VirtualMachineError) propagate from this method as well.
+     * {@link Error}s from certificate loading or snapshot construction (for
+     * example generated-binding AssertionError/LinkageError or
+     * VirtualMachineError) propagate from this method as well.
      *
      * @param defaultHostConfig The configuration of the default host
      * @param hostConfigs       The configurations of all hosts
@@ -322,30 +336,26 @@ public class QuicCertConfig {
                     // established "later replaces earlier" behaviour (the
                     // base endpoint rejects them through its public API).
                     failBuild(sm.getString("quicEndpoint.duplicateHostName",
-                            hostConfig.getHostName()), throwOnFailure, loaded,
-                            loadedClientAuth, arena);
+                            hostConfig.getHostName()));
                     return null;
                 }
+                // The shared SSL_CTX can apply only the default host's TLS 1.3
+                // cipher list. Do not accept a different virtual-host policy
+                // and then silently serve it with the default host's suites.
                 if (hostConfig != defaultHostConfig &&
-                        !hostConfig.getCipherSuites().equals(
+                        !Objects.equals(hostConfig.getCipherSuites(),
                                 defaultHostConfig.getCipherSuites())) {
-                    log.warn(sm.getString("quicEndpoint.perHostCipherSuitesUnsupported",
-                            hostConfig.getHostName()));
+                    return failBuild("Per-host TLS 1.3 cipher suites are not supported by the shared OpenSSL QUIC context: " +
+                            hostConfig.getHostName());
                 }
                 String groups = hostConfig.getGroups();
-                // A groups value inherited from the jdk.tls.namedGroups JVM
-                // default is not a host configuration: warning about it per
-                // host would mis-state the configuration, and comparing with
-                // the live system property would drift if that property
-                // changes after host construction. SSLHostConfig records
-                // whether setGroups() was explicitly called instead.
-                if (groups != null && !groups.trim().isEmpty() &&
-                        hostConfig.isGroupsExplicitlyConfigured()) {
-                    // The native context never calls SSL_CTX_set1_groups_list(),
-                    // so a key-exchange group restriction would otherwise be
-                    // silently replaced by OpenSSL's default group list.
-                    log.warn(sm.getString("quicEndpoint.groupsUnsupported",
-                            hostConfig.getHostName(), groups));
+                if (hostConfig.isGroupsExplicitlyConfigured() && groups != null &&
+                        !groups.trim().isEmpty()) {
+                    // No per-connection group list is installed by this
+                    // transport. Reject the restriction rather than replacing
+                    // it with OpenSSL's default groups.
+                    return failBuild("Explicit TLS named groups are not supported by the shared OpenSSL QUIC context: " +
+                            hostConfig.getHostName() + " [" + groups + "]");
                 }
                 Set<String> protocols = hostConfig.getProtocols();
                 boolean tls13Enabled = false;
@@ -429,9 +439,7 @@ public class QuicCertConfig {
                             // not free it inline here.
                             return failBuild(sm.getString(
                                     "certificateLoader.certKeyMismatch",
-                                    hostConfig.getHostName(), certFileForLog),
-                                    throwOnFailure, loaded, loadedClientAuth,
-                                    arena);
+                                    hostConfig.getHostName(), certFileForLog));
                         }
                         entries.add(entry);
                         if (log.isInfoEnabled()) {
@@ -454,8 +462,7 @@ public class QuicCertConfig {
                     } catch (IllegalArgumentException e) {
                         failBuild(sm.getString(
                                 "certificateLoader.pskConfigError",
-                                hostConfig.getHostName(), e.getMessage()),
-                                throwOnFailure, loaded, loadedClientAuth, arena);
+                                hostConfig.getHostName(), e.getMessage()));
                     }
                     pskByHost.put(hostName, pskSelector);
                     if (clientAuth.verification !=
@@ -467,8 +474,7 @@ public class QuicCertConfig {
                         return failBuild(sm.getString(
                                 "quicClientAuth.pskWithClientAuth",
                                 hostConfig.getHostName(),
-                                clientAuth.verification.name()),
-                                throwOnFailure, loaded, loadedClientAuth, arena);
+                                clientAuth.verification.name()));
                     }
                 } else {
                     // A later duplicate host without pre-shared keys displaces
@@ -494,8 +500,7 @@ public class QuicCertConfig {
                         // snapshot) instead of accepting that downgrade.
                         return failBuild(sm.getString(
                                 "certificateLoader.mixedAuthCertificateLoadFailed",
-                                hostConfig.getHostName()), throwOnFailure, loaded,
-                                loadedClientAuth, arena);
+                                hostConfig.getHostName()));
                     } else if (pskSelector != null) {
                         // Host intentionally has no certificate: connections
                         // are authenticated with its pre-shared keys. Map it
@@ -516,8 +521,7 @@ public class QuicCertConfig {
                         return failBuild(sm.getString(
                                 "certificateLoader.certificateLoadFailed",
                                 hostConfig.getHostName(),
-                                sm.getString("certificateLoader.noCertificate")),
-                                throwOnFailure, loaded, loadedClientAuth, arena);
+                                sm.getString("certificateLoader.noCertificate")));
                     }
                 } else {
                     displaced = certsByHost.put(hostName, entries);
@@ -565,15 +569,13 @@ public class QuicCertConfig {
                 return failBuild(sm.getString(
                         "certificateLoader.certificateLoadFailed",
                         defaultHostConfig.getHostName(),
-                        sm.getString("certificateLoader.noCertificateOrPsk")),
-                        throwOnFailure, loaded, loadedClientAuth, arena);
+                        sm.getString("certificateLoader.noCertificateOrPsk")));
             }
             if (defaultCerts.isEmpty() && defaultPskSelector == null) {
                 return failBuild(sm.getString(
                         "certificateLoader.certificateLoadFailed",
                         defaultHostConfig.getHostName(),
-                        sm.getString("certificateLoader.noCertificateOrPsk")),
-                        throwOnFailure, loaded, loadedClientAuth, arena);
+                        sm.getString("certificateLoader.noCertificateOrPsk")));
             }
             boolean pskOnly = !pskByHost.isEmpty() && !certsByHost.values().stream()
                     .anyMatch(entries -> !entries.isEmpty());
@@ -634,9 +636,7 @@ public class QuicCertConfig {
      *
      * @return never returns
      */
-    private static QuicCertConfig failBuild(String message, boolean throwOnFailure,
-            List<CertificateEntry> loaded,
-            List<QuicClientAuthConfig> loadedClientAuth, Arena arena) {
+    private static QuicCertConfig failBuild(String message) {
         throw new IllegalStateException(message);
     }
 
@@ -689,7 +689,9 @@ public class QuicCertConfig {
             if (fatal == null) {
                 return t;
             }
-            fatal.addSuppressed(t);
+            if (fatal != t) {
+                fatal.addSuppressed(t);
+            }
             return fatal;
         }
         log.warn(sm.getString("certificateLoader.freeError"), t);
@@ -698,26 +700,56 @@ public class QuicCertConfig {
 
 
     /**
-     * Releases the native objects of this snapshot. The arena is not closed
-     * here: the caller owns it (see {@link #arena}).
+     * Releases the native objects and staging arena of this snapshot. The
+     * snapshot is discarded after this method returns (or after a fatal
+     * cleanup failure), so retaining its arena would retain the DER staging
+     * allocations for no further use.
      * <p>
      * An entry object is shared between {@link #defaultCerts} and the
      * {@link #certsByHost} values, so entries are de-duplicated to avoid a
-     * double free.
+     * double free. Every entry and client-auth snapshot is attempted even if
+     * an earlier cleanup fails. Ordinary failures are logged; the first fatal
+     * {@link Error} is rethrown after all cleanup attempts, with later fatal
+     * errors attached as suppressed. The arena is closed in a {@code finally}
+     * block so a native cleanup failure cannot strand it.
      */
     public synchronized void free() {
-        for (CertificateEntry entry : defaultCerts) {
-            freeEntry(entry);
-        }
-        for (List<CertificateEntry> entries : certsByHost.values()) {
-            for (CertificateEntry entry : entries) {
-                freeEntry(entry);
+        Throwable fatal = null;
+        try {
+            for (CertificateEntry entry : defaultCerts) {
+                try {
+                    freeEntry(entry);
+                } catch (Throwable t) {
+                    fatal = noteCleanupFailure(fatal, t);
+                }
             }
+            for (List<CertificateEntry> entries : certsByHost.values()) {
+                for (CertificateEntry entry : entries) {
+                    try {
+                        freeEntry(entry);
+                    } catch (Throwable t) {
+                        fatal = noteCleanupFailure(fatal, t);
+                    }
+                }
+            }
+            for (QuicClientAuthConfig clientAuth : clientAuthByHost.values()) {
+                try {
+                    freeClientAuth(clientAuth);
+                } catch (Throwable t) {
+                    fatal = noteCleanupFailure(fatal, t);
+                }
+            }
+            try {
+                freeClientAuth(defaultClientAuth);
+            } catch (Throwable t) {
+                fatal = noteCleanupFailure(fatal, t);
+            }
+        } finally {
+            CertificateLoader.closeQuietly(arena);
         }
-        for (QuicClientAuthConfig clientAuth : clientAuthByHost.values()) {
-            freeClientAuth(clientAuth);
+        if (fatal != null) {
+            throw (Error) fatal;
         }
-        freeClientAuth(defaultClientAuth);
     }
 
 
@@ -727,7 +759,8 @@ public class QuicCertConfig {
      * free of the same native object; an ordinary failure is logged and the
      * remaining entries are still released, while fatal Errors (including
      * VirtualMachineError and generated-binding AssertionError/LinkageError)
-     * propagate and abort the cleanup loop.
+     * propagate to {@link #free()}, which records them and continues with the
+     * remaining cleanup attempts.
      *
      * @param entry The entry to release
      */
@@ -799,8 +832,9 @@ public class QuicCertConfig {
      *
      * @param certificate The certificate configuration to describe
      *
-     * @return The certificate file, the key store file, or a marker string
-     *         when the certificate comes from an in-memory key manager
+     * @return The certificate file, the key store file, an in-memory keystore
+     *         marker, or a marker indicating that no certificate source is
+     *         configured
      */
     private static String certificateFileForLog(SSLHostConfigCertificate certificate) {
         String file = certificate.getCertificateFile();
@@ -809,12 +843,12 @@ public class QuicCertConfig {
                 // The public getCertificateKeystore() performs keystore file
                 // I/O and can throw for file-based configurations; the flag is
                 // I/O-free.
-                return sm.getString("certificateLoader.inMemoryKeyManager");
+                return "in-memory keystore";
             }
             file = certificate.getCertificateKeystoreFile();
         }
         if (file == null) {
-            return sm.getString("certificateLoader.inMemoryKeyManager");
+            return "no configured certificate source";
         }
         // Absolute locators may be URIs whose userinfo carries credentials
         // (user:secret@host); never log them in the clear.
@@ -829,11 +863,16 @@ public class QuicCertConfig {
      * logging, leaving the locator recognizable (scheme, host, path) without
      * credentials. A plain file path is returned unchanged.
      *
-     * @param locator The configured certificate/keystore locator
+     * @param locator The configured certificate/keystore locator, or
+     *                {@code null}
      *
-     * @return The locator with any URI userinfo omitted
+     * @return The locator with any URI userinfo omitted, or {@code null} if
+     *         the locator is {@code null}
      */
-    private static String redactUriUserInfo(String locator) {
+    static String redactUriUserInfo(String locator) {
+        if (locator == null) {
+            return null;
+        }
         return redactUriUserInfo(locator, 0);
     }
 
@@ -924,6 +963,120 @@ public class QuicCertConfig {
 
 
     /**
+     * Returns a diagnostic throwable that does not retain a cause chain which
+     * could repeat an unredacted locator. The original throwable is retained
+     * when its complete cause/suppression chain is already safe.
+     *
+     * @param t The throwable to sanitize for diagnostics
+     *
+     * @return The original or a sanitized diagnostic copy
+     */
+    static Throwable redactThrowable(Throwable t) {
+        if (t == null || !requiresRedaction(t,
+                Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>()))) {
+            return t;
+        }
+        return copyDiagnostic(t, false);
+    }
+
+
+    /**
+     * Sanitizes an {@link IllegalStateException} while retaining its type and
+     * stack frame. Cleanup failures are attached to the returned copy by the
+     * caller, so the original failure is not exposed with an unsafe cause chain.
+     *
+     * @param e The exception to sanitize, or {@code null}
+     *
+     * @return The original exception when safe, otherwise a sanitized copy
+     */
+    static IllegalStateException redactIllegalStateException(IllegalStateException e) {
+        if (e == null || !requiresRedaction(e,
+                Collections.newSetFromMap(new IdentityHashMap<Throwable, Boolean>()))) {
+            return e;
+        }
+        return (IllegalStateException) copyDiagnostic(e, true);
+    }
+
+
+    private static boolean requiresRedaction(Throwable t, Set<Throwable> seen) {
+        if (t == null || !seen.add(t)) {
+            return false;
+        }
+        String message = t.getMessage();
+        if (!Objects.equals(message, redactUriUserInfo(message))) {
+            return true;
+        }
+        if (requiresRedaction(t.getCause(), seen)) {
+            return true;
+        }
+        for (Throwable suppressed : t.getSuppressed()) {
+            if (requiresRedaction(suppressed, seen)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+
+    private static Throwable copyDiagnostic(Throwable t, boolean illegalState) {
+        String message = redactUriUserInfo(t.getMessage());
+        RuntimeException copy = illegalState ? new IllegalStateException(message) :
+                new RuntimeException(message);
+        copy.setStackTrace(t.getStackTrace());
+        Throwable cause = t.getCause();
+        if (cause != null && cause != t) {
+            copy.initCause(shallowDiagnosticCopy(cause));
+        }
+        for (Throwable suppressed : t.getSuppressed()) {
+            if (suppressed != t) {
+                copy.addSuppressed(shallowDiagnosticCopy(suppressed));
+            }
+        }
+        return copy;
+    }
+
+
+    static Throwable shallowDiagnosticCopy(Throwable t) {
+        String message = redactUriUserInfo(t.getMessage());
+        Throwable copy;
+        if (t instanceof OutOfMemoryError) {
+            copy = new OutOfMemoryError(message);
+        } else if (t instanceof StackOverflowError) {
+            copy = new StackOverflowError(message);
+        } else if (t instanceof InternalError) {
+            copy = new InternalError(message);
+        } else if (t instanceof UnknownError) {
+            copy = new UnknownError(message);
+        } else if (t instanceof VirtualMachineError) {
+            copy = new DiagnosticVirtualMachineError(message);
+        } else if (t instanceof AssertionError) {
+            copy = new AssertionError((Object) message);
+        } else if (t instanceof LinkageError) {
+            copy = new LinkageError(message);
+        } else if (t instanceof Error) {
+            copy = new Error(message);
+        } else {
+            copy = new RuntimeException(message);
+        }
+        copy.setStackTrace(t.getStackTrace());
+        return copy;
+    }
+
+
+    /**
+     * A sanitized VM error used when the original subtype has no public copy
+     * constructor.
+     */
+    private static final class DiagnosticVirtualMachineError extends VirtualMachineError {
+        private static final long serialVersionUID = 1L;
+
+        DiagnosticVirtualMachineError(String message) {
+            super(message);
+        }
+    }
+
+
+    /**
      * Verifies that the private key of a loaded entry matches its leaf
      * certificate, using a temporary, otherwise unused SSL_CTX (the same
      * check the TCP OpenSSL engine performs with
@@ -936,10 +1089,11 @@ public class QuicCertConfig {
      * Failing to create the temporary context does not fail the build (the
      * real certificate application path reports its own errors); if the pair
      * cannot be installed into the temporary context, or the installed key
-     * does not match the certificate, the entry is rejected. A non-fatal
-     * exception escaping the check itself (for example a broken generated
-     * binding) also rejects the entry fail-closed after logging the cause;
-     * generated-binding AssertionError/LinkageError and non-recoverable
+     * does not match the certificate, the entry is rejected. An ordinary
+     * non-fatal exception escaping the check itself (for example a
+     * {@link RuntimeException} from the binding) also rejects the entry
+     * fail-closed after logging the cause; generated-binding
+     * AssertionError/LinkageError and non-recoverable
      * VirtualMachineErrors propagate so the endpoint's fatal-binding policy can
      * fail the generation closed; StackOverflowError is treated as a
      * recoverable check failure and rejects the entry fail-closed.

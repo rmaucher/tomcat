@@ -222,6 +222,14 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
     private final AtomicBoolean connectionFreeFailed = new AtomicBoolean(false);
 
     /**
+     * Serializes native connection free/reset and stream teardown bookkeeping
+     * across the poll thread, lifecycle threads, the last-handler worker and
+     * the Cleaner. The Cleaner's {@link State} receives this lock without
+     * keeping the wrapper strongly reachable.
+     */
+    private final Object cleanupLock = new Object();
+
+    /**
      * Invoked with the native {@code SSL*} address of this connection
      * immediately before the native connection is freed. The endpoint uses it
      * to remove the client-auth policy captured by the shared certificate
@@ -406,7 +414,7 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
         // Pass the shared freed flag (not 'this') to the State so the
         // Cleaner does not keep this wrapper strongly reachable.
         State state = new State(conn, this.freed, this.connectionFreeFailed,
-                connectionFreedHandler);
+                connectionFreedHandler, this.cleanupLock);
         cleaner.register(this, state);
     }
 
@@ -418,6 +426,21 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
      */
     public MemorySegment getConn() {
         return conn;
+    }
+
+
+    /**
+     * Re-binds the native connection path to the current generation's
+     * sockaddr copies. Serialized with {@link #freeConnOnce()} and
+     * {@link #closeAllStreams()} so a concurrent free cannot leave a dangling
+     * native path pointer.
+     */
+    public void resetPath() {
+        synchronized (cleanupLock) {
+            if (!freed.get()) {
+                Ngtcp2Bindings.ngtcp2_conn_reset_path(conn);
+            }
+        }
     }
 
 
@@ -918,6 +941,13 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
      * failure re-check (see {@code connectionFreeFailed}).
      */
     public void freeConnOnce() {
+        synchronized (cleanupLock) {
+            freeConnOnceLocked();
+        }
+    }
+
+
+    private void freeConnOnceLocked() {
         if (connectionFreeFailed.get()) {
             // A previous native free threw and may have partially run; keep
             // the connection retained instead of retrying an unsafe free.
@@ -1800,6 +1830,13 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
      * thread is dead).
      */
     public void closeAllStreams() {
+        synchronized (cleanupLock) {
+            closeAllStreamsLocked();
+        }
+    }
+
+
+    private void closeAllStreamsLocked() {
         int discardedWaiters = 0;
         for (Ngtcp2StreamWrapper stream : streams.values()) {
             while (stream.pollClaimWaiter() != null) {
@@ -1866,18 +1903,27 @@ public class Ngtcp2ConnectionWrapper implements QuicConnection {
         // policy map, not the manager or endpoint, so it does not keep the
         // wrapper, endpoint or connection maps strongly reachable.
         private final LongConsumer connectionFreedHandler;
+        private final Object cleanupLock;
 
         State(MemorySegment conn, AtomicBoolean freed,
                 AtomicBoolean connectionFreeFailed,
-                LongConsumer connectionFreedHandler) {
+                LongConsumer connectionFreedHandler, Object cleanupLock) {
             this.conn = conn;
             this.freed = freed;
             this.connectionFreeFailed = connectionFreeFailed;
             this.connectionFreedHandler = connectionFreedHandler;
+            this.cleanupLock = cleanupLock;
         }
 
         @Override
         public void run() {
+            synchronized (cleanupLock) {
+                runLocked();
+            }
+        }
+
+
+        private void runLocked() {
             // Free the native connection exactly once (races safely with
             // explicit cleanup via the shared AtomicBoolean). The endpoint's
             // bookkeeping keeps the wrapper strongly reachable while any

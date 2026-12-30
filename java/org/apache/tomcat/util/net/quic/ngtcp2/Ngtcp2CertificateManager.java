@@ -120,10 +120,15 @@ final class Ngtcp2CertificateManager {
         try {
             delegate.initialize(config);
         } catch (IllegalStateException e) {
-            // The delegate is already initialized. Per its ownership contract
-            // the rejected snapshot stays with the caller, so release it here;
-            // the delegate never installed it and will not free it.
-            freeConfig(config);
+            // The delegate may have rejected the snapshot as already
+            // initialized, in which case the rejected snapshot stays with the
+            // caller. If an unexpected failure happened after the delegate
+            // installed it, however, the delegate still owns the live
+            // configuration and freeing it here would leave a dangling
+            // reference.
+            if (!delegate.isInstalledConfig(config)) {
+                freeConfig(config);
+            }
             throw new IOException(e);
         } catch (IOException e) {
             throw e;
@@ -177,9 +182,18 @@ final class Ngtcp2CertificateManager {
             if (!ownershipTransferred.get() &&
                     !(t instanceof IllegalStateException) &&
                     !delegate.isInstalledConfig(config.config)) {
-                discardPrepared(config);
+                try {
+                    discardPrepared(config);
+                } catch (Throwable cleanupFailure) {
+                    ExceptionUtils.handleThrowable(cleanupFailure);
+                    t.addSuppressed(cleanupFailure);
+                }
             }
+            Error fatal = reportFatalFailure(t);
             ExceptionUtils.handleThrowable(t);
+            if (fatal != null) {
+                throw fatal;
+            }
             throw t;
         }
     }
@@ -290,6 +304,11 @@ final class Ngtcp2CertificateManager {
             Error fatal = reportFatalFailure(t);
             if (fatal != null) {
                 throw fatal;
+            }
+            if (t instanceof Error e) {
+                // Preserve ordinary JVM/programming Error propagation instead
+                // of demoting it to a recoverable configuration IOException.
+                throw e;
             }
             if (reason == null) {
                 log.error(SM.get("ngtcp2Endpoint.certificateLoadFailed",

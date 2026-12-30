@@ -118,10 +118,11 @@ public final class Ngtcp2Bindings {
     /**
      * Server-advertised limit for client-initiated unidirectional streams.
      * HTTP/3 needs three (control, QPACK encoder, QPACK decoder). Keep a
-     * small headroom for unknown/grease streams, but do not multiply the
-     * per-stream read buffers: each client uni stream materializes a full
-     * {@code readBufferSize} buffer, so this limit of 16 streams costs about
-     * 256 KiB per connection with the default 16 KiB buffer.
+     * small headroom for unknown/grease streams. Each stream starts with a
+     * buffer capped at 1 KiB. Growth towards the configured read-buffer window
+     * is deferred until after protocol processing and is skipped for discarded
+     * streams, so the limit does not imply an immediate full-window allocation
+     * per stream.
      */
     private static final long INITIAL_MAX_STREAMS_UNI = 16;
 
@@ -357,6 +358,13 @@ public final class Ngtcp2Bindings {
 
     private static final Map<Long, ConnState> CONN_STATES = new ConcurrentHashMap<>();
     private static final Map<Long, ConnState> TOKEN_STATES = new ConcurrentHashMap<>();
+    /**
+     * States whose native teardown failed. Unlike the active maps, this set
+     * deliberately keeps the state and its arena reachable so native pointers
+     * cannot dangle after a partial free. The wrapper's sticky free-failure
+     * flag prevents an unsafe retry; this is a fail-closed leak policy.
+     */
+    private static final Set<ConnState> FAILED_CONN_STATES = ConcurrentHashMap.newKeySet();
 
     private static final MemorySegment CALLBACKS = CB_ARENA.allocate(CALLBACKS_SIZE);
 
@@ -850,6 +858,12 @@ public final class Ngtcp2Bindings {
          * reference here would make the Cleaner unreachable forever.
          */
         volatile java.lang.ref.WeakReference<Ngtcp2ConnectionWrapper> wrapper;
+        /**
+         * Native free has been claimed. Once set, binding lookups fail closed;
+         * a failed state is additionally retained in {@code FAILED_CONN_STATES}
+         * so its arena and send chunks remain reachable.
+         */
+        volatile boolean freeStarted;
         volatile boolean closed;
         volatile boolean draining;
         volatile boolean closeQueued;
@@ -1078,10 +1092,11 @@ public final class Ngtcp2Bindings {
     }
 
     /**
-     * Releases all queued but not yet serialized send chunks of a stream and
-     * removes their bytes from the connection's queued-send accounting. Used
-     * when the stream's write side becomes terminal (reset, shutdown, stream
-     * close) so unsendable data cannot accumulate indefinitely.
+     * Releases every send chunk of a stream, including chunks already handed
+     * to ngtcp2 but not yet acknowledged, and removes unsent bytes from the
+     * connection's queued-send accounting. Used when the stream's write side
+     * becomes terminal (reset, shutdown, stream close) so data that can no
+     * longer be sent cannot accumulate indefinitely.
      *
      * @param st The connection state
      * @param ss The stream state whose queued sends are released
@@ -1109,7 +1124,7 @@ public final class Ngtcp2Bindings {
     }
 
     static void bindConnection(Ngtcp2ConnectionWrapper wrapper, MemorySegment conn) {
-        ConnState state = CONN_STATES.get(Long.valueOf(conn.address()));
+        ConnState state = state(conn);
         if (state != null) {
             state.wrapper = new java.lang.ref.WeakReference<>(wrapper);
             TOKEN_STATES.put(Long.valueOf(state.userDataKey.address()), state);
@@ -1123,12 +1138,19 @@ public final class Ngtcp2Bindings {
     }
 
     private static ConnState state(MemorySegment conn) {
-        return conn == null ? null : CONN_STATES.get(Long.valueOf(conn.address()));
+        if (conn == null) {
+            return null;
+        }
+        ConnState state = CONN_STATES.get(Long.valueOf(conn.address()));
+        return state == null || state.freeStarted ? null : state;
     }
 
     private static ConnState stateFromUserData(MemorySegment userData) {
-        return userData == null || userData.equals(MemorySegment.NULL) ? null :
-                TOKEN_STATES.get(Long.valueOf(userData.address()));
+        if (userData == null || userData.equals(MemorySegment.NULL)) {
+            return null;
+        }
+        ConnState state = TOKEN_STATES.get(Long.valueOf(userData.address()));
+        return state == null || state.freeStarted ? null : state;
     }
 
     private static long now() {
@@ -1525,12 +1547,11 @@ public final class Ngtcp2Bindings {
             MemorySegment versions = arena.allocate(ValueLayout.JAVA_INT);
             versions.set(ValueLayout.JAVA_INT, 0, 1);
             // The Version Negotiation packet has no Fixed Bit: its first byte
-            // is Header Form (1) plus a 7-bit Unused field with no protocol
-            // semantics (RFC 9000 Section 17.2.1). Randomize all seven bits
-            // (RFC 9000 Section 21.5.5 explains that the unused bits make VN
-            // packets harder to forge and cache); forcing a fixed bit would
-            // reduce the entropy to six bits. ngtcp2 writes the Header Form
-            // bit itself, so the argument is only the Unused field.
+            // is Header Form (1) plus an Unused field with no protocol
+            // semantics (RFC 9000 Section 17.2.1). ngtcp2 writes 0xC0 and ORs
+            // the supplied field into that byte. Consequently bit 6 is forced
+            // to 1 and the 0x7F mask leaves only bits 5..0 random; do not
+            // describe this argument as seven independent random wire bits.
             return (long) ngtcp2PktWriteVersionNegotiation$handle.invokeExact(
                     dest, destLen,
                     (byte) (RANDOM.nextInt() & 0x7F), dcid, dcidLen,
@@ -1784,7 +1805,12 @@ public final class Ngtcp2Bindings {
                     }
                     if (n == NGTCP2_ERR_STREAM_SHUT_WR) {
                         ss.resetLocal = true;
-                        releaseQueuedSends(st, ss);
+                        // Do not release queued sends here. ngtcp2 may still
+                        // reference serialized, unacknowledged chunks for
+                        // retransmission after a clean local FIN; freeing them
+                        // here would leave dangling native pointers. The
+                        // chunks are reclaimed by stream_close/connection
+                        // teardown, which is the contractually safe point.
                         continue;
                     }
                     noteError(st, (int) n);
@@ -2030,9 +2056,11 @@ public final class Ngtcp2Bindings {
 
     /**
      * Queues application bytes for a stream. The bytes are copied into a
-     * transport-owned chunk that lives until the peer acknowledges them; the
-     * caller's array is not retained, so callers on the poll thread do not
-     * need an intermediate native copy.
+     * transport-owned chunk that is retained while ngtcp2 may need it for
+     * transmission or retransmission. The chunk is released on acknowledgement
+     * or when the send side, stream or connection is reset/closed; the caller's
+     * array is not retained, so callers on the poll thread do not need an
+     * intermediate native copy.
      *
      * @param conn   The connection
      * @param id     The stream identifier
@@ -2669,6 +2697,15 @@ public final class Ngtcp2Bindings {
         if (st == null) {
             return;
         }
+        if (!st.closeQueued && (st.closeWritten || st.closeSent ||
+                st.closePacket != null || st.closingDeadline != 0)) {
+            // A close packet has already been generated. Keep its cached bytes
+            // and closing deadline: resetting them here would make close
+            // detection strand the connection in CLOSING without a deadline.
+            // A close that is still only queued may be replaced before the
+            // packet is generated.
+            return;
+        }
         st.closeQueued = true;
         st.closeApp = app;
         st.closeError = errorCode;
@@ -2881,31 +2918,59 @@ public final class Ngtcp2Bindings {
     }
 
     static void ngtcp2_conn_free(MemorySegment conn) {
-        ConnState st = state(conn);
+        if (conn == null) {
+            return;
+        }
+        // Remove the active lookup atomically before touching native state.
+        // A concurrent explicit free/Cleaner call therefore cannot enter a
+        // second teardown, and all subsequent binding lookups fail closed.
+        ConnState st = CONN_STATES.remove(Long.valueOf(conn.address()));
         if (st == null) {
             return;
         }
-        CONN_STATES.remove(Long.valueOf(conn.address()));
-        TOKEN_STATES.remove(Long.valueOf(st.userDataKey.address()));
-        for (StreamState ss : st.streams.values()) {
-            for (SendChunk c : ss.sends) {
-                closeSendChunk(c);
+        st.freeStarted = true;
+        boolean freed = false;
+        try {
+            TOKEN_STATES.remove(Long.valueOf(st.userDataKey.address()));
+            // SSL_free() can run the crypto-ossl release callback. Keep both
+            // the connection and its TLS context alive until that call has
+            // completed, and require the ex_data clear to succeed before any
+            // native object is released. A failed clear therefore leaves all
+            // native state and the arena reachable instead of leaving a
+            // dangling connRef behind.
+            if (sslSetExData(st.ssl, 0, MemorySegment.NULL) == 0) {
+                // SSL_set_ex_data() returns 1 on success and 0 on failure.
+                throw new AssertionError("SSL_set_ex_data clear failed");
+            }
+            openssl_h.SSL_free(st.ssl);
+            ngtcp2ConnDelOrThrow(conn);
+            cryptoOsslCtxDelOrThrow(st.osslCtx);
+            // ngtcp2 no longer references the send chunks after conn_del
+            // succeeds. On a failed teardown this loop is skipped and the
+            // chunks remain reachable through FAILED_CONN_STATES instead of
+            // being closed under a still-live native connection.
+            for (StreamState ss : st.streams.values()) {
+                for (SendChunk c : ss.sends) {
+                    closeSendChunk(c);
+                }
+            }
+            freed = true;
+        } finally {
+            if (!freed) {
+                // The active maps are already removed. Retain the complete
+                // state and arena after a partial free; retrying native teardown
+                // could double-free objects, while leaving the arena unrooted
+                // could let a callback dereference freed memory.
+                FAILED_CONN_STATES.add(st);
             }
         }
-        sslSetExData(st.ssl, 0, MemorySegment.NULL);
-        cryptoOsslCtxDel(st.osslCtx);
-        openssl_h.SSL_free(st.ssl);
-        ngtcp2ConnDel(conn);
-        // Release the arena only after every native object that references it
-        // (the SSL ex_data connRef) has been freed. Leaving this after the
-        // native calls (not in a finally) means a failure above retains the
-        // arena: the connection wrapper marks the sticky free-failure flag and
-        // retains/leaks the state rather than risking a later crypto operation
-        // dereferencing freed ex_data memory.
+        // The arena is closed only on the complete success path. On failure it
+        // remains open and rooted by FAILED_CONN_STATES.
         try {
             st.arena.close();
         } catch (Throwable t) {
-            // Ignore
+            // The native objects are already gone; the arena Cleaner is the
+            // final best-effort reclamation path.
         }
     }
 
@@ -3018,9 +3083,11 @@ public final class Ngtcp2Bindings {
 
     /*
      * Every upcall below is invoked from native code. A Throwable escaping
-     * an FFM upcall terminates the JVM, so each body is wrapped and reports
-     * NGTCP2_ERR_CALLBACK_FAILURE instead. Diagnostics are debug-level to keep
-     * a remote-triggered failure from flooding the log.
+     * an FFM upcall terminates the JVM, so each body is wrapped. Integer-returning
+     * callbacks report NGTCP2_ERR_CALLBACK_FAILURE; the void rand callback only
+     * logs the failure, and the pointer-returning getConn callback returns NULL.
+     * Diagnostics are debug-level to keep a remote-triggered failure from
+     * flooding the log.
      */
     private static int callbackFailure(String name, Throwable t) {
         if (log.isDebugEnabled()) {
@@ -3417,9 +3484,18 @@ public final class Ngtcp2Bindings {
 
     private static void ngtcp2ConnDel(MemorySegment conn) {
         try {
+            ngtcp2ConnDelOrThrow(conn);
+        } catch (Throwable t) {
+            // Best effort on accept-failure cleanup.
+        }
+    }
+
+
+    private static void ngtcp2ConnDelOrThrow(MemorySegment conn) {
+        try {
             ngtcp2ConnDel$handle.invokeExact(conn);
         } catch (Throwable t) {
-            // Ignore
+            throw new AssertionError(t);
         }
     }
 
@@ -3434,9 +3510,18 @@ public final class Ngtcp2Bindings {
 
     private static void cryptoOsslCtxDel(MemorySegment ctx) {
         try {
+            cryptoOsslCtxDelOrThrow(ctx);
+        } catch (Throwable t) {
+            // Best effort on accept-failure cleanup.
+        }
+    }
+
+
+    private static void cryptoOsslCtxDelOrThrow(MemorySegment ctx) {
+        try {
             cryptoOsslCtxDel$handle.invokeExact(ctx);
         } catch (Throwable t) {
-            // Ignore
+            throw new AssertionError(t);
         }
     }
 

@@ -493,6 +493,10 @@ public class QuicStreamWrapper implements QuicStream {
      *                 capacity); a flipped full read-mode buffer has the same
      *                 position/limit values and cannot be distinguished here, so
      *                 callers must not shrink while unconsumed bytes exist.
+     *
+     * @throws IllegalStateException if the read buffer is not an empty
+     *         put-mode buffer ({@code position != 0} or {@code limit !=
+     *         capacity})
      */
     public void shrinkReadBuffer(int capacity) {
         ByteBuffer current = readBuffer;
@@ -782,18 +786,22 @@ public class QuicStreamWrapper implements QuicStream {
      * retained.
      *
      * @return {@code true} if this call acquired the processing claim and the
-     *         stream is freed on return (by this call or by an earlier free
-     *         path); {@code false} if the processing claim is held, either by
-     *         an executor worker or transiently by another teardown path (a
+     *         one-shot free was claimed/settled (by this call or by an earlier
+     *         free path); {@code false} if the processing claim is held, either
+     *         by an executor worker or transiently by another teardown path (a
      *         concurrent {@code freeSslIfIdle()} call, or the mailbox drain's
      *         CAS). In the concurrent-teardown case the stream may in fact
      *         already be freed by the other caller, so a caller must treat
      *         {@code false} conservatively (retain or defer) rather than as a
-     *         guarantee that a worker will complete this free. The owning
-     *         connection may still carry a sticky stream-free failure from a
-     *         different stream; callers retain the connection based on that
-     *         flag, not on this return value. A free failure raised by this
-     *         call is thrown, not reported as {@code false}.
+     *         guarantee that a worker will complete this free. If an earlier
+     *         {@code SSL_free()} failed, {@code freed} remains {@code true}
+     *         even though the native object may still be alive; callers must
+     *         consult the connection's sticky stream-free failure flag, not
+     *         this return value. The owning connection may still carry a sticky
+     *         stream-free failure from a different stream; callers retain the
+     *         connection based on that flag, not on this return value. A free
+     *         failure raised by this call is thrown, not reported as
+     *         {@code false}.
      */
     public boolean freeSslIfIdle() {
         if (!compareAndSetProcessing(false, true)) {
@@ -940,22 +948,25 @@ public class QuicStreamWrapper implements QuicStream {
         @Override
         public void run() {
             // Never call SSL_free on the GC thread: hand the request to the
-            // poll thread, where it is serialized with the connection
-            // teardown sequence. The queue is only null for a wrapper
-            // constructed without a connection/endpoint; such a wrapper has
-            // no poll thread to defer to, so leave the native stream SSL
-            // allocated (and log it) rather than violating OpenSSL's
-            // single-threaded QUIC object contract. The endpoint never
-            // constructs a wrapper without wiring the connection first, so
-            // the fallback is defensive, not a live path.
+            // endpoint's deferred-free queue, where it is drained by the poll
+            // thread while the loop is alive, or by the single permitted
+            // cleanup thread after the loop has stopped. The queue is only
+            // null for a wrapper constructed without a connection/endpoint;
+            // such a wrapper has no drain thread to defer to, so leave the
+            // native stream SSL allocated (and log it) rather than violating
+            // OpenSSL's single-threaded QUIC object contract. The endpoint
+            // never constructs a wrapper without wiring the connection first,
+            // so the fallback is defensive, not a live path.
             //
             // No wake-descriptor kick here on purpose: a kick would need the
             // State to hold the endpoint (or its wakeup), defeating the
             // minimal-reachability design of this class. The queued free is
-            // drained by the next poll-loop iteration; enqueued during an
-            // in-progress wait, it waits out at most that wait - bounded by
-            // the loop's idle-rate timeout, or pollTimeoutMs while the
-            // endpoint is busy (see QuicNativeMailbox.hasDeferredStreamFrees).
+            // drained by the next deferred-queue drain on the poll thread, or
+            // after the loop has stopped by the permitted cleanup thread;
+            // enqueued during an in-progress wait, it waits out at most that
+            // wait - bounded by the loop's idle-rate timeout, or pollTimeoutMs
+            // while the endpoint is busy (see
+            // QuicNativeMailbox.hasDeferredStreamFrees).
             if (freed.get()) {
                 // The explicit free paths already released the native SSL;
                 // skip a no-op request that would otherwise accumulate in

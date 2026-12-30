@@ -1456,3 +1456,53 @@ liveness checks in wrappers and conclude-stream hops) and the QPACK UNDERFLOW
 pre-check optimization, with no new allocation or native hop on the normal
 success path. Raw shards are `/home/opencode/h3bench/out.v12-*`. The benchmark
 base's original jars and connector configuration were restored afterwards.
+
+## 32. Post-defect-fix all-endpoint check and OpenSSL drain optimization (2026-12-30)
+
+A quick check covered the pre-optimization defect-fix tree against parent
+`9c72a4261a` using the documented `8x25` load case (`connections=8`, `streams=25`,
+`procs=8`, 3 s warm-up, 12 s window) after a `1x32` JVM-warming run. The
+benchmark base and native libraries were held fixed for each endpoint. The
+following are means of the clean measured runs; ranges are included because the
+host remained shared. All retained measured runs had zero errors. A few
+warm-up generations hit the documented startup race and were not used for the
+performance conclusions.
+
+| endpoint | current rps, mean (range) | current us/req | parent rps, mean (range) | parent us/req |
+|---|---:|---:|---:|---:|
+| OpenSSL | 115.36k (114.65-116.04k) | 8.55-8.66 | 117.36k (116.07-118.19k) | 8.39-8.54 |
+| quiche | 91.38k (91.13-91.63k) | 10.81-10.87 | 90.40k (89.81-90.99k) | 10.90-11.04 |
+| ngtcp2 | 88.83k (88.71-88.95k) | 11.09-11.12 | 87.65k (86.76-88.53k) | 11.16-11.36 |
+
+OpenSSL was about 1.7 % below its parent in this window (8.60 versus 8.46
+us/req on average), while quiche and ngtcp2 were at or above their parents.
+Because the OpenSSL difference was small and host-sensitive, rps alone was not
+used to attribute it to a commit. Steady-state JFR profiles pointed to the
+per-query confined arena in `SSL_get_stream_write_buf_stat()`; the earlier
+OpenSSL poll/bindings changes had replaced the earlier reusable value scratch
+with an arena for each statistic query. Targeted A/B runs confirmed that sharing
+scratch within a drain pass recovered the lost throughput.
+
+The retained optimization lazily allocates one confined
+eight-byte value segment per non-empty drain pass and closes it on every exit.
+Allocation is inside the existing per-stream catch path, so allocation failures
+retain the established drain error handling. Passes that do not query a write
+statistic do not allocate an arena, and the public single-query binding remains
+call-scoped. The final pre-optimization/optimized A/B was:
+
+| variant | runs (rps) | mean rps | us/req |
+|---|---:|---:|---:|
+| pre-optimization defect-fix tree | 116,367.8 / 115,610.2 | 115,989.0 | 8.5 / 8.6 |
+| optimized tree | 117,008.7 / 118,549.8 | 117,779.3 | 8.5 / 8.3 |
+
+The optimized mean is about 1.5 % higher and is back within the parent and
+Section 31 host-noise range. No quiche or ngtcp2 source path was changed by this
+optimization.
+
+The full HTTP/3 suites pass after the change: default/OpenSSL, `--quiche`, and
+`--ngtcp2` each ran 742 tests with 0 failures and 0 errors (18, 47, and 28
+skipped respectively). Raw shards are `/home/opencode/h3bench/out.strict-*`,
+`out.current-*`, `out.parent-*`, and `out.ab-*`; steady-state profiles are
+`/tmp/opencode/jfr2-current.jfr` and `/tmp/opencode/jfr2-parent.jfr`. The
+benchmark base's original jars and connector configuration were restored
+afterwards.

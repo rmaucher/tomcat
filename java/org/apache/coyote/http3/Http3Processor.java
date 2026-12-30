@@ -423,6 +423,14 @@ class Http3Processor extends AbstractProcessor
      */
     private volatile boolean connectionFailed = false;
 
+    /*
+     * Serialises the check-and-set that makes connection failure single-shot.
+     * The flag remains volatile for the many lock-free readers, while all
+     * callers of failConnection() use this lock for the transition and the
+     * output-queue cleanup.
+     */
+    private final Object connectionFailureLock = new Object();
+
     /**
      * Set by {@link ActionCode#CLOSE_NOW} to make every later response write
      * a no-op. HTTP/3 has no output filter equivalent to the HTTP/1.1
@@ -991,17 +999,12 @@ class Http3Processor extends AbstractProcessor
             rp.setStage(org.apache.coyote.Constants.STAGE_PREPARE);
             prepareRequest();
 
-            // A malformed host header whose value cannot be parsed at all is
-            // recorded by compareAuthority() as a note because the decode
-            // path cannot itself send the response - provided the
-            // :authority already resolved a server name, since
-            // validateHeadersInternal() above rejects a request whose
-            // server name is still missing (an :authority whose host cannot
-            // be parsed at all never sets a server name, so for http/https it
-            // takes that stream-error path rather than reaching this note;
-            // an authority with a parseable host but an invalid port still
-            // records the note). Surface the note as a 400 Bad Request,
-            // mirroring HTTP/2's StreamProcessor.validateRequest().
+            // Surface a bad-request note recorded while decoding :authority
+            // or Host as a 400 Bad Request, mirroring HTTP/2's
+            // StreamProcessor.validateRequest(). Validation may reject the
+            // authority first (including a plain CONNECT without a valid
+            // authority-form port), in which case it never reaches this
+            // note check.
             if (request.getNote(Request.NOTE_BAD_REQUEST) != null) {
                 requestStarted = true;
                 return sendProtocolErrorResponse(socketWrapper,
@@ -1092,7 +1095,7 @@ class Http3Processor extends AbstractProcessor
                 // The complete 500 response is in place; stop an unread
                 // request body with H3_NO_ERROR and conclude normally.
                 abandonRequestReadIfNeeded(socketWrapper);
-                concludeStream(socketWrapper);
+                concludeStreamSynchronously(socketWrapper);
                 return SocketState.CLOSED;
             }
 
@@ -1177,7 +1180,7 @@ class Http3Processor extends AbstractProcessor
             }
 
             // Conclude the response stream after the request-stream scans.
-            concludeStream(socketWrapper);
+            concludeStreamSynchronously(socketWrapper);
 
             return SocketState.CLOSED;
 
@@ -1554,15 +1557,20 @@ class Http3Processor extends AbstractProcessor
      * @param error The connection error
      */
     private void failConnection(SocketWrapperBase<?> socketWrapper, Http3Error error) {
-        if (connectionFailed) {
-            return;
+        synchronized (connectionFailureLock) {
+            if (connectionFailed) {
+                return;
+            }
+            connectionFailed = true;
+            reusable = false;
+            outputBuffer.discardPendingFrames();
+            // Failures that are not stream-scoped still make every later write a
+            // no-op; this mirrors the stream-scoped suppression above.
+            swallowResponse = true;
         }
-        connectionFailed = true;
-        reusable = false;
-        outputBuffer.discardPendingFrames();
-        // Failures that are not stream-scoped still make every later write a
-        // no-op; this mirrors the stream-scoped suppression above.
-        swallowResponse = true;
+        // Only the thread that won the transition above reaches the native
+        // teardown. Releasing the lock before calling into the connection
+        // avoids holding it across a native/poll-thread hop.
         QuicConnection conn = quicConnection(socketWrapper);
         if (conn != null) {
             if (log.isDebugEnabled()) {
@@ -2048,7 +2056,7 @@ class Http3Processor extends AbstractProcessor
         // H3_NO_ERROR (RFC 9114 Section 4.1).
         abandonRequestReadIfNeeded(socketWrapper);
         noteStreamAbandoned();
-        concludeStream(socketWrapper);
+        concludeStreamSynchronously(socketWrapper);
         return SocketState.CLOSED;
     }
 
@@ -2098,9 +2106,10 @@ class Http3Processor extends AbstractProcessor
         // could leave the remainder staged while FIN overtakes it, truncating
         // or losing the error response. A Valve that installs a WriteListener
         // before an error response is not prevented from doing so:
-        // sendHeadersFrame() then queues this frame on the non-blocking path,
-        // and the normal write-interest machinery must drain it. The error
-        // path does not force blocking I/O when a listener is active.
+        // sendHeadersFrame() then queues this frame on the non-blocking path.
+        // Synchronous completion drains that queue with blocking I/O before
+        // concluding; asynchronous completion uses write interest. This method
+        // itself does not force blocking I/O when a listener is active.
         // Claim the response before the write so a partial HEADERS frame
         // that throws leaves the stream in a non-retryable state: sending a
         // second response HEADERS frame after a partial one would corrupt the
@@ -2570,10 +2579,23 @@ class Http3Processor extends AbstractProcessor
         if (!inputBufferHasData || !inputBuffer.hasRemaining()) {
             return false;
         }
-        int start = inputBuffer.position();
+        return hasReadableFrameInBuffer(inputBuffer);
+    }
+
+
+    /*
+     * Pure frame scan over the supplied buffer. The buffer position is
+     * restored before returning, so repeated readiness calls remain
+     * idempotent.
+     */
+    private boolean hasReadableFrameInBuffer(ByteBuffer buf) {
+        if (buf == null || !buf.hasRemaining()) {
+            return false;
+        }
+        int start = buf.position();
         try {
-            while (inputBuffer.hasRemaining()) {
-                if (!parseFrameHeader(inputBuffer, frameHeader)) {
+            while (buf.hasRemaining()) {
+                if (!parseFrameHeader(buf, frameHeader)) {
                     return false;
                 }
                 long frameLength = frameHeader[1];
@@ -2583,7 +2605,7 @@ class Http3Processor extends AbstractProcessor
                             // At least one payload byte must be buffered for
                             // the next read to make progress; a complete
                             // header alone would block waiting for payload.
-                            return inputBuffer.hasRemaining();
+                            return buf.hasRemaining();
                         }
                         // A zero-length DATA frame makes no progress; skip it
                         // and keep looking for a frame that does.
@@ -2592,7 +2614,7 @@ class Http3Processor extends AbstractProcessor
                         // Reading a complete trailer section reports EOF. An
                         // incomplete payload cannot make progress without more
                         // socket data.
-                        return frameLength <= inputBuffer.remaining();
+                        return frameLength <= buf.remaining();
                     }
                     case CONTROL_ONLY -> {
                         // The header alone determines the mandated connection
@@ -2604,18 +2626,47 @@ class Http3Processor extends AbstractProcessor
                         // a later frame may still yield body data or EOF. A
                         // partially buffered payload would need more socket
                         // data before any progress is possible.
-                        if (frameLength > inputBuffer.remaining()) {
+                        if (frameLength > buf.remaining()) {
                             return false;
                         }
-                        inputBuffer.position(
-                                inputBuffer.position() + (int) frameLength);
+                        buf.position(buf.position() + (int) frameLength);
                     }
                 }
             }
             return false;
         } finally {
-            inputBuffer.position(start);
+            buf.position(start);
         }
+    }
+
+
+    /*
+     * Pure lookahead for staged ignored-frame skip or trailer payload state.
+     * Returns true when the staged operation can be completed from bytes
+     * already buffered in the protocol input buffer and the following bytes
+     * can make body/EOF progress. No buffer position or parser state is
+     * changed, so repeated readiness calls remain idempotent.
+     */
+    private boolean stagedReadProgress() {
+        Http3InputBuffer h3Input = (Http3InputBuffer) request.getInputBuffer();
+        if (h3Input.pendingSkipRemaining > 0) {
+            if (!inputBufferHasData ||
+                    inputBuffer.remaining() < h3Input.pendingSkipRemaining) {
+                return false;
+            }
+            ByteBuffer view = inputBuffer.duplicate();
+            view.position(view.position() + (int) h3Input.pendingSkipRemaining);
+            return hasReadableFrameInBuffer(view);
+        }
+        if (h3Input.trailerPayload != null) {
+            int targetLength = h3Input.trailerPayloadLength >= 0 ?
+                    h3Input.trailerPayloadLength :
+                    h3Input.trailerPayload.limit();
+            int needed = Math.max(0,
+                    targetLength - h3Input.trailerPayload.position());
+            return inputBufferHasData && inputBuffer.remaining() >= needed;
+        }
+        return false;
     }
 
 
@@ -2638,6 +2689,33 @@ class Http3Processor extends AbstractProcessor
                 frameHeader[1] > 0 && inputBuffer.hasRemaining();
         inputBuffer.position(start);
         return hasPayload;
+    }
+
+
+    /*
+     * Whether a clean FIN can be advertised as readable without allowing the
+     * next non-blocking read to return 0 for a non-zero-length read. This is
+     * a pure probe: it does not consume staged skip/trailer state or buffered
+     * bytes, so repeated readiness calls remain idempotent.
+     */
+    private boolean isFinReadReady(SocketWrapperBase<?> socketWrapper) {
+        if (!isStreamFin(socketWrapper)) {
+            return false;
+        }
+        Http3InputBuffer h3Input = (Http3InputBuffer) request.getInputBuffer();
+        if (h3Input.isTrailersReceived() || h3Input.isBodyComplete()) {
+            return false;
+        }
+        if (inputBufferHasData && inputBuffer.hasRemaining()) {
+            return false;
+        }
+        QuicSocketWrapper qw = quicWrapper(socketWrapper);
+        if (qw != null && qw.hasBufferedReadData()) {
+            return false;
+        }
+        return h3Input.trailerPayload == null &&
+                h3Input.partialDataRemaining == 0 &&
+                h3Input.pendingSkipRemaining == 0;
     }
 
 
@@ -4022,14 +4100,19 @@ class Http3Processor extends AbstractProcessor
                 return true;
             }
         }
-        // A clean FIN that has not been consumed yet (the body is not marked
-        // complete and no trailer section was decoded) must also wake an async
-        // reader: the next read drains buffered data and returns EOF, allowing
-        // onAllDataRead() (or the Content-Length shortfall error) to be
-        // delivered. Without this check the listener would wait for a socket
-        // event that never arrives again.
-        if (isStreamFin(getSocketWrapper()) && !h3Input.isTrailersReceived() &&
-                !h3Input.isBodyComplete()) {
+        // A clean FIN with no buffered or staged data can be advertised
+        // immediately: the next read will drain to EOF (or report the
+        // Content-Length shortfall). This pure check runs before any buffer
+        // refill, so repeated readiness calls remain idempotent.
+        if (isFinReadReady(getSocketWrapper())) {
+            return true;
+        }
+        // A staged ignored-frame skip or trailer payload can make progress
+        // from bytes already buffered in the protocol input buffer. Report
+        // ready only when the following bytes can yield body data, EOF or a
+        // terminal error; this pure lookahead does not consume anything, so
+        // repeated readiness calls remain idempotent.
+        if (stagedReadProgress()) {
             return true;
         }
         // The readiness probes below parse the shared input buffer and
@@ -4069,13 +4152,12 @@ class Http3Processor extends AbstractProcessor
             } else if (h3Input.pendingSkipRemaining == 0 &&
                     h3Input.trailerPayload == null) {
                 // The probes below parse the bytes at the current input-buffer
-                // position as a frame header. While an ignored-frame payload
-                // skip or a trailer payload is staged, those bytes are payload
-                // continuation bytes, not a frame header; parsing them would
-                // falsely advertise the stream as readable and let the next
-                // read block while it drains the staged payload. Fall through
-                // to the wrapper check instead; already-buffered body bytes
-                // are still reported by super.isReadyForRead().
+                // position as a frame header. Only run them when no
+                // ignored-frame payload skip or trailer payload is staged:
+                // in those states the bytes are payload continuation, not a
+                // frame header. stagedReadProgress() above has already checked
+                // whether the staged operation can make progress from buffered
+                // bytes; otherwise continue to the wrapper check below.
                 // A DATA frame whose header is complete but payload is only
                 // partially buffered can still deliver those buffered payload
                 // bytes on the next read, even though the frame is not
@@ -4149,9 +4231,7 @@ class Http3Processor extends AbstractProcessor
                         // drain (and buffered body/replay bytes).
                         if (isStreamReset(socketWrapper) ||
                                 isStreamConnectionClosed(socketWrapper) ||
-                                (isStreamFin(socketWrapper) &&
-                                        !h3Input.isTrailersReceived() &&
-                                        !h3Input.isBodyComplete()) ||
+                                isFinReadReady(socketWrapper) ||
                                 h3Input.available() > 0) {
                             return true;
                         }
@@ -5061,12 +5141,13 @@ class Http3Processor extends AbstractProcessor
      * while the insert count already covers its declared (snapshotted)
      * Required Insert Count, and every dynamic reference at or above that
      * RIC is rejected as a decompression failure (RFC 9204 Section 2.2.3)
-     * before the blocked check could apply. A field section that blocks a
-     * second time after the wait (for example because the sender under-declared
-     * its Required Insert Count, or because reconstructing the count after
-     * further inserts selects a larger value), or one that cannot be
-     * unblocked within the timeout or beyond the per-connection blocked-stream
-     * limit, is conservatively treated as a decompression failure.
+     * before the blocked check could apply. The blocked exception carries the
+     * original prefix context into the retry, so later inserts cannot change
+     * its wrap point. A field section that blocks a second time after
+     * the wait (for example because the sender under-declared its Required
+     * Insert Count), or one that cannot be unblocked within the timeout or
+     * beyond the per-connection blocked-stream limit, is conservatively treated
+     * as a decompression failure.
      */
     private void decodeFieldSection(ByteBuffer payload)
             throws Http3Exception, QpackException {
@@ -5110,7 +5191,7 @@ class Http3Processor extends AbstractProcessor
             // a field section for an abandoned stream.
             throwIfStreamAbandoned();
             payload.position(blockStart);
-            qpackDecoder.decodeHeaderBlock(payload, this, maxHeaderCount, maxHeaderSize);
+            qpackDecoder.decodeHeaderBlock(payload, this, maxHeaderCount, maxHeaderSize, e);
             // The reset can also arrive during the re-decode. The section
             // must not reach validateHeadersInternal()/dispatch after the
             // request has been abandoned.
@@ -5158,30 +5239,36 @@ class Http3Processor extends AbstractProcessor
             // prematurely).
             long deadline = deadlineFromNow(
                     protocol.getQpackBlockedStreamTimeoutMs());
-            synchronized (decoder) {
-                while (!decoder.isClosed() &&
-                        decoder.getTotalInserts() < requiredInsertCount) {
-                    throwIfStreamAbandoned();
+            Object waitMonitor = decoder.getBlockedWaitMonitor();
+            while (true) {
+                // Do not call into the stream wrapper while holding the wait
+                // monitor: insert processing takes the decoder monitor first.
+                throwIfStreamAbandoned();
+                synchronized (waitMonitor) {
+                    if (decoder.isClosed() ||
+                            decoder.getTotalInserts() >= requiredInsertCount) {
+                        break;
+                    }
                     long remainingNanos = nanosRemaining(deadline);
                     long remainingMillis = TimeUnit.NANOSECONDS.toMillis(remainingNanos);
                     if (remainingMillis <= 0) {
                         return false;
                     }
                     try {
-                        decoder.wait(Math.min(remainingMillis,
+                        waitMonitor.wait(Math.min(remainingMillis,
                                 BLOCKED_STREAM_STATE_CHECK_MS));
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                         return false;
                     }
                 }
-                // The inserts can arrive at the same time as a reset. Check
-                // the stream state before letting the caller re-decode and
-                // dispatch the section.
-                throwIfStreamAbandoned();
-                return !decoder.isClosed() &&
-                        decoder.getTotalInserts() >= requiredInsertCount;
             }
+            // The inserts can arrive at the same time as a reset. Check
+            // the stream state before letting the caller re-decode and
+            // dispatch the section.
+            throwIfStreamAbandoned();
+            return !decoder.isClosed() &&
+                    decoder.getTotalInserts() >= requiredInsertCount;
         } finally {
             manager.releaseBlockedStreamSlot(conn);
         }
@@ -6246,6 +6333,32 @@ class Http3Processor extends AbstractProcessor
     }
 
 
+    /*
+     * Concludes a response on a synchronous completion path. A WriteListener
+     * may have left frames queued even though service() is about to return
+     * CLOSED. Drain those frames with blocking I/O before concluding;
+     * otherwise the endpoint releases the stream with the queued response
+     * and deferred FIN still unwritten. Asynchronous completion retains the
+     * non-blocking write-interest path.
+     */
+    private void concludeStreamSynchronously(SocketWrapperBase<?> socketWrapper) {
+        try {
+            if (outputBuffer.hasPendingData()) {
+                outputBuffer.flushBlocking();
+            }
+        } catch (IOException e) {
+            // A partial response must not be followed by a clean FIN. Match
+            // the other synchronous write-failure paths: record the failure,
+            // release any unprocessed QPACK references and reset the stream.
+            setErrorState(ErrorState.CLOSE_NOW, e);
+            noteStreamAbandoned();
+            resetStream(socketWrapper, Http3Error.H3_INTERNAL_ERROR);
+            return;
+        }
+        concludeStream(socketWrapper);
+    }
+
+
     /**
      * Concludes the bidirectional stream after the response is complete.
      * Per RFC 9114, the server must conclude (send FIN) the stream after
@@ -6402,7 +6515,14 @@ class Http3Processor extends AbstractProcessor
                 // HEADER_BLOCKED must be retried later even if the read
                 // state already reports FINISHED, because the header bytes
                 // may still be waiting in the wrapper/native buffers.
-                if (headerResult == HEADER_ENDED && hasPartialFrameData()) {
+                if (headerResult == HEADER_BLOCKED) {
+                    // A would-block can leave a partial trailing field
+                    // section (including a partial HEADERS header). The scan
+                    // is about to abandon that section, so release any dynamic
+                    // table references it may contain just as the trailer
+                    // decode path does.
+                    noteStreamAbandoned();
+                } else if (headerResult == HEADER_ENDED && hasPartialFrameData()) {
                     handleIncompleteFramePayload(socketWrapper, inBuf, true);
                 }
                 return;
@@ -7164,8 +7284,9 @@ class Http3Processor extends AbstractProcessor
                 // header, again matching HTTP/2.
                 if (request.serverName().isNull()) {
                     // No :authority (or a :authority too malformed to set
-                    // it - the note records that for the 400 path). First
-                    // Host field: use it.
+                    // it). First Host field: use it; validation below
+                    // determines whether Host is an acceptable authority
+                    // source for this request.
                     hostHeaderSeen = true;
                     parseAuthority(value);
                 } else if (!hostHeaderSeen) {
@@ -7346,7 +7467,8 @@ class Http3Processor extends AbstractProcessor
                         Http3Error.H3_MESSAGE_ERROR, streamId);
             }
         } catch (IllegalArgumentException iae) {
-            // Bad :authority / host header -> 400 response
+            // Record the malformed Host value for service() to handle as a
+            // bad request if validation reaches the note check.
             request.setNote(org.apache.coyote.Request.NOTE_BAD_REQUEST, Boolean.TRUE);
         }
     }
@@ -8982,11 +9104,10 @@ class Http3Processor extends AbstractProcessor
         private static final int LISTENER_BLOCKING = 1;
         private static final int LISTENER_NON_BLOCKING = 2;
         /*
-         * A single volatile field holds both the checked latch and the
-         * selected mode. A thread that observes a latched state is therefore
-         * guaranteed to see the matching mode; separate latch and mode
-         * fields could be observed in a state where the latch is set but the
-         * mode is still stale.
+         * Tracks whether the listener mode has been checked and the most
+         * recently selected mode in one volatile field. The mode is
+         * re-evaluated whenever the current listener changes; this is
+         * bookkeeping for recycling and does not fix the mode for the response.
          */
         private volatile int listenerState = LISTENER_UNCHECKED;
         private volatile boolean queueUsed = false;
@@ -9444,10 +9565,10 @@ class Http3Processor extends AbstractProcessor
 
 
         boolean needsReset() {
-            // The listener state must also be cleared: leaving a latched mode
-            // set would keep a later pooled request on the latched path even
-            // though its own listener state differs. resetOrFailed covers a
-            // discarded queue whose other flags have already been cleared.
+            // Reset any previously checked listener mode as well as a used
+            // queue so the next request starts with its listener mode
+            // unchecked. resetOrFailed covers a discarded queue whose other
+            // flags have already been cleared.
             return resetOrFailed || queueUsed ||
                     listenerState != LISTENER_UNCHECKED;
         }

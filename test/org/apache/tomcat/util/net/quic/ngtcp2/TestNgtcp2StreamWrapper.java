@@ -85,6 +85,19 @@ public class TestNgtcp2StreamWrapper {
 
 
     @Test
+    public void testSetDeregisteredToleratesNullConnection() throws Exception {
+        Assume.assumeTrue("ngtcp2 bindings unavailable", ngtcp2Available());
+
+        Object stream = createStream(ByteBuffer.allocate(1024));
+        stream.getClass().getMethod("setWriteInterestIfAbsent").invoke(stream);
+        stream.getClass().getMethod("setReadInterestIfAbsent").invoke(stream);
+        stream.getClass().getMethod("setDeregistered").invoke(stream);
+        Assert.assertTrue((Boolean) stream.getClass().getMethod("isDeregistered")
+                .invoke(stream));
+    }
+
+
+    @Test
     public void testShrinkReadBufferOnlyWhenEmpty() throws Exception {
         Assume.assumeTrue("ngtcp2 bindings unavailable", ngtcp2Available());
 
@@ -103,5 +116,12 @@ public class TestNgtcp2StreamWrapper {
         shrink.invoke(nonEmptyStream, Integer.valueOf(1024));
         Assert.assertEquals("A non-empty buffer must not be shrunk", 16384,
                 readBuffer(nonEmptyStream).capacity());
+
+        ByteBuffer flipped = ByteBuffer.allocate(16384);
+        flipped.put((byte) 1).flip();
+        Object flippedStream = createStream(flipped);
+        shrink.invoke(flippedStream, Integer.valueOf(1024));
+        Assert.assertEquals("A read-mode buffer must not be shrunk", 16384,
+                readBuffer(flippedStream).capacity());
     }
 }

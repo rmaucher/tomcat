@@ -36,8 +36,9 @@ import org.apache.tomcat.util.res.StringManager;
  * <p>
  * All native socket, wake-up, address-family, error and ABI details are owned
  * by an implementation of this class. The endpoint and the other QUIC classes
- * use the semantic operations exposed here so that a new operating-system
- * implementation can be added without changing the HTTP/3 protocol code.
+ * use the semantic operations exposed here to keep native details encapsulated.
+ * Adding a new operating-system implementation may also require updating the
+ * endpoint's platform-specific binding-failure classification.
  * <p>
  * The OpenSSL QUIC endpoint is currently implemented only for Linux LP64 on
  * the architectures whose UAPI flag values match the asm-generic definitions
@@ -146,9 +147,7 @@ abstract class QuicPlatformSupport {
         // recognized so tests and diagnostics can force the unavailable path.
         if ("macos".equalsIgnoreCase(value) || "bsd".equalsIgnoreCase(value) ||
                 "windows".equalsIgnoreCase(value)) {
-            String osName = System.getProperty("os.name", "")
-                    .toLowerCase(Locale.ENGLISH);
-            return new QuicPlatformUnavailable(osName,
+            return new QuicPlatformUnavailable(value.toLowerCase(Locale.ENGLISH),
                     System.getProperty("os.arch", ""),
                     sm.getString("quicPlatform.overrideNotImplemented",
                             value));
@@ -224,12 +223,24 @@ abstract class QuicPlatformSupport {
                 throw new IllegalStateException(sm.getString(
                         "quicPlatform.abiNull", candidate.name()));
             }
-            if (candidate.isAvailable()) {
+            boolean available = candidate.isAvailable();
+            if (available && !candidateAbi.isSupported()) {
+                // Do not select an available implementation whose ABI cannot
+                // be used. The catch below converts this to an unavailable
+                // implementation with a useful diagnostic.
+                throw new IllegalStateException(
+                        "Unsupported ABI: " + candidateAbi.description());
+            }
+            if (available) {
                 if (log.isDebugEnabled()) {
                     log.debug(sm.getString("quicPlatform.selected",
                             candidate.name(), candidateAbi.description()));
                 }
-                return candidate;
+                // Keep the validated ABI in a selected-platform view. Other
+                // classes call abi() again while initialising their own static
+                // state; delegating that call to a stateful custom implementation
+                // could then validate one ABI and use a different one.
+                return new ValidatedPlatformSupport(candidate, candidateAbi);
             }
             return new QuicPlatformUnavailable(candidate.id().name(),
                     System.getProperty("os.arch", ""),
@@ -248,6 +259,90 @@ abstract class QuicPlatformSupport {
             }
             return new QuicPlatformUnavailable(platformId,
                     System.getProperty("os.arch", ""), describeFailure(t));
+        }
+    }
+
+
+    /**
+     * Selected-platform view that pins the ABI validated during selection.
+     * All other operations delegate to the selected implementation. In
+     * particular, repeated abi() calls by the endpoint and binding classes do
+     * not re-enter a custom implementation whose method may be stateful.
+     */
+    private static final class ValidatedPlatformSupport extends QuicPlatformSupport {
+
+        private final QuicPlatformSupport delegate;
+        private final Abi abi;
+
+        ValidatedPlatformSupport(QuicPlatformSupport delegate, Abi abi) {
+            this.delegate = delegate;
+            this.abi = abi;
+        }
+
+        @Override
+        PlatformId id() {
+            return delegate.id();
+        }
+
+        @Override
+        String name() {
+            return delegate.name();
+        }
+
+        @Override
+        boolean isAvailable() {
+            return true;
+        }
+
+        @Override
+        String unavailableReason() {
+            return null;
+        }
+
+        @Override
+        Abi abi() {
+            return abi;
+        }
+
+        @Override
+        BoundUdpSocket bindUdpSocket(InetAddress address, int port,
+                UdpSocketOptions options) throws QuicPlatformException {
+            return delegate.bindUdpSocket(address, port, options);
+        }
+
+        @Override
+        void close(SocketHandle socket) {
+            delegate.close(socket);
+        }
+
+        @Override
+        int openSslFd(SocketHandle socket) throws QuicPlatformException {
+            return delegate.openSslFd(socket);
+        }
+
+        @Override
+        String describe(SocketHandle socket) {
+            return delegate.describe(socket);
+        }
+
+        @Override
+        boolean isIPv4Family(int nativeFamily) {
+            return delegate.isIPv4Family(nativeFamily);
+        }
+
+        @Override
+        boolean isIPv6Family(int nativeFamily) {
+            return delegate.isIPv6Family(nativeFamily);
+        }
+
+        @Override
+        int decodePeerPort(int rawPort) {
+            return delegate.decodePeerPort(rawPort);
+        }
+
+        @Override
+        Wakeup createWakeup(SocketHandle socket) throws QuicPlatformException {
+            return delegate.createWakeup(socket);
         }
     }
 
@@ -340,8 +435,12 @@ abstract class QuicPlatformSupport {
     /**
      * Returns the ABI description used by the OpenSSL binding layer.
      * Implementations that are unavailable still return a non-null placeholder
-     * so that class initialisation can complete; no native call is made with
-     * that placeholder because {@code QUIC_AVAILABLE} is false.
+     * so that class initialisation can complete. The endpoint and binding paths
+     * reject unsupported ABIs before native access. Implementations must return
+     * a non-null immutable {@code Abi}. The selector validates the first value
+     * and exposes that value through a selected-platform view, so repeated
+     * calls by other classes cannot observe a different ABI from a stateful
+     * custom implementation.
      *
      * @return The ABI description
      */
@@ -502,11 +601,11 @@ abstract class QuicPlatformSupport {
 
 
     /**
-     * A classified platform failure. Native error codes are captured at the
-     * call site and exposed only through semantic predicates. A
-     * {@code nativeCode} of 0 means no native call was attempted (for example
-     * a platform-unavailable failure); the rendered {@code (error=[0])}
-     * suffix is then not an errno.
+     * A classified platform failure. The numeric native code is retained only
+     * in the diagnostic message; programmatic classification is exposed only
+     * through the boolean predicates. A {@code nativeCode} of 0 means no native
+     * call was attempted (for example a platform-unavailable failure); the
+     * rendered {@code (error=[0])} suffix is then not an errno.
      */
     static class QuicPlatformException extends IOException {
 
@@ -594,11 +693,12 @@ abstract class QuicPlatformSupport {
         /**
          * Layout used when no platform implementation is available. The
          * hard-coded offsets are only meaningful on LP64; the ABI is marked
-         * unsupported and its offsets are never used for native access, so
-         * the inconsistency on other JVMs is inert. Shared instance so the
-         * static ABI caches of the endpoint/bindings do not hold distinct
-         * placeholder instances (matching the Linux implementation's shared
-         * constant).
+         * unsupported. Endpoint and binding paths reject unsupported ABIs
+         * before native access. Callers using {@code QuicPoll} or
+         * {@code QuicPollSet} directly must check {@link #isSupported()} before
+         * using these layouts for native access. Shared instance so the static
+         * ABI caches of the endpoint/bindings do not hold distinct placeholder
+         * instances (matching the Linux implementation's shared constant).
          */
         private static final Abi PLACEHOLDER = createPlaceholder();
 

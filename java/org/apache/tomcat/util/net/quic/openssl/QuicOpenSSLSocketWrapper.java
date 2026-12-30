@@ -479,12 +479,13 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
 
     /**
      * Whether a read can make progress without waiting for a new native
-     * readable edge: bytes are already in the wrapper read buffer, or the
-     * stream has moved to a terminal read state (the prefetch may have
-     * consumed the FIN/reset edge together with the data). The buffer probe
-     * uses {@code tryLock} because the poll thread may call the wait inline
-     * while an application reader owns the lock; such a reader will drain the
-     * buffer itself, and blocking here could deadlock a poll-thread hop.
+     * readable edge: bytes are already in the wrapper read buffer or the
+     * stream's staging buffer, or the stream has moved to a terminal read
+     * state (the prefetch may have consumed the FIN/reset edge together with
+     * the data). The buffer probe uses {@code tryLock} because the poll thread
+     * may call the wait inline while an application reader owns the lock; such
+     * a reader will drain the buffers itself, and blocking here could deadlock
+     * a poll-thread hop.
      *
      * @return {@code true} if a read can make progress immediately
      */
@@ -506,7 +507,18 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
         }
         try {
             SocketBufferHandler handler = socketBufferHandler;
-            return handler != null && !handler.isReadBufferEmpty();
+            if (handler == null) {
+                return false;
+            }
+            if (!handler.isReadBufferEmpty()) {
+                return true;
+            }
+            // A read hop may have left bytes in the stream-owned staging
+            // buffer after the caller's wait timed out. The next read serves
+            // those bytes before attempting another native read. Do not force
+            // the lazily allocated buffer to exist just to probe it.
+            ByteBuffer staged = stream.peekReadBuffer();
+            return staged != null && staged.position() > 0;
         } finally {
             readLock.unlock();
         }
@@ -531,7 +543,8 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
             // The endpoint is shutting down and no longer signals waiters.
             return false;
         }
-        if (isClosed() || liveStream() == null) {
+        if (isClosed() || writeFailed || liveStream() == null ||
+                isStreamConcluded()) {
             // A terminal wrapper/stream/connection state may have been
             // signalled before this waiter registered its baseline; let the
             // caller retry so it observes the terminal write state instead of
@@ -544,7 +557,8 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
         try {
             pumpConnectionEvents(deadlineNanos);
             registerWriteInterest();
-            if (isClosed() || liveStream() == null) {
+            if (isClosed() || writeFailed || liveStream() == null ||
+                    isStreamConcluded()) {
                 return true;
             }
             if (!endpoint.isEndpointRunning() ||
@@ -642,6 +656,9 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
 
     @Override
     public boolean hasBufferedReadData() {
+        if (isClosed()) {
+            return false;
+        }
         // Must not block: the probe may be called from the poll thread (or a
         // worker) while another thread holds readLock and may itself be waiting
         // for a poll-thread hop; blocking here would deadlock the endpoint.
@@ -982,18 +999,23 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
      */
     @Override
     public void concludeStream() throws IOException {
-        QuicStreamWrapper stream = liveStream();
-        if (stream == null) {
-            return;
-        }
         // Serialize the conclusion with every write/staging operation. The
         // FIN must not land between two partial SSL_write_ex2() hops, and a
         // write hop must not run after the terminal FINISHED state. A
         // conclusion triggered from within a write path re-enters the lock.
-        long deadline = System.nanoTime() +
-                TimeUnit.MILLISECONDS.toNanos(blockingWriteTimeoutMs());
         writeLock.lock();
         try {
+            // The stream may have been retired while this caller waited for
+            // the write lock. Do not send a FIN on a stale stream.
+            QuicStreamWrapper stream = liveStream();
+            if (stream == null) {
+                return;
+            }
+            // Start the timeout only after lock acquisition: a concurrent
+            // blocking write may hold the lock while waiting for the poll
+            // thread, and that wait must not consume the conclusion budget.
+            long deadline = System.nanoTime() +
+                    TimeUnit.MILLISECONDS.toNanos(blockingWriteTimeoutMs());
             concludeStream(stream, deadline);
             stream.setConcluded();
         } finally {
@@ -1028,29 +1050,29 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
      */
     @Override
     public boolean resetStream(long errorCode) throws IOException {
-        QuicStreamWrapper stream = liveStream();
-        if (stream == null) {
-            return false;
-        }
-        // The reset discards the stream at the point the caller observes;
-        // any partially staged write data can no longer be delivered and its
-        // write interest is cleared below. The reset must not race a
-        // concurrent write. A reset triggered from within a write re-enters
-        // the lock.
+        // Serialize the reset with concurrent wrapper writes and check
+        // liveness after taking the lock. The endpoint re-checks the stream on
+        // the poll thread because the hop may be queued before a close.
         writeLock.lock();
         try {
+            QuicStreamWrapper stream = liveStream();
+            if (stream == null) {
+                return false;
+            }
             Boolean done = onPollThread(() -> endpoint.resetStream(stream, errorCode));
             boolean resetDone = done != null && done;
             if (resetDone) {
-                // A reset stream can never accept the staged bytes again.
-                // Clear the write-interest latch and its endpoint sweep entry:
-                // otherwise the sweep re-drives a flush against the terminal
-                // write state, doWrite() throws, and the sweep escalates the
-                // stream-level failure to failConnection(), tearing down the
-                // whole connection. Signal write waiters so a worker parked in
-                // awaitWritable() observes the terminal state instead of
-                // waiting out the stall deadline.
-                clearWriteInterest();
+                // A reset stream cannot accept more data. Make the terminal
+                // state visible before cleaning up so registrations racing
+                // the hop are released rather than resumed.
+                synchronized (writeInterestLock) {
+                    writeFailed = true;
+                    clearWriteInterest();
+                }
+                discardWriteBuffers();
+                // Signal write waiters so a worker parked in awaitWritable()
+                // observes the terminal state instead of waiting out the stall
+                // deadline.
                 signalWriteWaiter();
             }
             return resetDone;
@@ -1060,11 +1082,39 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
     }
 
 
+    /**
+     * Rejects new output after an uncertain native write failure.
+     *
+     * @throws IOException if the write side is terminally failed
+     */
+    private void checkWriteFailed() throws IOException {
+        if (writeFailed) {
+            throw new IOException(sm.getString("socketWrapper.quicStreamClosed"));
+        }
+    }
+
+
+    /**
+     * Rejects new output after failure, conclusion, reset or teardown. This
+     * check runs before the base class can stage bytes in either write buffer.
+     *
+     * @throws IOException if the write side cannot accept more data
+     */
+    private void checkWriteState() throws IOException {
+        checkWriteFailed();
+        QuicStreamWrapper stream = liveStream();
+        if (stream == null || stream.isConcluded()) {
+            throw new IOException(sm.getString("socketWrapper.quicStreamClosed"));
+        }
+    }
+
+
     @Override
     protected void writeBlocking(byte[] buf, int off, int len) throws IOException {
         writeLock.lock();
         try {
             checkNotClosed();
+            checkWriteState();
             super.writeBlocking(buf, off, len);
         } finally {
             writeLock.unlock();
@@ -1077,6 +1127,7 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
         writeLock.lock();
         try {
             checkNotClosed();
+            checkWriteState();
             super.writeBlocking(from);
         } finally {
             writeLock.unlock();
@@ -1089,6 +1140,7 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
         writeLock.lock();
         try {
             checkNotClosed();
+            checkWriteState();
             super.writeNonBlocking(buf, off, len);
         } finally {
             writeLock.unlock();
@@ -1101,6 +1153,7 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
         writeLock.lock();
         try {
             checkNotClosed();
+            checkWriteState();
             super.writeNonBlocking(from);
         } finally {
             writeLock.unlock();
@@ -1113,6 +1166,7 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
         writeLock.lock();
         try {
             checkNotClosed();
+            checkWriteFailed();
             super.flushBlocking();
         } finally {
             writeLock.unlock();
@@ -1177,14 +1231,17 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
 
 
     private boolean flushNonBlockingLocked() throws IOException {
-        if (writeFailed) {
-            clearWriteInterest();
-            return false;
-        }
         if (socketBufferHandler == null) {
             // Closed (see the doClose() contract): nothing to stage into or
             // drain, and no data is left for the caller to care about.
             return false;
+        }
+        if (writeFailed) {
+            clearWriteInterest();
+            // Do not report an empty flush while staged bytes remain. The
+            // caller must observe the terminal failure instead of dropping
+            // queued output as though it had been written.
+            throw new IOException(sm.getString("socketWrapper.quicStreamClosed"));
         }
         boolean dataLeft = !socketBufferHandler.isWriteBufferEmpty();
         if (dataLeft) {
@@ -1199,6 +1256,29 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
             }
         }
         return dataLeft;
+    }
+
+
+    /**
+     * Discards staged output during close or a successful reset. The caller
+     * holds {@code writeLock}; abandoned native hops use immutable snapshots
+     * and therefore cannot be mutated by this cleanup.
+     */
+    private void discardWriteBuffers() {
+        SocketBufferHandler handler = socketBufferHandler;
+        if (handler != null) {
+            handler.configureWriteBufferForWrite();
+            handler.getWriteBuffer().clear();
+        }
+        try {
+            nonBlockingWriteBuffer.write((buffer, block) -> {
+                buffer.position(buffer.limit());
+                return false;
+            }, false);
+        } catch (IOException e) {
+            // The discard sink does not throw; this is defensive only.
+            throw new AssertionError(e);
+        }
     }
 
 
@@ -1224,11 +1304,9 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
      * @throws IOException If an I/O error occurs
      */
     protected void doWrite(boolean block, ByteBuffer buffer, boolean conclude) throws IOException {
-        if (writeFailed) {
-            throw new IOException(sm.getString("socketWrapper.quicStreamClosed"));
-        }
+        checkWriteFailed();
         QuicStreamWrapper stream = liveStream();
-        if (stream == null) {
+        if (stream == null || (stream.isConcluded() && buffer.hasRemaining())) {
             throw new IOException(sm.getString("socketWrapper.quicStreamClosed"));
         }
 
@@ -1555,15 +1633,17 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
      * already-running native write. Later write and FIN tasks recheck the
      * flag, so an uncertain accepted prefix is never retried.
      */
-    private synchronized void markWriteFailed(QuicStreamWrapper stream) {
-        if (writeFailed) {
-            return;
-        }
-        writeFailed = true;
-        if (endpoint != null) {
-            clearWriteInterest();
-        } else {
-            writeInterest.set(false);
+    private void markWriteFailed(QuicStreamWrapper stream) {
+        synchronized (writeInterestLock) {
+            if (writeFailed) {
+                return;
+            }
+            writeFailed = true;
+            if (endpoint != null) {
+                clearWriteInterest();
+            } else {
+                writeInterest.set(false);
+            }
         }
         signalWriteWaiter();
         if (stream != null && stream.getConnection() != null && endpoint != null) {
@@ -1588,19 +1668,28 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
 
     @Override
     public void registerWriteInterest() {
-        if (writeFailed) {
-            return;
-        }
-        // Reference: pe_resume_write adds W to want_events
-        // Keep the latch and the sweep entry in one critical section. The
-        // endpoint may ignore the registration while stopped, in which case
-        // the latch must not remain set without a sweep entry.
+        // Keep the terminal-state check, latch and sweep entry in one critical
+        // section. markWriteFailed() uses the same lock, so a concurrent
+        // failure cannot be overwritten by this registration.
         boolean registered;
         synchronized (writeInterestLock) {
+            if (writeFailed || isClosed() || liveStream() == null ||
+                    isStreamConcluded()) {
+                clearWriteInterest();
+                return;
+            }
             registered = endpoint.addWriteInterest(this);
             writeInterest.set(registered);
+            if (registered && !endpoint.isEndpointRunning()) {
+                // Stop may have cleared the sweep set after the add. Do not
+                // leave a latch without a poll loop to service it.
+                clearWriteInterest();
+                registered = false;
+            }
         }
         if (registered) {
+            // Reference: pe_resume_write adds W to want_events. The poll-task
+            // re-checks the latch and terminal state before setting the bit.
             resumeInterest(QuicPoll.SSL_POLL_EVENT_W);
         }
     }
@@ -1608,13 +1697,16 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
 
     /**
      * Clears the latched write interest and releases the endpoint's sweep
-     * entry. Called by close paths, where clearing a concurrently registered
-     * interest is harmless because the stream is going away.
+     * entry. Called by close/deregistration paths and by terminal write-state
+     * transitions (write failure, successful reset and a flush observing a
+     * failed write). The lock serializes the clear with registration so the
+     * latch and endpoint set are updated together.
      */
     void clearWriteInterest() {
         synchronized (writeInterestLock) {
             writeInterest.set(false);
             endpoint.removeWriteInterest(this);
+            disarmWriteInterest();
         }
     }
 
@@ -1634,9 +1726,56 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
             if (writeInterest.get()) {
                 return false;
             }
-            endpoint.removeWriteInterest(this);
+            clearWriteInterest();
             return true;
         }
+    }
+
+
+    /**
+     * Invalidates the latch during endpoint stop without taking
+     * {@code writeInterestLock}. The registration lock prevents a concurrent
+     * add from surviving the stop-time set clear; registration also re-checks
+     * the running flag before publishing its latch.
+     */
+    void invalidateWriteInterest() {
+        writeInterest.set(false);
+    }
+
+
+    /**
+     * Disarms the native W bit after the application latch is cleared. The
+     * queued task re-checks the latch so a newer registration is not disarmed
+     * by an older clear.
+     */
+    private void disarmWriteInterest() {
+        QuicStreamWrapper stream = getSocket();
+        if (stream == null || stream.isFreed() || stream.isDeregistered()) {
+            return;
+        }
+        if (endpoint.isPollThread()) {
+            QuicPollItem item = getPollItem();
+            if (item != null) {
+                item.setWantEvents(item.getWantEvents() & ~QuicPoll.SSL_POLL_EVENT_W);
+            }
+            return;
+        }
+        endpoint.submitPollTask(() -> {
+            synchronized (writeInterestLock) {
+                if (writeInterest.get()) {
+                    return;
+                }
+                QuicStreamWrapper currentStream = getSocket();
+                if (currentStream == null || currentStream.isFreed() ||
+                        currentStream.isDeregistered()) {
+                    return;
+                }
+                QuicPollItem item = getPollItem();
+                if (item != null) {
+                    item.setWantEvents(item.getWantEvents() & ~QuicPoll.SSL_POLL_EVENT_W);
+                }
+            }
+        });
     }
 
 
@@ -1670,19 +1809,54 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
      * poll thread cannot deadlock it.
      */
     private void resumeInterest(long event) {
-        QuicPollItem item = getPollItem();
-        if (item == null) {
-            return;
-        }
         if (endpoint.isPollThread()) {
-            long current = item.getWantEvents();
-            item.setWantEvents(current | event);
+            synchronized (writeInterestLock) {
+                if (canResumeInterest(event)) {
+                    QuicPollItem item = getPollItem();
+                    if (item != null) {
+                        item.setWantEvents(item.getWantEvents() | event);
+                    }
+                }
+            }
             return;
         }
         endpoint.submitPollTask(() -> {
-            long current = item.getWantEvents();
-            item.setWantEvents(current | event);
+            synchronized (writeInterestLock) {
+                if (!canResumeInterest(event)) {
+                    return;
+                }
+                // Re-fetch the item: the stream may have been deregistered and
+                // its native address reused while this task was queued.
+                QuicPollItem item = getPollItem();
+                if (item != null) {
+                    item.setWantEvents(item.getWantEvents() | event);
+                }
+            }
         });
+    }
+
+
+    /**
+     * Checks the state immediately before changing a poll interest bit. Write
+     * interest additionally requires a live application latch; a clear or a
+     * terminal write failure may have won after the registration returned.
+     *
+     * @param event The event being armed
+     *
+     * @return {@code true} if the event may be armed
+     */
+    private boolean canResumeInterest(long event) {
+        if (!endpoint.isEndpointRunning() || isClosed()) {
+            return false;
+        }
+        QuicStreamWrapper stream = liveStream();
+        if (stream == null) {
+            return false;
+        }
+        if (event == QuicPoll.SSL_POLL_EVENT_W) {
+            return !writeFailed && hasWriteInterest() && !stream.isConcluded();
+        }
+        return true;
     }
 
 
@@ -1761,81 +1935,109 @@ public class QuicOpenSSLSocketWrapper extends QuicSocketWrapper
     /**
      * Closes the stream and releases the socket buffer handler. Contract
      * afterwards (the base class keeps the handler as a plain volatile field,
-     * so releasing it here is deliberate, not a dangling half-state): read
-     * entry points report an {@link java.io.EOFException} for the closed
-     * stream (see {@link #checkNotClosed()}), write paths report the closed
-     * stream through {@link #liveStream()}, and the interest/query paths
-     * tolerate the null handler as the base class does. A dispatch racing
-     * this close therefore sees "stream closed", never an NPE.
+     * so releasing it here is deliberate, not a dangling half-state): read and
+     * write entry points report the closed stream through
+     * {@link #checkNotClosed()}, while native read/write helpers also use
+     * {@link #liveStream()}. Interest/query paths tolerate the null handler as
+     * the base class does. A dispatch racing this close therefore sees
+     * "stream closed", never an NPE.
      */
     @Override
     protected void doClose() {
         // Serialise against asynchronous writers that may still be draining
-        // the staging buffers. Without the lock, a writer that passed
-        // checkNotClosed() can race the socketBufferHandler=null release
-        // below and dereference the cleared field.
-        writeLock.lock();
+        // the staging buffers. The poll thread must never block on these I/O
+        // locks: a worker can hold one across a native hop that only this poll
+        // thread can service. On the poll thread, skip cleanup rather than
+        // deadlocking that worker; the endpoint teardown owns the stream.
+        boolean pollThread = endpoint.isPollThread();
+        if (pollThread) {
+            if (!writeLock.tryLock()) {
+                return;
+            }
+        } else {
+            writeLock.lock();
+        }
         try {
-            QuicStreamWrapper stream = getSocket();
-            if (stream != null) {
-                // Remove the stream from the poll set and connection
-                // bookkeeping and free its SSL via the endpoint. This must
-                // run on the poll thread: the poll item must be removed and
-                // the SSL freed between SSL_poll() calls, never while the
-                // poll thread is inside SSL_poll().
-                if (!endpoint.isPollThread()) {
-                    onPollThreadVoid(() -> endpoint.closeStreamByHandler(stream));
+            try {
+                QuicStreamWrapper stream = getSocket();
+                if (stream != null) {
+                    // Remove the stream from the poll set and connection
+                    // bookkeeping and free its SSL via the endpoint. This must
+                    // run on the poll thread: the poll item must be removed and
+                    // the SSL freed between SSL_poll() calls, never while the
+                    // poll thread is inside SSL_poll().
+                    if (!pollThread) {
+                        onPollThreadVoid(() -> endpoint.closeStreamByHandler(stream));
+                    } else {
+                        endpoint.closeStreamByHandler(stream);
+                    }
+                }
+            } catch (Throwable t) {
+                Throwable fatal = QuicOpenSSLEndpoint.findFatalBindingFailure(t);
+                if (fatal != null) {
+                    // A generated-binding failure means the native bindings are
+                    // broken; swallow only non-fatal close noise below. The
+                    // package's fatal-binding policy is to fail the generation and
+                    // propagate the Error rather than pretend the close succeeded.
+                    log.error(sm.getString(
+                            "quicEndpoint.bindingAssertionFailure",
+                            "doClose"), fatal);
+                    endpoint.markPollLoopFailed();
+                    throw (Error) fatal;
+                }
+                ExceptionUtils.handleThrowable(t);
+                if (isInterrupted(t)) {
+                    // The calling request handler was interrupted - by the
+                    // executor shutdown at endpoint stop - while this close
+                    // hopped to the poll thread. Expected shutdown noise, not a
+                    // transport failure.
+                    if (log.isDebugEnabled()) {
+                        log.debug(sm.getString("socketWrapper.quicCloseInterrupted"), t);
+                    }
+                } else if (isShutdownRejection(t)) {
+                    // The endpoint poll thread has already stopped and the mailbox
+                    // rejects new hops. The stop path owns the stream cleanup;
+                    // this is expected shutdown noise, not a close failure.
+                    if (log.isDebugEnabled()) {
+                        log.debug(sm.getString("socketWrapper.quicCloseRejected"), t);
+                    }
                 } else {
-                    endpoint.closeStreamByHandler(stream);
+                    // A close failure leaves native state behind; surface it
+                    // unconditionally rather than hiding it behind a debug guard.
+                    log.error(sm.getString("socketWrapper.quicCloseError"), t);
                 }
-            }
-        } catch (Throwable t) {
-            Throwable fatal = QuicOpenSSLEndpoint.findFatalBindingFailure(t);
-            if (fatal != null) {
-                // A generated-binding failure means the native bindings are
-                // broken; swallow only non-fatal close noise below. The
-                // package's fatal-binding policy is to fail the generation and
-                // propagate the Error rather than pretend the close succeeded.
-                log.error(sm.getString(
-                        "quicEndpoint.bindingAssertionFailure",
-                        "doClose"), fatal);
-                endpoint.markPollLoopFailed();
-                throw (Error) fatal;
-            }
-            ExceptionUtils.handleThrowable(t);
-            if (isInterrupted(t)) {
-                // The calling request handler was interrupted - by the
-                // executor shutdown at endpoint stop - while this close
-                // hopped to the poll thread. Expected shutdown noise, not a
-                // transport failure.
-                if (log.isDebugEnabled()) {
-                    log.debug(sm.getString("socketWrapper.quicCloseInterrupted"), t);
+            } finally {
+                // Release point of the documented post-close contract (above).
+                // No writer can use the staging buffers while writeLock is held.
+                discardWriteBuffers();
+                // Take the read lock so a read already using the handler finishes
+                // before the field is cleared. The poll thread uses tryLock() for
+                // the same deadlock-avoidance reason as writeLock above.
+                boolean readLocked;
+                if (pollThread) {
+                    readLocked = readLock.tryLock();
+                } else {
+                    readLock.lock();
+                    readLocked = true;
                 }
-            } else if (isShutdownRejection(t)) {
-                // The endpoint poll thread has already stopped and the mailbox
-                // rejects new hops. The stop path owns the stream cleanup;
-                // this is expected shutdown noise, not a close failure.
-                if (log.isDebugEnabled()) {
-                    log.debug(sm.getString("socketWrapper.quicCloseRejected"), t);
+                if (readLocked) {
+                    try {
+                        SocketBufferHandler handler = socketBufferHandler;
+                        if (handler != null) {
+                            handler.configureReadBufferForWrite();
+                            handler.getReadBuffer().clear();
+                        }
+                        socketBufferHandler = null;
+                    } finally {
+                        readLock.unlock();
+                    }
                 }
-            } else {
-                // A close failure leaves native state behind; surface it
-                // unconditionally rather than hiding it behind a debug guard.
-                log.error(sm.getString("socketWrapper.quicCloseError"), t);
+                // If a worker held readLock across a hop, leave the handler in
+                // place rather than stalling the poll thread. Closed-state and
+                // liveness checks prevent subsequent reads from using it.
             }
         } finally {
-            // Release point of the documented post-close contract (above);
-            // the read paths guard on it, the write paths never touch it.
-            // Take the read lock so a read already using the handler finishes
-            // before the field is cleared; a later read observes the closed
-            // state under the same lock instead of a cleared handler.
-            readLock.lock();
-            try {
-                socketBufferHandler = null;
-            } finally {
-                readLock.unlock();
-                writeLock.unlock();
-            }
+            writeLock.unlock();
         }
     }
 

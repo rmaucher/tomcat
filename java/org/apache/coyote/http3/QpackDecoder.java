@@ -104,8 +104,7 @@ public class QpackDecoder {
     /**
      * Set when the connection owning this decoder is closed. Blocked stream
      * waits must stop instead of waiting for inserts that can no longer
-     * arrive. Volatile for defensive visibility; every current reader and the
-     * writer hold this decoder's monitor.
+     * arrive. Volatile for visibility across the decoder and wait monitors.
      */
     private volatile boolean closed = false;
 
@@ -157,6 +156,13 @@ public class QpackDecoder {
      * for the same reason as {@link #currentBase}.
      */
     private long currentRic = -1;
+
+    /*
+     * Monitor used by request streams waiting for dynamic table inserts. It is
+     * independent of the decoder monitor so close() can wake them without
+     * waiting for an active field-section decode.
+     */
+    private final Object blockedWaitMonitor = new Object();
 
 
     /**
@@ -470,9 +476,13 @@ public class QpackDecoder {
         dynamicTableEntryCount++;
         totalInserts++;
         // Wake any request stream blocked waiting for this insert
-        // (RFC 9204 Section 2.1.2). The monitor is held by the caller
-        // (processInstruction / decodeHeaderBlock are synchronized).
+        // (RFC 9204 Section 2.1.2). The decoder monitor remains held by the
+        // caller, while the independent wait monitor lets close() notify
+        // waiters without waiting for an active field-section decode.
         notifyAll();
+        synchronized (blockedWaitMonitor) {
+            blockedWaitMonitor.notifyAll();
+        }
     }
 
 
@@ -701,8 +711,9 @@ public class QpackDecoder {
      * {@link QpackBlockedException} handling: when blocked at the field-section
      * prefix (the only reachable case), the buffer position is restored to the
      * start of the field section before the exception is thrown, so a caller
-     * that waits for the required inserts and re-decodes can call this method
-     * again with the same buffer without rewinding it first.
+     * that waits for the required inserts can retry with the retry overload
+     * and the original exception. The exception carries the prefix context,
+     * so later inserts cannot change the wrap reconstruction on that retry.
      *
      * @param buffer The buffer containing the header block
      * @param emitter The callback invoked for each decoded header field
@@ -710,7 +721,7 @@ public class QpackDecoder {
      * @throws Http3Exception If a size/count limit is exceeded
      */
     public synchronized void decodeHeaderBlock(ByteBuffer buffer, HeaderEmitter emitter) throws QpackException, Http3Exception {
-        decodeHeaderBlockInternal(buffer, emitter);
+        decodeHeaderBlockInternal(buffer, emitter, null);
     }
 
 
@@ -751,12 +762,36 @@ public class QpackDecoder {
      */
     public synchronized void decodeHeaderBlock(ByteBuffer buffer, HeaderEmitter emitter,
             int maxHeaderCount, int maxHeaderSize) throws QpackException, Http3Exception {
+        decodeHeaderBlock(buffer, emitter, maxHeaderCount, maxHeaderSize, null);
+    }
+
+
+    /**
+     * Retries a field section after a {@link QpackBlockedException}. The
+     * exception must come from the immediately preceding decode of the same
+     * buffer. Its prefix context is used only when it matches the prefix read
+     * on this call; otherwise the Required Insert Count is reconstructed
+     * normally.
+     *
+     * @param buffer          The buffer containing the header block
+     * @param emitter         The callback invoked for each decoded header field
+     * @param maxHeaderCount  Maximum header count for this field section, or
+     *                        a negative value for no limit
+     * @param maxHeaderSize   Maximum total header size for this field
+     *                        section, or a negative value for no limit
+     * @param retry           The blocked exception from the preceding decode
+     * @throws QpackException If decoding fails
+     * @throws Http3Exception If a size/count limit is exceeded
+     */
+    public synchronized void decodeHeaderBlock(ByteBuffer buffer, HeaderEmitter emitter,
+            int maxHeaderCount, int maxHeaderSize, QpackBlockedException retry)
+            throws QpackException, Http3Exception {
         int savedHeaderCount = this.maxHeaderCount;
         int savedHeaderSize = this.maxHeaderSize;
         this.maxHeaderCount = maxHeaderCount;
         this.maxHeaderSize = maxHeaderSize;
         try {
-            decodeHeaderBlockInternal(buffer, emitter);
+            decodeHeaderBlockInternal(buffer, emitter, retry);
         } finally {
             this.maxHeaderCount = savedHeaderCount;
             this.maxHeaderSize = savedHeaderSize;
@@ -764,12 +799,15 @@ public class QpackDecoder {
     }
 
 
-    private void decodeHeaderBlockInternal(ByteBuffer buffer, HeaderEmitter emitter) throws QpackException, Http3Exception {
+    private void decodeHeaderBlockInternal(ByteBuffer buffer, HeaderEmitter emitter,
+            QpackBlockedException retry) throws QpackException, Http3Exception {
         headerCount = 0;
         headerSize = 0;
         countedCookie = false;
 
         int blockStart = buffer.position();
+        QpackBlockedException.RetryContext retryContext =
+                retry == null ? null : retry.getRetryContext();
 
         // RFC 9204 Section 4.5.1: Encoded Field Section Prefix
         // Required Insert Count (iRP m=8), then Sign bit (S) + Delta Base (iRP m=7)
@@ -814,29 +852,40 @@ public class QpackDecoder {
             return;
         }
 
-        // Reconstruct the Required Insert Count per RFC 9204 Section 4.5.1.1
-        long requiredInsertCount = reconstructReqInsertCount(encodedInsertCount);
+        // Reconstruct the Required Insert Count per RFC 9204 Section 4.5.1.1.
+        // A retry carries the context from the original blocked decode. Use it
+        // only when the prefix still matches; an independent decode always
+        // reconstructs from the current insert count.
+        long requiredInsertCount;
+        if (retryContext != null && retryContext.matches(blockStart,
+                encodedInsertCount, sign, deltaBase)) {
+            requiredInsertCount = retryContext.requiredInsertCount();
+        } else {
+            requiredInsertCount = reconstructReqInsertCount(encodedInsertCount);
+        }
         if (requiredInsertCount < 0) {
             throw new QpackException(sm.getString("qpackdecoder.encodedInsertCountInvalid",
                     Long.valueOf(encodedInsertCount)));
         }
 
-        // Per RFC 9204 Section 2.2.1, a field section whose Required Insert
-        // Count exceeds the decoder's Insert Count is blocked, not an error.
-        // This check must precede the Base validation below so a legitimately
-        // blocked section is not rejected merely because its Base is not yet
-        // usable.
-        if (requiredInsertCount > totalInserts) {
-            buffer.position(blockStart);
-            throw new QpackBlockedException(requiredInsertCount);
-        }
-
         // Per RFC 9204 Section 4.5.1.2, a field block with a Sign bit of 1
         // is invalid if the Required Insert Count is less than or equal to
-        // the Delta Base.
+        // the Delta Base. This validation is purely a property of the decoded
+        // prefix and must precede the blocked-stream check so an invalid Base
+        // is never misclassified as a waitable block.
         if (sign && requiredInsertCount <= deltaBase) {
             throw new QpackException(sm.getString("qpackdecoder.invalidBase",
                     Long.valueOf(requiredInsertCount), Long.valueOf(deltaBase)));
+        }
+
+        // Per RFC 9204 Section 2.2.1, a field section whose Required Insert
+        // Count exceeds the decoder's Insert Count is blocked, not an error.
+        if (requiredInsertCount > totalInserts) {
+            buffer.position(blockStart);
+            QpackBlockedException.RetryContext newRetry =
+                    new QpackBlockedException.RetryContext(blockStart,
+                            encodedInsertCount, sign, deltaBase, requiredInsertCount);
+            throw new QpackBlockedException(requiredInsertCount, newRetry);
         }
 
         // Compute Base per RFC 9204 Section 4.5.1.2. The Base is expressed in
@@ -1134,10 +1183,23 @@ public class QpackDecoder {
      * configured blocked-stream timeout.
      */
     void close() {
-        synchronized (this) {
-            closed = true;
-            notifyAll();
+        // Do not acquire the decoder monitor here: an active field-section
+        // decode may hold it for a long time. The independent wait monitor
+        // lets us wake blocked readers without waiting for that decode.
+        closed = true;
+        synchronized (blockedWaitMonitor) {
+            blockedWaitMonitor.notifyAll();
         }
+    }
+
+
+    /*
+     * Returns the monitor used by blocked-stream waiters. The processor uses
+     * it instead of the decoder monitor so inserts and close can notify while
+     * a field-section decode is in progress.
+     */
+    Object getBlockedWaitMonitor() {
+        return blockedWaitMonitor;
     }
 
 

@@ -22,6 +22,8 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.Assert;
 import org.junit.Test;
@@ -674,6 +676,155 @@ public class TestQpackDecoder {
         List<String[]> emitted = collect(decoder, padded);
         Assert.assertEquals(1, emitted.size());
         Assert.assertEquals("GET", emitted.get(0)[1]);
+    }
+
+
+    @Test
+    public void testBlockedRetryUsesOriginalContextAcrossWrap() throws Exception {
+        QpackDecoder decoder = new QpackDecoder(64, 64);
+        insertSeries(decoder, 2);
+
+        ByteBuffer block = ByteBuffer.allocate(64);
+        putPrefix(block, 4, 0);
+        putIndexedDynamic(block, 0);
+        block.flip();
+
+        QpackBlockedException blocked = null;
+        try {
+            collect(decoder, block);
+            Assert.fail("Expected the field section to block");
+        } catch (QpackBlockedException e) {
+            blocked = e;
+        }
+        Assert.assertNotNull(blocked);
+        Assert.assertEquals(3, blocked.getRequiredInsertCount());
+
+        insertSeries(decoder, 3);
+        try {
+            decoder.decodeHeaderBlock(block, (name, value) -> {
+                // The original reference is evicted, so no header is expected.
+            }, -1, -1, blocked);
+            Assert.fail("Expected the original dynamic reference to be rejected");
+        } catch (QpackBlockedException e) {
+            Assert.fail("The retry reconstructed a newer RIC: " +
+                    e.getRequiredInsertCount());
+        } catch (QpackException expected) {
+            // Expected: RIC 3 refers to an entry evicted after later inserts.
+        }
+    }
+
+
+    @Test
+    public void testIndependentBufferReuseDoesNotReuseBlockedContext() throws Exception {
+        QpackDecoder decoder = new QpackDecoder(64, 64);
+        insertSeries(decoder, 2);
+
+        ByteBuffer buffer = ByteBuffer.allocate(64);
+        putPrefix(buffer, 4, 0);
+        putIndexedDynamic(buffer, 0);
+        buffer.flip();
+
+        QpackBlockedException first = null;
+        try {
+            collect(decoder, buffer);
+            Assert.fail("Expected the field section to block");
+        } catch (QpackBlockedException e) {
+            first = e;
+        }
+        Assert.assertNotNull(first);
+        Assert.assertEquals(3, first.getRequiredInsertCount());
+
+        // Abandon the first section and reuse the same buffer with an
+        // identical prefix. This is an independent decode, not a retry.
+        buffer.clear();
+        putPrefix(buffer, 4, 0);
+        putIndexedDynamic(buffer, 0);
+        buffer.flip();
+        insertSeries(decoder, 3);
+
+        try {
+            collect(decoder, buffer);
+            Assert.fail("Expected the independent section to block");
+        } catch (QpackBlockedException e) {
+            Assert.assertEquals("An independent decode must reconstruct its RIC",
+                    7, e.getRequiredInsertCount());
+        }
+    }
+
+
+    @Test
+    public void testCloseWakesBlockedWaiter() throws Exception {
+        QpackDecoder decoder = new QpackDecoder();
+        Object monitor = decoder.getBlockedWaitMonitor();
+        CountDownLatch entered = new CountDownLatch(1);
+        Thread waiter = new Thread(() -> {
+            synchronized (monitor) {
+                entered.countDown();
+                while (!decoder.isClosed()) {
+                    try {
+                        monitor.wait(10_000);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+            }
+        }, "qpack-close-waiter");
+        waiter.setDaemon(true);
+        waiter.start();
+
+        try {
+            Assert.assertTrue("Waiter did not enter the monitor",
+                    entered.await(5, TimeUnit.SECONDS));
+            long deadline = System.currentTimeMillis() + 5000;
+            while (waiter.getState() != Thread.State.TIMED_WAITING &&
+                    System.currentTimeMillis() < deadline) {
+                Thread.sleep(5);
+            }
+            Assert.assertEquals("Waiter did not enter timed wait",
+                    Thread.State.TIMED_WAITING, waiter.getState());
+
+            decoder.close();
+            waiter.join(5000);
+            Assert.assertFalse("close did not wake the waiter", waiter.isAlive());
+        } finally {
+            if (waiter.isAlive()) {
+                waiter.interrupt();
+            }
+        }
+    }
+
+
+    @Test
+    public void testCloseDoesNotWaitForDecoderMonitor() throws Exception {
+        QpackDecoder decoder = new QpackDecoder();
+        CountDownLatch monitorHeld = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Thread holder = new Thread(() -> {
+            synchronized (decoder) {
+                monitorHeld.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }, "qpack-decoder-monitor-holder");
+        holder.setDaemon(true);
+        holder.start();
+
+        try {
+            Assert.assertTrue("Decoder monitor was not acquired",
+                    monitorHeld.await(5, TimeUnit.SECONDS));
+            Thread closer = new Thread(decoder::close, "qpack-close-caller");
+            closer.setDaemon(true);
+            closer.start();
+            closer.join(5000);
+            Assert.assertFalse("close waited for the decoder monitor", closer.isAlive());
+        } finally {
+            release.countDown();
+            holder.join(5000);
+        }
     }
 
 
